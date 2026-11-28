@@ -23,6 +23,7 @@ const events = new Set([
   'Inspector.detached',
   'Inspector.targetCrashed',
   'Log.entryAdded',
+  'Network.dataReceived',
   'Network.loadingFailed',
   'Network.loadingFinished',
   'Network.requestWillBeSent',
