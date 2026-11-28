@@ -287,6 +287,7 @@ fn implemented_page(name: &str) -> Option<String> {
                 "Writes atomically on main-frame navigation and stop. Capture pauses on protected or unknown documents and resumes on ordinary documents.",
                 "A recording ends after 10,000 observed session/request ID pairs, including incomplete requests, and keeps what it has recorded so far.",
                 "Protected and unknown requests and redirect hops are excluded; protected redirect carriers are redacted. Bodies are omitted by default. On a platform where private output cannot be verified, such as Windows, --content embed records metadata only. One warning then goes to the stderr of the invoking process before ready. That ready event on stdout then carries \"embed\":\"withheld\".",
+                "HAR omits credential-origin hops and blanks matching metadata, including redirect destinations.",
                 "Dedicated workers of the recorded page are captured through the guard when the CDP route allows Target.setAutoAttach; service and shared workers are out of scope. Extension routes that refuse auto-attach keep page recording and print one notice.",
                 "record opens a new tab (about:blank by default) and writes <user-config>/slicc/playwright-cli/recordings/<recordingId>/recording.har beside saved sessions. Filters are URL globs, never JavaScript.",
             ],
