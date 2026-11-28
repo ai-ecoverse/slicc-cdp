@@ -18,6 +18,30 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const NONE: &str = "har-stop: no HAR recording in progress\n";
 const ALREADY: &str = "har-start: a HAR recording is already in progress\n";
 const RECHECKS: usize = 4;
+const UNVERIFIED: &str = "har-start: bodies are not embedded on this platform because private output cannot be verified\n";
+
+const PRIVATE_OUTPUT: bool = cfg!(any(unix, target_os = "wasi"));
+
+fn content_mode(invocation: &Invocation, private_output: bool) -> (bool, bool) {
+    let requested = invocation.flags.get("content").is_some_and(|value| value == "embed");
+    (requested && private_output, requested && !private_output)
+}
+
+fn production_mode(invocation: &Invocation) -> (bool, bool) {
+    content_mode(invocation, PRIVATE_OUTPUT)
+}
+
+fn notice(withheld: &mut bool) -> Option<&'static str> {
+    std::mem::take(withheld).then_some(UNVERIFIED)
+}
+
+fn announce(mut ready: Value, withheld: &mut bool, stdout: &mut impl Write, stderr: &mut impl Write) -> Result<(), String> {
+    if let Some(notice) = notice(withheld) {
+        let _ = stderr.write_all(notice.as_bytes()).and_then(|_| stderr.flush());
+        ready["embed"] = json!("withheld");
+    }
+    write_event(stdout, &ready)
+}
 
 pub fn precheck(invocation: &Invocation) -> Option<String> {
     let command = invocation.command.as_deref()?;
@@ -170,10 +194,12 @@ pub fn hold(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, endpoin
         let path = PathBuf::from(&invocation.positionals[0]);
         if path.is_absolute() { path } else { invocation.cwd.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_default().join(path) }
     };
+    let (embed, withheld) = production_mode(invocation);
     let mut holder = Holder {
         files, id, target: target.clone(), session: Some(session), path, main_frame: String::new(), seen: cdp.events().len(), paused: true, generation: 0,
         entries: Vec::new(), walls: Vec::new(), pending: BTreeMap::new(), failed: BTreeMap::new(), held: Vec::new(), denied: BTreeSet::new(),
-        embed: invocation.flags.get("content").is_some_and(|value| value == "embed"),
+        embed,
+        withheld,
         minimal: invocation.flags.get("mode").is_some_and(|value| value == "minimal"),
         credentials: invocation.flags.get("include-credentials").is_some_and(|value| value == "true"),
         filter: invocation.flags.get("filter").or_else(|| invocation.flags.get("url-filter")).and_then(|pattern| Glob::parse(pattern).ok()),
@@ -266,6 +292,7 @@ struct Holder {
     held: Vec<(String, Pending, bool)>,
     denied: BTreeSet<String>,
     embed: bool,
+    withheld: bool,
     minimal: bool,
     credentials: bool,
     filter: Option<Glob>,
@@ -302,7 +329,7 @@ impl Holder {
         self.beat()?;
         if let Err(message) = self.checkpoint(cdp) { clear(&self.files, &self.id); return Err(message) }
         let mut input = crate::holder_input::input()?;
-        emit(self.status("ready"))?;
+        announce(self.status("ready"), &mut self.withheld, &mut io::stdout(), &mut io::stderr())?;
         if self.paused { emit(self.status("paused"))?; }
         let watched = (|| {
             if let Some(url) = url {
@@ -626,6 +653,201 @@ fn drain(cdp: &mut Cdp) {
 mod tests {
     use super::*;
 
+    fn parsed(argv: &[&str]) -> Invocation {
+        let invocation = crate::args::parse(&argv.iter().map(|arg| arg.to_string()).collect::<Vec<_>>()).unwrap();
+        crate::args::validate(&invocation, crate::spec::lookup(invocation.command.as_deref().unwrap()).unwrap()).unwrap();
+        assert_eq!(precheck(&invocation), None);
+        invocation
+    }
+
+    fn starts(content: &[&str]) -> [Invocation; 2] {
+        [
+            parsed(&[&["har-start"], content, &["traffic.har"]].concat()),
+            parsed(&[&["record", "https://example.test/"], content].concat()),
+        ]
+    }
+
+    #[test]
+    fn embed_without_private_output_records_metadata_only_and_withholds() {
+        for invocation in starts(&["--content", "embed"]).iter().chain(&starts(&["--content=embed"])) {
+            assert_eq!(content_mode(invocation, false), (false, true));
+        }
+    }
+
+    #[test]
+    fn embed_with_private_output_keeps_bodies_without_warning() {
+        for invocation in starts(&["--content", "embed"]).iter().chain(&starts(&["--content=embed"])) {
+            assert_eq!(content_mode(invocation, true), (true, false));
+        }
+    }
+
+    #[test]
+    fn default_and_omitted_content_never_embed_or_warn_on_either_platform() {
+        for invocation in starts(&[]).iter().chain(&starts(&["--content", "omit"])) {
+            for private_output in [false, true] {
+                assert_eq!(content_mode(invocation, private_output), (false, false));
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fault { Clean, Write, Flush }
+
+    type Log = Vec<(&'static str, &'static str, String)>;
+
+    struct Tap(Rc<RefCell<Log>>, &'static str, Fault);
+
+    impl Write for Tap {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.2 == Fault::Write { return Err(io::Error::other("closed")) }
+            let mut log = self.0.borrow_mut();
+            match log.last_mut() {
+                Some((stream, "write", text)) if *stream == self.1 => text.push_str(&String::from_utf8_lossy(bytes)),
+                _ => log.push((self.1, "write", String::from_utf8_lossy(bytes).into())),
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.2 == Fault::Flush { return Err(io::Error::other("closed")) }
+            self.0.borrow_mut().push((self.1, "flush", String::new()));
+            Ok(())
+        }
+    }
+
+    const READY: &str = "{\"entries\":0,\"event\":\"ready\",\"path\":\"/tmp/traffic.har\",\"recordingId\":\"rec-1\",\"tab\":\"TAB\"}\n";
+    const MARKED: &str = "{\"embed\":\"withheld\",\"entries\":0,\"event\":\"ready\",\"path\":\"/tmp/traffic.har\",\"recordingId\":\"rec-1\",\"tab\":\"TAB\"}\n";
+
+    fn announced(withheld: &mut bool, stdout: Fault, stderr: Fault) -> (Result<(), String>, Log) {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let ready = json!({"event":"ready","recordingId":"rec-1","tab":"TAB","path":"/tmp/traffic.har","entries":0});
+        let result = announce(ready, withheld, &mut Tap(Rc::clone(&log), "stdout", stdout), &mut Tap(Rc::clone(&log), "stderr", stderr));
+        (result, log.take())
+    }
+
+    fn op(stream: &'static str, kind: &'static str, text: &str) -> (&'static str, &'static str, String) {
+        (stream, kind, text.to_string())
+    }
+
+    #[test]
+    fn withheld_recording_warns_on_stderr_before_the_marked_ready_line() {
+        let (result, log) = announced(&mut true, Fault::Clean, Fault::Clean);
+        assert_eq!(result, Ok(()));
+        assert_eq!(log, [op("stderr", "write", UNVERIFIED), op("stderr", "flush", ""), op("stdout", "write", MARKED), op("stdout", "flush", "")]);
+    }
+
+    #[test]
+    fn withheld_warning_is_one_line_ending_in_a_newline() {
+        let (_, log) = announced(&mut true, Fault::Clean, Fault::Clean);
+        let warning = &log[0].2;
+        assert_eq!(log[0].0, "stderr");
+        assert!(warning.ends_with('\n'));
+        assert_eq!(warning.matches('\n').count(), 1);
+        assert_eq!(warning.lines().count(), 1);
+    }
+
+    #[test]
+    fn unwithheld_recording_keeps_the_ready_line_unchanged_and_silent() {
+        let (result, log) = announced(&mut false, Fault::Clean, Fault::Clean);
+        assert_eq!(result, Ok(()));
+        assert_eq!(log, [op("stdout", "write", READY), op("stdout", "flush", "")]);
+    }
+
+    #[test]
+    fn withheld_warning_survives_a_failed_ready_write() {
+        let (result, log) = announced(&mut true, Fault::Write, Fault::Clean);
+        assert!(result.is_err());
+        assert_eq!(log, [op("stderr", "write", UNVERIFIED), op("stderr", "flush", "")]);
+    }
+
+    #[test]
+    fn failed_warning_write_still_writes_the_marked_ready_line() {
+        let (result, log) = announced(&mut true, Fault::Clean, Fault::Write);
+        assert_eq!(result, Ok(()));
+        assert_eq!(log, [op("stdout", "write", MARKED), op("stdout", "flush", "")]);
+    }
+
+    #[test]
+    fn failed_warning_flush_still_writes_the_marked_ready_line() {
+        let (result, log) = announced(&mut true, Fault::Clean, Fault::Flush);
+        assert_eq!(result, Ok(()));
+        assert_eq!(log, [op("stderr", "write", UNVERIFIED), op("stdout", "write", MARKED), op("stdout", "flush", "")]);
+    }
+
+    #[test]
+    fn metadata_only_recording_warns_once() {
+        let mut withheld = true;
+        let warnings: usize = (0..3).map(|_| announced(&mut withheld, Fault::Clean, Fault::Clean).1.iter().filter(|(stream, kind, _)| *stream == "stderr" && *kind == "write").count()).sum();
+        assert_eq!(warnings, 1);
+        assert!(!withheld);
+    }
+
+    struct Browser(Rc<RefCell<(Vec<String>, std::collections::VecDeque<String>)>>);
+
+    impl cdp::Transport for Browser {
+        fn send_text(&mut self, sent: &str) -> Result<(), String> {
+            let call: Value = serde_json::from_str(sent).unwrap();
+            let method = text(&call, "method").to_string();
+            let result = match method.as_str() {
+                "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"F","loaderId":"L","url":"https://example.test/","securityOrigin":"https://example.test"}}}),
+                "Network.getResponseBody" => json!({"body":"ordinary-body","base64Encoded":false}),
+                _ => json!({}),
+            };
+            let mut state = self.0.borrow_mut();
+            state.0.push(method);
+            state.1.push_back(json!({"id":call["id"],"result":result}).to_string());
+            Ok(())
+        }
+
+        fn recv_text(&mut self, _: Instant) -> Result<Option<String>, String> {
+            Ok(self.0.borrow_mut().1.pop_front())
+        }
+    }
+
+    fn recorded(embed: bool) -> (Vec<String>, Value) {
+        let state = Rc::new(RefCell::new((Vec::new(), std::collections::VecDeque::new())));
+        let mut cdp = crate::document_client::client(Box::new(Browser(Rc::clone(&state))), "S");
+        let mut holder = Holder {
+            files: Files { record: PathBuf::new(), stop: PathBuf::new() }, id: "rec-1".into(), target: "fixture-page".into(), session: Some("S".into()),
+            path: PathBuf::new(), main_frame: "F".into(), seen: cdp.events().len(), paused: false, generation: 0, entries: Vec::new(), walls: Vec::new(),
+            pending: BTreeMap::new(), failed: BTreeMap::new(), held: Vec::new(), denied: BTreeSet::new(), embed, withheld: false, minimal: false, credentials: false, filter: None,
+        };
+        let url = "https://example.test/form";
+        let events = [
+            json!({"method":"Network.requestWillBeSent","sessionId":"S","params":{"requestId":"R","loaderId":"L","frameId":"F","documentURL":"https://example.test/","type":"XHR","timestamp":1.0,"wallTime":1.0,"request":{"url":url,"method":"POST","headers":{"Content-Type":"text/plain"},"postData":"ordinary-post"}}}),
+            json!({"method":"Network.responseReceived","sessionId":"S","params":{"requestId":"R","loaderId":"L","frameId":"F","type":"XHR","timestamp":1.5,"response":{"url":url,"status":200,"headers":{},"mimeType":"text/plain"}}}),
+            json!({"method":"Network.loadingFinished","sessionId":"S","params":{"requestId":"R","timestamp":2.0,"encodedDataLength":13}}),
+        ];
+        state.borrow_mut().1.extend(events.iter().map(Value::to_string));
+        drain(&mut cdp);
+        let before = state.borrow().0.len();
+        assert_eq!(holder.absorb(&mut cdp), Ok(false));
+        assert_eq!(holder.entries.len(), 1);
+        let sent = state.borrow().0[before..].to_vec();
+        (sent, holder.entries.remove(0))
+    }
+
+    const BODY_READS: [&str; 3] = ["Network.getResponseBody", "Fetch.getResponseBody", "Network.getRequestPostData"];
+
+    #[test]
+    fn holder_without_embed_reads_no_body_and_writes_no_payload() {
+        let (sent, entry) = recorded(false);
+        assert!(sent.iter().all(|method| !BODY_READS.contains(&method.as_str())), "{sent:?}");
+        assert_eq!(entry["request"]["url"], "https://example.test/form");
+        assert!(entry["request"].get("postData").is_none());
+        assert!(entry["response"]["content"].get("text").is_none());
+        let written = entry.to_string();
+        assert!(!written.contains("ordinary-post") && !written.contains("ordinary-body"));
+    }
+
+    #[test]
+    fn holder_with_embed_reads_the_body_and_writes_the_payload() {
+        let (sent, entry) = recorded(true);
+        assert_eq!(sent.iter().filter(|method| BODY_READS.contains(&method.as_str())).collect::<Vec<_>>(), ["Network.getResponseBody"]);
+        assert_eq!(entry["request"]["postData"], json!({"mimeType":"text/plain","text":"ordinary-post"}));
+        assert_eq!(entry["response"]["content"]["text"], "ordinary-body");
+    }
+
     #[test]
     fn empty_loader_worker_documents_are_ordinary_request_context() {
         let guard = cdp_client::protected::Protected::default();
@@ -774,6 +996,9 @@ fn date(seconds: f64) -> String {
 }
 
 fn emit(event: Value) -> Result<(), String> {
-    let mut stdout = io::stdout();
+    write_event(&mut io::stdout(), &event)
+}
+
+fn write_event(stdout: &mut impl Write, event: &Value) -> Result<(), String> {
     writeln!(stdout, "{event}").and_then(|_| stdout.flush()).map_err(|err| format!("har-start: {err}\n"))
 }
