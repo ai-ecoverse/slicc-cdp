@@ -15,6 +15,19 @@ async function until(check, label) {
   }
 }
 
+function record(startedAt, method, params) {
+  const entry = {
+    ms: Date.now() - startedAt,
+    method,
+    frame: params.frame?.id ?? params.frameId,
+    parent: params.frame?.parentId ?? params.parentFrameId,
+    url: params.frame?.url ?? params.url,
+    type: params.type,
+    message: params.message,
+  };
+  return Object.fromEntries(Object.entries(entry).filter(([, value]) => value !== undefined));
+}
+
 test('sliccy:browser answers the dialogs a background tab opens between two evals', async () => {
   const site = await startServer();
   const chrome = await launchBrowser();
@@ -26,6 +39,29 @@ test('sliccy:browser answers the dialogs a background tab opens between two eval
   let raw;
   try {
     const tab = await browser.ensureTab(`${site.origin}/page`);
+    raw = await rawSocket(chrome.wsUrl);
+    const { sessionId } = await raw.send('Target.attachToTarget', {
+      targetId: tab.targetId,
+      flatten: true,
+    });
+    const trace = [];
+    let startedAt;
+    for (const method of [
+      'Page.frameNavigated',
+      'Page.frameStartedNavigating',
+      'Page.navigatedWithinDocument',
+      'Page.frameDetached',
+      'Page.frameAttached',
+      'Page.javascriptDialogOpening',
+      'Page.javascriptDialogClosed',
+    ]) {
+      raw.event(method, sessionId, (params) => {
+        trace.push(record(startedAt, method, params));
+        return false;
+      });
+    }
+    await raw.send('Page.enable', {}, sessionId);
+    startedAt = Date.now();
     assert.equal(
       await browser.eval(tab, () => {
         setTimeout(() => {
@@ -62,7 +98,8 @@ test('sliccy:browser answers the dialogs a background tab opens between two eval
           by: 'default',
           url: `${site.origin}/page`,
         },
-      ]
+      ],
+      `events around the dialogs: ${JSON.stringify(trace)}`
     );
     assert.equal(lines.length, 2, lines.join('\n'));
     assert.match(lines[1], /alert dialog nobody answered, so it was accepted/);
@@ -90,7 +127,6 @@ test('sliccy:browser answers the dialogs a background tab opens between two eval
     );
     assert.ok(!JSON.stringify(browser.dialogs(tab)).includes('FRAME-SECRET'));
     assert.ok(!lines.join('\n').includes('FRAME-SECRET'), lines.join('\n'));
-    raw = await rawSocket(chrome.wsUrl);
     await raw.send('Target.closeTarget', { targetId: tab.targetId });
   } finally {
     console.warn = warn;
