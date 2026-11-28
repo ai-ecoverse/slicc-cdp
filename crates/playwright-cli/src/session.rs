@@ -772,8 +772,10 @@ pub fn write_private_file(path: &Path, body: &str) -> Result<(), String> {
 }
 
 fn write_with_dirs(path: &Path, body: &str, private_dirs: bool) -> Result<(), String> {
-    #[cfg(all(not(target_os = "wasi"), unix))]
-    if path.is_file() { private_file(path)?; }
+    staged_write(path, |staged| stage_private(staged, body, private_dirs))
+}
+
+fn staged_write(path: &Path, write: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
     path.file_name().ok_or_else(|| "session: invalid state file path\n".to_string())?;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let counter = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -784,10 +786,40 @@ fn write_with_dirs(path: &Path, body: &str, private_dirs: bool) -> Result<(), St
     let process = std::process::id().to_string();
     let token = cdp_client::hash::sha256_hex(format!("{process}:{clock}:{counter}").as_bytes());
     let staged = path.with_file_name(format!(".slicc-state-{token}.tmp"));
-    stage_private(&staged, body, private_dirs)?;
+    write(&staged)?;
     let result = fs::rename(&staged, path).map_err(|err| format!("session: {err}\n"));
     if result.is_err() { let _ = fs::remove_file(&staged); }
     result
+}
+
+pub fn write_har(path: &Path, replace: bool, write: impl FnOnce(fs::File, bool) -> Result<(), String>) -> Result<(), String> {
+    let create = |staged: &Path| {
+        if let Some(dir) = staged.parent().filter(|dir| !dir.as_os_str().is_empty()) { fs::create_dir_all(dir).map_err(|err| format!("har: {err}\n"))?; }
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
+        #[cfg(target_os = "wasi")]
+        let old = wasi_mode::set_umask(0o077);
+        let opened = opts.open(staged);
+        #[cfg(target_os = "wasi")]
+        if let Some(old) = old { wasi_mode::set_umask(old); }
+        let file = match opened {
+            Ok(file) => file,
+            Err(err) if !replace && err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(err) => return Err(format!("har: {err}\n")),
+        };
+        #[cfg(target_os = "wasi")]
+        let private = { use std::os::fd::AsRawFd; wasi_mode::private_fd(file.as_raw_fd(), old.is_some()) };
+        #[cfg(unix)]
+        let private = { use std::os::unix::fs::PermissionsExt; file.set_permissions(fs::Permissions::from_mode(0o600)).is_ok() && file.metadata().is_ok_and(|m| m.permissions().mode() & 0o777 == 0o600) };
+        #[cfg(not(any(unix, target_os = "wasi")))]
+        let private = false;
+        let result = write(file, private);
+        if result.is_err() { let _ = fs::remove_file(staged); }
+        result
+    };
+    if replace { staged_write(path, create) } else { create(path) }
 }
 
 fn stage_private(path: &Path, body: &str, private_dirs: bool) -> Result<(), String> {
@@ -832,6 +864,9 @@ fn wasi_write(path: &Path, body: &str, private_dirs: bool) -> Result<(), String>
     written
 }
 
+#[cfg(any(target_os = "wasi", test))]
+pub(crate) fn har_chmod_confirmed(mask_set: bool, errno: i32) -> bool { mask_set && errno == 0 }
+
 #[cfg(target_os = "wasi")]
 mod wasi_mode {
     const ENOSYS: i32 = 52;
@@ -842,6 +877,10 @@ mod wasi_mode {
         fn slicc_fd_chmod(fd: i32, mode: i32) -> i32;
         #[link_name = "umask"]
         fn slicc_umask(mask: i32, old: *mut u32) -> i32;
+    }
+
+    pub fn private_fd(fd: i32, mask_set: bool) -> bool {
+        super::har_chmod_confirmed(mask_set, unsafe { slicc_fd_chmod(fd, 0o600) })
     }
 
     pub fn chmod(fd: i32, mode: i32) -> Result<(), String> {
@@ -883,11 +922,15 @@ fn host_write(path: &Path, body: &str, private_dirs: bool) -> Result<(), String>
             .mode(0o600)
             .open(path)
             .map_err(|err| format!("session: {err}\n"))?;
-        let written = private_file(path).and_then(|()| {
+        let written = (|| {
+            use std::os::unix::fs::PermissionsExt;
+            #[cfg(test)]
+            if FAIL_PRIVATE_FILE.get() { return Err("session: Operation not permitted\n".into()) }
+            file.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|err| format!("session: {err}\n"))?;
             #[cfg(test)]
             PRIVATE_OPEN.with(|hook| { if let Some(opened) = hook.borrow().as_ref() { opened(path); } });
             file.write_all(body.as_bytes()).map_err(|err| format!("session: {err}\n"))
-        });
+        })();
         drop(file);
         if written.is_err() { let _ = fs::remove_file(path); }
         return written;

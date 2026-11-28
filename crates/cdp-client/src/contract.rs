@@ -16,6 +16,7 @@ pub const BROWSER_EVENTS: &[&str] = &[
     "Target.attachedToTarget",
     "Target.targetCreated",
     "Target.targetInfoChanged",
+    "Target.targetCrashed",
     "Target.targetDestroyed",
     "Target.detachedFromTarget",
 ];
@@ -427,7 +428,7 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         let starts = |line: &str| {
             let line = line.trim_start();
-            let line = line.strip_prefix("pub ").unwrap_or(line);
+            let line = line.strip_prefix("pub ").or_else(|| line.strip_prefix("pub(super) ")).unwrap_or(line);
             let line = line.strip_prefix("async ").unwrap_or(line);
             ["fn ", "const ", "function "].iter().any(|kind| {
                 line.strip_prefix(kind).is_some_and(|rest| {

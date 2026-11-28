@@ -8,7 +8,7 @@ import { chromeTest as test } from './chrome-policy.mjs';
 import { harCommand, harHolder } from './har-support.mjs';
 import './watchdog.mjs';
 
-test('HAR records Chrome traffic but never protected navigations or fetches, credentials or default bodies', {
+test('HAR --content embed records ordinary Chrome request and response bodies but not protected traffic or credential headers', {
   timeout: 180000,
 }, async () => {
   const home = await mkdtemp(path.join(tmpdir(), 'slicc-har-chrome-'));
@@ -32,7 +32,11 @@ test('HAR records Chrome traffic but never protected navigations or fetches, cre
     }
     res.setHeader('Set-Cookie', 'har-credential=credential-cookie-secret; Path=/');
     res.setHeader('Content-Type', 'text/html');
-    res.end('<!doctype html><title>HAR fixture</title><body>response-body-secret</body>');
+    res.end(
+      req.headers.host.startsWith('seven.') || req.headers.host.startsWith('vault.')
+        ? 'protected-body-secret'
+        : '<!doctype html><title>HAR fixture</title><body>ordinary response</body>'
+    );
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
@@ -56,7 +60,7 @@ test('HAR records Chrome traffic but never protected navigations or fetches, cre
     });
     await raw.send('Page.enable', {}, sessionId);
     const file = path.join(home, 'traffic.har');
-    held = harHolder(browser.wsUrl, ['har-start', '--tab', target, file], home);
+    held = harHolder(browser.wsUrl, ['har-start', '--content=embed', '--tab', target, file], home);
     await held.event('ready');
     await held.event('paused');
     const initialLoad = raw.event('Page.loadEventFired', sessionId);
@@ -72,7 +76,7 @@ test('HAR records Chrome traffic but never protected navigations or fetches, cre
       assert.equal(result.exceptionDetails, undefined, JSON.stringify(result));
     };
     await evaluate(
-      `fetch(${JSON.stringify(`${origin}/ordinary-api`)}, {headers:{Authorization:'Bearer credential-authorization-secret'}}).then(r=>r.text())`
+      `fetch(${JSON.stringify(`${origin}/ordinary-api`)}, {method:'POST',body:new Blob(['ordinary request'],{type:'text/plain'}),headers:{Authorization:'Bearer credential-authorization-secret'}}).then(r=>r.text())`
     );
     for (const host of ['seven', 'vault']) {
       const protectedUrl = `http://${host}.sliccy.ai:${port}/protected-fetch?${host}-secret=1`;
@@ -127,10 +131,9 @@ test('HAR records Chrome traffic but never protected navigations or fetches, cre
     assert.equal(ended.code, 0, ended.stderr);
     const har = JSON.parse(await readFile(file, 'utf8'));
     assert.equal(har.log.version, '1.2');
-    assert.ok(
-      har.log.entries.some((entry) => entry.request.url === `${origin}/ordinary-api`),
-      JSON.stringify(har)
-    );
+    const api = har.log.entries.find((entry) => entry.request.url === `${origin}/ordinary-api`);
+    assert.equal(api?.request.postData?.text, 'ordinary request', JSON.stringify(api));
+    assert.match(api.response.content.text, /ordinary response/);
     for (const host of ['seven', 'vault']) {
       assert.equal(
         har.log.entries.filter(
@@ -151,8 +154,6 @@ test('HAR records Chrome traffic but never protected navigations or fetches, cre
       `http://seven.sliccy.ai:${port}`
     );
     for (const entry of har.log.entries) {
-      assert.equal(entry.response.content.text, undefined);
-      assert.equal(entry.request.postData, undefined);
       assert.deepEqual(entry.request.cookies, []);
       assert.deepEqual(entry.response.cookies, []);
       assert.ok(
@@ -162,7 +163,8 @@ test('HAR records Chrome traffic but never protected navigations or fetches, cre
       );
     }
     for (const secret of [
-      'response-body-secret',
+      'protected-body-secret',
+      'redirect-body-secret',
       'credential-cookie-secret',
       'credential-authorization-secret',
       'redirect-secret',

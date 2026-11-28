@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { globSync, writeFileSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -25,7 +25,7 @@ export async function harFixture(body, options = {}) {
   backend.targets.push(tab);
   const file = path.join(home, 'traffic.har');
   let held;
-  const start = async (flags = []) => {
+  const start = async (flags = ['--content=embed']) => {
     held = harHolder(backend.url, ['har-start', '--tab', 'TAB', ...flags, file], home);
     await held.event('ready');
     return held;
@@ -42,6 +42,7 @@ export async function harFixture(body, options = {}) {
   };
   const request = (id, url, headers = {}, extra = {}) =>
     send('Network.requestWillBeSent', {
+      frameId: 'TAB',
       requestId: id,
       loaderId: 'L',
       timestamp: 1,
@@ -107,6 +108,7 @@ test('HAR stop retains traffic absorbed while finalizing another completed reque
         request('TAIL', 'https://example.test/tail');
         response('TAIL', 'https://example.test/tail');
         send('Network.requestWillBeSent', {
+          frameId: 'TAB',
           requestId: 'DENIED',
           loaderId: 'L',
           documentURL: 'https://vault.sliccy.ai/',
@@ -200,6 +202,7 @@ test('HAR sizes come from the finished load and protected responses still carry 
     await start(['--content', 'embed']);
     const load = (id, url, finished, documentURL = tab.url) => {
       send('Network.requestWillBeSent', {
+        frameId: 'TAB',
         requestId: id,
         loaderId: 'L',
         timestamp: 1,
@@ -258,9 +261,792 @@ test('HAR sizes come from the finished load and protected responses still carry 
   });
 });
 
-test('HAR captures ordinary traffic, atomically checkpoints, strips credentials and omits bodies', async () => {
-  await harFixture(async ({ home, backend, file, start, request, response, checkpoint }) => {
+test('HAR embeds inline text and byte entries without inventing missing request data', async () => {
+  await harFixture(
+    async ({ start, backend, request, response, checkpoint }) => {
+      await start();
+      const post = (id, mime, data) => {
+        const url = `https://example.test/${id}`;
+        const headers = { 'Content-Type': mime };
+        request(
+          id,
+          url,
+          {},
+          { request: { url, method: 'POST', headers, hasPostData: true, ...data } }
+        );
+        response(id, url);
+      };
+      const chunks = (...parts) =>
+        parts.map((part) => ({ bytes: Buffer.from(part).toString('base64') }));
+      post('form', 'application/x-www-form-urlencoded;charset=UTF-8', {
+        postData: 'item=caf%C3%A9&item=two+words',
+      });
+      post('binary', 'application/octet-stream', { postDataEntries: chunks([0, 255], [128, 1]) });
+      post('redacted', 'text/plain', {
+        postDataEntries: chunks('https://seven.sli', 'ccy.ai/private?secret=yes'),
+      });
+      post('empty', 'text/plain', { postData: '' });
+      post('unavailable', 'text/plain', {});
+      const { log } = await checkpoint(5);
+      const [form, binary, redacted, empty, unavailable] = log.entries.map(
+        (entry) => entry.request
+      );
+      assert.equal(form.postData.params, undefined);
+      assert.equal(form.postData.text, 'item=caf%C3%A9&item=two+words');
+      assert.equal(binary.postData.encoding, 'base64');
+      assert.deepEqual([...Buffer.from(binary.postData.text, 'base64')], [0, 255, 128, 1]);
+      assert.equal(binary.bodySize, 4);
+      assert.equal(redacted.postData.text, 'https://seven.sliccy.ai');
+      assert.equal(empty.postData.text, '');
+      assert.equal(empty.bodySize, 0);
+      assert.equal(unavailable.postData, undefined);
+      assert.deepEqual(
+        backend.calls
+          .filter((call) => call.method === 'Network.getRequestPostData')
+          .map((call) => call.params.requestId),
+        ['unavailable']
+      );
+    },
+    { refuseWhen: (message) => message.method === 'Network.getRequestPostData' }
+  );
+});
+
+test('HAR reads a bounded ordinary fetch before continuing its response, not after a racing navigation', async () => {
+  await harFixture(
+    async ({ backend, tab, start, send, request, response, checkpoint }) => {
+      await start();
+      const url = 'https://example.test/api';
+      request('R', url, {}, { request: { url, method: 'POST', headers: {}, postData: 'posted' } });
+      send('Fetch.requestPaused', {
+        requestId: 'FETCH',
+        networkId: 'R',
+        frameId: 'TAB',
+        resourceType: 'Fetch',
+        request: { url, method: 'POST', headers: {} },
+        responseStatusCode: 200,
+        responseHeaders: [
+          { name: 'Content-Length', value: '8' },
+          { name: 'Content-Type', value: 'text/plain' },
+        ],
+      });
+      const continued = AbortSignal.timeout(5000);
+      while (
+        !backend.calls.some(
+          (call) => call.method === 'Fetch.continueResponse' && call.params.requestId === 'FETCH'
+        )
+      ) {
+        continued.throwIfAborted();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      tab.loaderId = 'NEXT';
+      response('R', url);
+      const { log } = await checkpoint(1);
+      assert.equal(log.entries[0].response.content.text, 'captured');
+      assert.equal(log.entries[0].request.postData.text, 'posted');
+      assert.ok(!backend.calls.some((call) => call.method === 'Network.getResponseBody'));
+    },
+    {
+      intercept(message, send) {
+        if (message.method !== 'Fetch.getResponseBody') return false;
+        send({
+          id: message.id,
+          sessionId: message.sessionId,
+          result: { body: Buffer.from('captured').toString('base64'), base64Encoded: true },
+        });
+        return true;
+      },
+    }
+  );
+});
+
+for (const source of [
+  'event postData',
+  'event postDataEntries',
+  'Network.getRequestPostData',
+  'Fetch.getResponseBody text',
+  'Fetch.getResponseBody base64',
+  'Fetch.getResponseBody base64 unknown MIME',
+  'Fetch.getResponseBody base64 non-UTF-8',
+  'Network.getResponseBody text',
+  'Network.getResponseBody base64',
+]) {
+  for (const origin of ['https://seven.sliccy.ai', 'https://ims-na1.adobelogin.com'])
+    test(`HAR redacts ${new URL(origin).hostname} inside ${source}`, async () => {
+      const secret = `posted ${origin}/auth/callback?code=body-secret`;
+      const invalid = source.endsWith('non-UTF-8');
+      const bytes = invalid
+        ? Buffer.concat([Buffer.from([255]), Buffer.from(secret)])
+        : Buffer.from(secret);
+      const encoded = bytes.toString('base64');
+      const isRequest = source.startsWith('event') || source === 'Network.getRequestPostData';
+      const early = source.startsWith('Fetch.');
+      let continued;
+      const resumed = new Promise((resolve) => {
+        continued = resolve;
+      });
+      await harFixture(
+        async ({ start, backend, request, response, send, checkpoint }) => {
+          await start();
+          const url = 'https://example.test/ordinary';
+          const data =
+            source === 'event postData'
+              ? { postData: secret }
+              : source === 'event postDataEntries'
+                ? { postDataEntries: [{ bytes: encoded }] }
+                : {};
+          request(
+            'R',
+            url,
+            {},
+            {
+              request: {
+                url,
+                method: isRequest ? 'POST' : 'GET',
+                headers: {},
+                hasPostData: isRequest,
+                ...data,
+              },
+            }
+          );
+          if (early) {
+            send('Fetch.requestPaused', {
+              requestId: 'F',
+              networkId: 'R',
+              frameId: 'TAB',
+              resourceType: 'Fetch',
+              request: { url, method: 'GET', headers: {} },
+              responseStatusCode: 200,
+              responseHeaders: [
+                {
+                  name: 'Content-Type',
+                  value: source.endsWith('unknown MIME') ? 'application/x-test' : 'text/plain',
+                },
+                { name: 'Content-Length', value: String(bytes.length) },
+              ],
+            });
+            await resumed;
+          }
+          response('R', url);
+          const { log } = await checkpoint(1);
+          const [entry] = log.entries;
+          const payload = isRequest ? entry.request.postData : entry.response.content;
+          const text =
+            payload.encoding === 'base64'
+              ? Buffer.from(payload.text, 'base64').toString()
+              : payload.text;
+          assert.equal(text, invalid ? undefined : `posted ${origin}`);
+          assert.ok(!JSON.stringify(log).includes('body-secret'));
+          if (!source.startsWith('event'))
+            assert.ok(backend.calls.some((call) => call.method === source.split(' ')[0]));
+          if (early && !invalid)
+            assert.ok(!backend.calls.some((call) => call.method === 'Network.getResponseBody'));
+        },
+        {
+          intercept(message, send) {
+            if (message.method === 'Fetch.continueResponse' && message.params.requestId === 'F')
+              continued();
+            if (
+              message.method !== source.split(' ')[0] &&
+              !(invalid && message.method === 'Network.getResponseBody')
+            )
+              return false;
+            const result =
+              source === 'Network.getRequestPostData'
+                ? { postData: secret }
+                : {
+                    body: source.includes('base64') ? encoded : secret,
+                    base64Encoded: source.includes('base64'),
+                  };
+            send({ id: message.id, sessionId: message.sessionId, result });
+            return true;
+          },
+        }
+      );
+    });
+}
+
+test('record URL exports ordinary navigation queries with protected nested URLs reduced to their origins', async () => {
+  const home = await mkdtemp(path.join(tmpdir(), 'slicc-har-record-'));
+  const outer = new URL('https://example.test/start');
+  outer.searchParams.set('ims', 'https://ims-na1.adobelogin.com/authorize?code=nested-value');
+  outer.searchParams.set('relay', 'https://www.sliccy.ai/auth/callback?state=nested-value');
+  outer.searchParams.set('note', 'a&b');
+  const url = outer.href;
+  let issued;
+  const navigation = new Promise((r) => {
+    issued = r;
+  });
+  const backend = await fakeCdp({
+    intercept(message, send) {
+      if (message.method !== 'Page.navigate' || message.params.url !== url) return false;
+      const tab = backend.targets.at(-1);
+      const loaderId = 'LANDED';
+      const frame = {
+        id: tab.targetId,
+        loaderId,
+        url,
+        securityOrigin: 'https://example.test',
+      };
+      Object.assign(tab, { url: frame.url, loaderId, frame });
+      const event = (method, params) => send({ method, params, sessionId: message.sessionId });
+      event('Network.requestWillBeSent', {
+        frameId: frame.id,
+        loaderId,
+        requestId: 'NAV',
+        documentURL: frame.url,
+        type: 'Document',
+        request: { url, method: 'GET', headers: {} },
+      });
+      event('Page.frameNavigated', { frame });
+      event('Network.responseReceived', {
+        requestId: 'NAV',
+        response: { url: frame.url, status: 200, headers: {} },
+      });
+      event('Network.loadingFinished', { requestId: 'NAV' });
+      send({
+        id: message.id,
+        sessionId: message.sessionId,
+        result: { loaderId, frameId: frame.id },
+      });
+      issued();
+      return true;
+    },
+  });
+  const held = harHolder(backend.url, ['record', url], home);
+  try {
+    const ready = await held.event('ready');
+    await navigation;
+    held.child.stdin.end();
+    const result = await held.ended;
+    assert.equal(result.code, 0, result.stderr);
+    const { log } = JSON.parse(await readFile(ready.path, 'utf8'));
+    assert.equal(log.entries.length, 1, JSON.stringify(log));
+    const request = log.entries[0].request;
+    assert.ok(!JSON.stringify(request).includes('nested-value'), JSON.stringify(request));
+    assert.deepEqual(request.queryString, [
+      { name: 'ims', value: 'https://ims-na1.adobelogin.com' },
+      { name: 'relay', value: 'https://www.sliccy.ai' },
+      { name: 'note', value: 'a&b' },
+    ]);
+  } finally {
+    held.child.kill('SIGKILL');
+    await backend.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('HAR leaves an ordinary document redirect to IMS to Chrome without recording the credential hop', async () => {
+  await harFixture(async ({ backend, start, send, request, response, checkpoint }) => {
+    await start();
+    const url = 'https://example.test/out',
+      ims = 'https://ims-na1.adobelogin.com/authorize?state=ims-marker';
+    const session = backend.calls.find(
+      (c) => c.method === 'Target.setAutoAttach' && c.params.autoAttach
+    ).sessionId;
+    request('R', url, {}, { type: 'Document' });
+    send('Fetch.requestPaused', {
+      requestId: 'F',
+      networkId: 'R',
+      resourceType: 'Document',
+      frameId: 'TAB',
+      request: { url, method: 'GET', headers: {} },
+      responseStatusCode: 302,
+      responseHeaders: [{ name: 'Location', value: ims }],
+    });
+    const deadline = AbortSignal.timeout(5000);
+    while (
+      !backend.calls.some(
+        (c) =>
+          c.sessionId === session &&
+          c.params.requestId === 'F' &&
+          c.method.startsWith('Fetch.continue')
+      )
+    ) {
+      deadline.throwIfAborted();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    request(
+      'R',
+      ims,
+      {},
+      { type: 'Document', redirectResponse: { url, status: 302, headers: { Location: ims } } }
+    );
+    response('R', ims);
+    const { log } = await checkpoint();
+    assert.ok(!JSON.stringify(log).includes('ims-marker'));
+    assert.ok(!log.entries.some((e) => e.request.url.startsWith('https://ims-na1')));
+    assert.ok(
+      !backend.calls.some((c) => c.method === 'Fetch.failRequest' && c.params.requestId === 'F')
+    );
+    assert.ok(
+      backend.calls.some(
+        (c) =>
+          c.sessionId === session &&
+          c.params.requestId === 'F' &&
+          ['Fetch.continueRequest', 'Fetch.continueResponse'].includes(c.method)
+      )
+    );
+  });
+});
+
+test('HAR waits for expected extra info and checks redirect response headers before recording a hop', async () => {
+  await harFixture(async ({ start, request, response, send, checkpoint }) => {
+    await start();
+    const url = 'https://example.test/source',
+      next = 'https://example.test/next',
+      ims = 'https://ims-na1.adobelogin.com/private';
+    const post = (id) =>
+      request(
+        id,
+        url,
+        {},
+        { request: { url, method: 'POST', headers: {}, postData: 'not-recorded' } }
+      );
+    post('REDIRECT');
+    request(
+      'REDIRECT',
+      next,
+      {},
+      { redirectResponse: { url, status: 302, headers: { Location: next, Referer: ims } } }
+    );
+    response('REDIRECT', next);
+    post('LATE');
+    send('Network.responseReceived', {
+      requestId: 'LATE',
+      hasExtraInfo: true,
+      response: { url, status: 200, headers: {} },
+    });
+    send('Network.loadingFinished', { requestId: 'LATE' });
+    const first = await checkpoint();
+    assert.equal(first.log.entries.length, 0, JSON.stringify(first));
+    send('Network.requestWillBeSentExtraInfo', {
+      requestId: 'LATE',
+      headersText: `Referer: ${ims}`,
+    });
+    send('Network.responseReceivedExtraInfo', { requestId: 'LATE', statusCode: 200, headers: {} });
+    request('OK', next);
+    response('OK', next);
+    const last = await checkpoint(1);
+    assert.equal(last.log.entries[0].request.url, next);
+  });
+});
+
+test('HAR does not use preceding redirect extra headers for a failed later hop', async () => {
+  await harFixture(async ({ start, request, send, checkpoint }) => {
+    await start();
+    const a = 'https://example.test/a',
+      b = 'https://example.test/b';
+    request('R', a);
+    request('R', b, {}, { redirectResponse: { url: a, status: 302, headers: { Location: b } } });
+    send('Network.responseReceivedExtraInfo', {
+      requestId: 'R',
+      statusCode: 302,
+      headers: { Location: b, 'X-Hop': 'first' },
+    });
+    send('Network.loadingFailed', { requestId: 'R', timestamp: 3 });
+    const { log } = await checkpoint();
+    assert.deepEqual(
+      log.entries.map((e) => e.request.url),
+      [a]
+    );
+  });
+});
+
+test('HAR embeds completed ordinary disk-cache and service-worker responses only when requested', async () => {
+  await harFixture(async ({ start, request, send, checkpoint }) => {
+    await start(['--content=embed']);
+    for (const source of ['fromDiskCache', 'fromServiceWorker']) {
+      const url = `https://example.test/${source}`;
+      request(source, url);
+      send('Network.responseReceived', {
+        requestId: source,
+        loaderId: 'L',
+        frameId: 'TAB',
+        type: 'Fetch',
+        hasExtraInfo: false,
+        response: {
+          url,
+          status: 200,
+          statusText: 'OK',
+          protocol: 'h2',
+          encodedDataLength: 0,
+          mimeType: 'text/plain',
+          headers: { 'content-type': 'text/plain', 'cache-control': 'public, max-age=3600' },
+          fromDiskCache: source === 'fromDiskCache',
+          fromServiceWorker: source === 'fromServiceWorker',
+          ...(source === 'fromServiceWorker'
+            ? { serviceWorkerResponseSource: 'cache-storage', cacheStorageCacheName: 'assets-v1' }
+            : {}),
+        },
+      });
+      send('Network.loadingFinished', { requestId: source, timestamp: 1.2, encodedDataLength: 0 });
+    }
+    const { log } = await checkpoint(2);
+    assert.deepEqual(
+      log.entries.map((e) => e.response.content.text),
+      ['ordinary-body', 'ordinary-body']
+    );
+  });
+});
+
+test('HAR keeps both ordinary redirect hops while their promised extra info arrives later', async () => {
+  await harFixture(async ({ start, file, request, send, checkpoint }) => {
     const held = await start();
+    const a = 'https://example.test/a',
+      b = 'https://example.test/b';
+    request('R', a);
+    request(
+      'R',
+      b,
+      {},
+      {
+        redirectHasExtraInfo: true,
+        redirectResponse: { url: a, status: 302, headers: { Location: b } },
+      }
+    );
+    send('Network.responseReceived', {
+      requestId: 'R',
+      hasExtraInfo: true,
+      response: { url: b, status: 200, headers: {} },
+    });
+    send('Network.loadingFinished', { requestId: 'R' });
+    assert.equal((await checkpoint()).log.entries.length, 0);
+    for (const code of [302, 200]) {
+      send('Network.requestWillBeSentExtraInfo', { requestId: 'R', headers: {} });
+      send('Network.responseReceivedExtraInfo', { requestId: 'R', statusCode: code, headers: {} });
+    }
+    held.child.stdin.end();
+    assert.equal((await held.ended).code, 0);
+    const { log } = JSON.parse(await readFile(file, 'utf8'));
+    assert.deepEqual(
+      log.entries.map((e) => e.request.url),
+      [a, b]
+    );
+  });
+});
+
+for (const name of ['Origin', 'Referer'])
+  test(`HAR checks ${name} on a Fetch response before admission`, async () => {
+    await harFixture(async ({ start, backend, request, response, send, checkpoint }) => {
+      await start();
+      const url = 'https://example.test/ordinary';
+      request('R', url);
+      send('Fetch.requestPaused', {
+        requestId: 'F',
+        networkId: 'R',
+        frameId: 'TAB',
+        resourceType: 'Fetch',
+        request: { url, method: 'GET', headers: {} },
+        responseStatusCode: 200,
+        responseHeaders: [
+          { name, value: 'https://ims-na1.adobelogin.com/private' },
+          { name: 'Content-Length', value: '9' },
+        ],
+      });
+      response('R', url);
+      request('OK', `${url}/ok`);
+      response('OK', `${url}/ok`);
+      const { log } = await checkpoint();
+      assert.deepEqual(
+        log.entries.map((e) => e.request.url),
+        [`${url}/ok`]
+      );
+      assert.ok(
+        !backend.calls.some(
+          (c) => ['R', 'F'].includes(c.params.requestId) && c.method.endsWith('getResponseBody')
+        )
+      );
+    });
+  });
+
+for (const dest of [
+  'https://ims-na1.adobelogin.com/authorize?client_id=id&state=private',
+  'https://www.sliccy.ai/auth/callback?code=private&state=private',
+])
+  test(`HAR serializes guarded redirects with an ordinary source containing ${new URL(dest).hostname}`, async () => {
+    await harFixture(async ({ start, request, send, checkpoint }) => {
+      await start();
+      const outer = 'https://example.test/start?next=' + encodeURIComponent(dest),
+        location = 'https://seven.sliccy.ai/private';
+      request('R', outer);
+      send('Fetch.requestPaused', {
+        requestId: 'F',
+        networkId: 'R',
+        resourceType: 'Fetch',
+        frameId: 'TAB',
+        request: { url: outer, method: 'GET', headers: {} },
+        responseStatusCode: 302,
+        responseHeaders: [{ name: 'Location', value: location }],
+      });
+      const har = await checkpoint();
+      assert.equal(har.log.entries.length, 1, JSON.stringify(har));
+      const serialized = JSON.stringify(har);
+      for (const marker of [new URL(dest).hostname, 'client_id', 'state=', 'code='])
+        assert.ok(!serialized.includes(marker), serialized);
+    });
+  });
+
+test('HAR discards an early Fetch read across a credential commit and ordinary return', async () => {
+  let continued;
+  const resumed = new Promise((r) => {
+    continued = r;
+  });
+  await harFixture(
+    async ({ start, request, response, send, checkpoint }) => {
+      await start();
+      const url = 'https://example.test/r';
+      request('R', url);
+      send('Fetch.requestPaused', {
+        requestId: 'F',
+        networkId: 'R',
+        frameId: 'TAB',
+        resourceType: 'Fetch',
+        request: { url, method: 'GET', headers: {} },
+        responseStatusCode: 200,
+        responseHeaders: [{ name: 'Content-Length', value: '5' }],
+      });
+      await resumed;
+      response('R', url);
+      const { log } = await checkpoint(1);
+      assert.equal(log.entries[0].response.content.text, undefined);
+    },
+    {
+      intercept(message, send) {
+        if (message.method === 'Fetch.continueResponse' && message.params.requestId === 'F')
+          continued();
+        if (message.method !== 'Fetch.getResponseBody') return false;
+        for (const origin of ['https://ims-na1.adobelogin.com', 'https://example.test'])
+          send({
+            method: 'Page.frameNavigated',
+            sessionId: message.sessionId,
+            params: {
+              frame: { url: `${origin}/`, id: 'TAB', loaderId: 'L', securityOrigin: origin },
+            },
+          });
+        send({
+          id: message.id,
+          sessionId: message.sessionId,
+          result: { body: 'first', base64Encoded: false },
+        });
+        return true;
+      },
+    }
+  );
+});
+
+test('HAR omits response-stage header ambiguity and failed-hop bodies before late guards arrive', async () => {
+  await harFixture(async ({ start, request, send, checkpoint }) => {
+    await start(['--content=embed', '--include-credentials']);
+    const url = 'https://example.test/source';
+    const post = (id) =>
+      request(
+        id,
+        url,
+        {},
+        {
+          request: {
+            url,
+            method: 'POST',
+            headers: { Authorization: 'not-exported' },
+            postData: 'not-exported',
+          },
+        }
+      );
+    post('PROJECTED');
+    send('Fetch.requestPaused', {
+      requestId: 'F',
+      networkId: 'PROJECTED',
+      frameId: 'TAB',
+      resourceType: 'Fetch',
+      request: { url, method: 'POST', headers: {} },
+      responseStatusCode: 302,
+      responseHeaders: [
+        { name: 'Location', value: 'https://seven.sliccy.ai/private' },
+        { name: 'Origin', value: 'https://ims-na1.adobelogin.com' },
+      ],
+    });
+    post('FAILED');
+    send('Network.responseReceivedExtraInfo', {
+      requestId: 'FAILED',
+      statusCode: 302,
+      headers: { Location: 'https://example.test/next' },
+    });
+    send('Network.loadingFailed', { requestId: 'FAILED' });
+    const first = await checkpoint();
+    assert.ok(!JSON.stringify(first).includes('not-exported'));
+    assert.ok(!first.log.entries.some((e) => e.response.redirectURL.includes('seven')));
+    send('Network.requestWillBeSentExtraInfo', {
+      requestId: 'FAILED',
+      headers: { Referer: 'https://ims-na1.adobelogin.com' },
+    });
+  });
+});
+
+const hiddenHarUrls = {
+  'seven protected origin': 'https://seven.sliccy.ai/private?password=hidden-marker',
+  'relay callback with code and state':
+    'https://www.sliccy.ai/auth/callback?code=hidden-marker&state=hidden-marker',
+  'protected suffix and callback path': 'http://sub.app.sliccy.ai/auth/callback?code=hidden-marker',
+  'vault host': 'https://vault.sliccy.ai/private?key=hidden-marker',
+  'lease-pilot kept origin': 'https://lease-pilot.sliccy.ai/private?key=hidden-marker',
+  'IMS production sign-in client':
+    'https://ims-na1.adobelogin.com/ims/authorize?client_id=experience-catalyst-prod&redirect_uri=https%3A%2F%2Fwww.sliccy.ai%2Fauth%2Fcallback&state=hidden-marker',
+  'IMS staging credential floor':
+    'https://ims-na1-stg1.adobelogin.com/ims/authorize?client_id=stored-id&state=hidden-marker',
+};
+
+for (const [name, hidden] of Object.entries(hiddenHarUrls)) {
+  test(`HAR excludes ${name} on request, response, Referer and redirect hops`, async () => {
+    await harFixture(async ({ start, backend, request, response, checkpoint, send }) => {
+      await start();
+      const post = (id, url, extra = {}) =>
+        request(
+          id,
+          url,
+          {},
+          {
+            request: {
+              url,
+              method: 'POST',
+              headers: { Authorization: 'hidden-marker' },
+              postData: 'hidden-marker',
+            },
+            ...extra,
+          }
+        );
+      const ordinary = 'https://example.test/';
+      post('REQUEST', hidden);
+      response('REQUEST', ordinary);
+      post('RESPONSE', ordinary);
+      response('RESPONSE', hidden, { 'Set-Cookie': 'private=hidden-marker' });
+      request('REFERER', ordinary, { Referer: hidden, Authorization: 'hidden-marker' });
+      response('REFERER', ordinary, { 'Set-Cookie': 'private=hidden-marker' });
+      request('HOP', `${ordinary}redirect`);
+      send('Network.responseReceivedExtraInfo', {
+        requestId: 'HOP',
+        statusCode: 302,
+        headers: { Location: hidden },
+      });
+      send('Network.loadingFailed', { requestId: 'HOP', timestamp: 1.2, errorText: 'blocked' });
+      request('OK', `${ordinary}ok`);
+      response('OK', `${ordinary}ok`);
+      const { log } = await checkpoint();
+      assert.ok(log.entries.some((e) => e.request.url.endsWith('/ok')));
+      assert.ok(!JSON.stringify(log).includes('hidden-marker'), JSON.stringify(log));
+      for (const entry of log.entries.filter((e) => !e.request.url.endsWith('/ok'))) {
+        assert.ok(entry.request.url.startsWith(ordinary));
+        assert.equal(entry.request.postData, undefined);
+        assert.equal(entry.response.content.text, undefined);
+        if (entry.response.redirectURL)
+          assert.equal(entry.response.redirectURL, new URL(hidden).origin);
+      }
+      assert.ok(
+        !backend.calls.some(
+          (c) => /getResponseBody|getRequestPostData/.test(c.method) && c.params.requestId !== 'OK'
+        )
+      );
+    });
+  });
+}
+
+test('HAR redacts protected URLs in ordinary form fields, JSON secrets, and nested request queries, not arbitrary passwords or tokens', async () => {
+  await harFixture(async ({ start, request, response, checkpoint }) => {
+    await start();
+    const relay = hiddenHarUrls['relay callback with code and state'];
+    const url = 'https://example.test/submit?next=https://seven.sliccy.ai/path?token=hidden-marker';
+    for (const [id, mime, text] of [
+      [
+        'form',
+        'application/x-www-form-urlencoded',
+        new URLSearchParams({
+          password: 'ordinary-password',
+          token: 'ordinary-token',
+          callback: relay,
+        }).toString(),
+      ],
+      [
+        'json',
+        'application/json',
+        JSON.stringify({ password: 'ordinary-password', token: 'ordinary-token', secret: relay }),
+      ],
+    ]) {
+      request(
+        id,
+        url,
+        {},
+        { request: { url, method: 'POST', headers: { 'Content-Type': mime }, postData: text } }
+      );
+      response(id, url);
+    }
+    const { log } = await checkpoint();
+    assert.equal(log.entries.length, 2, JSON.stringify(log));
+    assert.ok(!JSON.stringify(log).includes('hidden-marker'), JSON.stringify(log));
+    for (const { request } of log.entries) {
+      assert.equal(new URL(request.url).searchParams.get('next'), 'https://seven.sliccy.ai');
+      assert.match(request.postData.text, /ordinary-password/);
+      assert.match(request.postData.text, /ordinary-token/);
+    }
+  });
+});
+
+test('HAR omits over-limit and streaming bodies without issuing body reads', async () => {
+  await harFixture(async ({ backend, start, request, send, checkpoint }) => {
+    await start();
+    for (const [id, headers] of [
+      ['large', { 'Content-Length': '8388609' }],
+      ['stream', { 'Content-Type': 'text/event-stream' }],
+    ]) {
+      const url = `https://example.test/${id}`;
+      request(
+        id,
+        url,
+        {},
+        {
+          request: {
+            url,
+            method: 'POST',
+            headers: { 'Content-Length': '8388609' },
+            hasPostData: true,
+          },
+        }
+      );
+      send('Network.responseReceived', {
+        requestId: id,
+        timestamp: 1.1,
+        response: {
+          url,
+          headers,
+          status: 200,
+          mimeType: headers['Content-Type'] ?? 'application/octet-stream',
+        },
+      });
+      send('Network.loadingFinished', { requestId: id, timestamp: 1.2 });
+    }
+    const { log } = await checkpoint(2);
+    for (const entry of log.entries) {
+      assert.equal(entry.response.content.text, undefined);
+      assert.equal(entry.request.postData, undefined);
+    }
+    assert.ok(!backend.calls.some((c) => /getResponseBody|getRequestPostData/.test(c.method)));
+  });
+});
+
+test('HAR without a content flag remains metadata only', async () => {
+  await harFixture(async ({ start, request, response, checkpoint, backend }) => {
+    await start([]);
+    const url = 'https://example.test/data';
+    request('R', url, {}, { request: { url, method: 'POST', headers: {}, postData: 'ordinary' } });
+    response('R', url);
+    const { log } = await checkpoint(1);
+    assert.equal(log.entries[0].request.postData, undefined);
+    assert.equal(log.entries[0].response.content.text, undefined);
+    assert.ok(!backend.calls.some((c) => /getResponseBody|getRequestPostData/.test(c.method)));
+  });
+});
+
+test('HAR --content omit atomically checkpoints metadata without bodies or credentials', async () => {
+  await harFixture(async ({ home, backend, file, start, request, response, checkpoint }) => {
+    const held = await start(['--content=omit']);
     const ready = await held.event('ready');
     assert.match(ready.recordingId, /^rec-/);
     assert.equal(ready.path, file);
@@ -270,12 +1056,14 @@ test('HAR captures ordinary traffic, atomically checkpoints, strips credentials 
     const again = await harCommand(backend.url, ['har-start', file], home);
     assert.equal(again.code, 1);
     assert.match(again.stderr, /already in progress/);
-    request('R', 'https://example.test/api?q=one', {
+    const url = 'https://example.test/api?q=one';
+    const headers = {
       Cookie: 'credential-cookie',
       Authorization: 'credential-authorization',
       'Proxy-Authorization': 'credential-proxy',
       Accept: 'text/plain',
-    });
+    };
+    request('R', url, {}, { request: { url, method: 'POST', headers, hasPostData: true } });
     response('R', 'https://example.test/api?q=one', {
       'Set-Cookie': 'credential-set-cookie',
       'X-OK': 'yes',
@@ -320,7 +1108,12 @@ test('HAR rejects protected and unknown URLs and bodies, redacts redirect carrie
       'unknown://private/secret',
       'not-a-url',
     ].entries()) {
-      request(`BAD${index}`, url);
+      request(
+        `BAD${index}`,
+        url,
+        {},
+        { request: { url, method: 'POST', headers: {}, hasPostData: true } }
+      );
       response(`BAD${index}`, url, { 'Set-Cookie': 'protected-cookie' });
     }
     request('REDIRECT', 'https://example.test/redirect');
@@ -339,6 +1132,7 @@ test('HAR rejects protected and unknown URLs and bodies, redacts redirect carrie
       ],
     });
     send('Network.requestWillBeSent', {
+      frameId: 'TAB',
       requestId: 'REDIRECT',
       timestamp: 1.1,
       wallTime: 1700000000,
@@ -379,7 +1173,9 @@ test('HAR rejects protected and unknown URLs and bodies, redacts redirect carrie
     assert.ok(!JSON.stringify(har).includes('protected-cookie'));
     assert.ok(!JSON.stringify(har).includes('seven-secret'));
     assert.ok(!JSON.stringify(har).includes('vault-secret'));
-    const bodyCalls = backend.calls.filter((call) => call.method === 'Network.getResponseBody');
+    const bodyCalls = backend.calls.filter((call) =>
+      ['Network.getResponseBody', 'Network.getRequestPostData'].includes(call.method)
+    );
     assert.deepEqual(
       bodyCalls.map((call) => call.params.requestId),
       ['OK']
@@ -553,7 +1349,7 @@ test('HAR keeps the main document of the resumed loader when its loading complet
   await harFixture(async ({ home, backend, tab, file, start, send, request, response }) => {
     tab.url = 'about:blank';
     tab.loaderId = 'BLANK';
-    const held = await start();
+    const held = await start(['--content=omit']);
     await held.event('paused');
     const trees = () => backend.calls.filter((call) => call.method === 'Page.getFrameTree').length;
     const absorbed = async () => {
@@ -696,6 +1492,50 @@ test('HAR retains ordinary redirect sources delivered through Network extra-info
     const result = await harCommand(backend.url, ['har-stop'], home);
     assert.equal(result.code, 0, result.stderr);
     assert.equal((await held.ended).code, 0);
+  });
+});
+
+test('HAR preserves the existing output at startup and replaces a final symlink without changing its referent', {
+  skip: process.platform === 'win32',
+}, async () => {
+  await harFixture(async ({ file, home, start, request, response, checkpoint }) => {
+    const target = path.join(home, 'previous');
+    await writeFile(target, 'previous archive');
+    await chmod(target, 0o644);
+    await symlink(target, file);
+    await start();
+    assert.equal(await readFile(file, 'utf8'), 'previous archive');
+    request('R', 'https://example.test/current');
+    response('R', 'https://example.test/current');
+    const har = await checkpoint(1);
+    assert.equal(har.log.version, '1.2');
+    assert.equal((await stat(file)).mode & 0o777, 0o600);
+    assert.equal((await stat(target)).mode & 0o777, 0o644);
+    assert.equal(await readFile(target, 'utf8'), 'previous archive');
+  });
+});
+
+test('HAR keeps authoritative response headers for a 200 next to 304 extra info and rejects a child frame', async () => {
+  await harFixture(async ({ start, send, request, response, checkpoint }) => {
+    await start();
+    const url = 'https://example.test/current';
+    request('CHILD', url, { 'X-Child': 'child-only' }, { frameId: 'CHILD', loaderId: 'child' });
+    response('CHILD', url, { 'X-Child': 'child-only' });
+    request('R', url);
+    send('Network.responseReceivedExtraInfo', {
+      requestId: 'R',
+      statusCode: 304,
+      headers: { 'X-Value': 'other-hop' },
+    });
+    response('R', url, { 'X-Value': 'current' });
+    const har = await checkpoint();
+    assert.equal(har.log.entries.length, 1);
+    assert.ok(!JSON.stringify(har).includes('other-hop'));
+    assert.ok(!JSON.stringify(har).includes('child-only'));
+    assert.equal(
+      har.log.entries[0].response.headers.find((h) => h.name === 'X-Value').value,
+      'current'
+    );
   });
 });
 

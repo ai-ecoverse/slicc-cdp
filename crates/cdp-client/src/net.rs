@@ -586,7 +586,7 @@ pub fn encode_client_frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8>
 }
 
 pub(crate) fn connection_closed(message: &str) -> bool {
-    message == CONNECTION_CLOSED || message.starts_with("websocket closed")
+    message == CONNECTION_CLOSED || message == "websocket reply exceeds limit" || message.starts_with("websocket closed")
 }
 
 fn buffered_close(buf: &[u8]) -> Option<String> {

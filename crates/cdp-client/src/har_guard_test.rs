@@ -425,6 +425,55 @@ fn extension_style_refusal_emits_notice_and_leaves_recording_possible() {
 }
 
 #[test]
+fn har_credential_scope_does_not_change_interception_and_ends_at_stop_or_crash() {
+    let (mut cdp, _) = client();
+    let ims = "https://ims-na1.adobelogin.com/ims/authorize";
+    for crash in [false, true] {
+        cdp.har_auto_attach("H").unwrap();
+        assert!(cdp.har_recording_session("H"));
+        assert!(cdp.har_guard().url(ims));
+        assert!(!cdp.guard().url(ims));
+        if crash { cdp.absorb(json!({"method":"Inspector.targetCrashed","sessionId":"H","params":{}})); }
+        else { cdp.har_stop("H"); }
+        assert!(!cdp.har_recording_session("H"));
+        assert!(!cdp.har_guard().url(ims));
+    }
+}
+
+#[test]
+fn creator_crash_invalidates_workers_and_queued_worker_attaches() {
+    let (mut cdp, state) = client();
+    cdp.har_auto_attach("H").unwrap();
+    cdp.absorb(worker_attach("H", "BEFORE", "https://ordinary.test/w.js", true));
+    assert!(cdp.har_owns("BEFORE"));
+    cdp.absorb(json!({"method":"Inspector.targetCrashed","sessionId":"H","params":{}}));
+    cdp.absorb(json!({"method":"Network.requestWillBeSent","sessionId":"BEFORE","params":{"requestId":"LATE","request":{"url":"https://ordinary.test/late"}}}));
+    cdp.absorb(worker_attach("H", "QUEUED", "https://ordinary.test/w2.js", true));
+    assert!(!cdp.har_owns("BEFORE"));
+    assert!(!cdp.har_owns("QUEUED"));
+    assert!(state.borrow().sent.iter().any(|m| m["method"] == "Target.detachFromTarget" && m["params"]["sessionId"] == "QUEUED"));
+    assert!(!cdp.har.armed.contains("H"));
+    assert!(!state.borrow().sent.iter().any(|m| m["sessionId"] == "QUEUED" && m["method"] == "Network.enable"));
+}
+
+#[test]
+fn har_limits_unknown_length_body_replies_before_json_parsing() {
+    struct Oversize(Rc<std::cell::Cell<u32>>);
+    impl crate::cdp::Transport for Oversize {
+        fn send_text(&mut self, _: &str) -> Result<(), String> { Ok(()) }
+        fn recv_text(&mut self, _: Instant) -> Result<Option<String>, String> { self.0.set(self.0.get()+1); Ok(Some("x".repeat(12 * 1024 * 1024 + 1))) }
+    }
+    let reads = Rc::new(std::cell::Cell::new(0));
+    let mut cdp = Cdp::from_transport(Box::new(Oversize(reads.clone())));
+    cdp.har.active.insert("H".into());
+    let reply = cdp.raw_call("Network.getResponseBody", json!({"requestId":"compressed"}), Some("H"), Duration::from_secs(1));
+    assert!(reply.unwrap_err().contains("reply exceeds limit"));
+    cdp.har_stop("H");
+    assert!(cdp.pump(Instant::now()+Duration::from_secs(1)).unwrap_err().contains("reply exceeds limit"));
+    assert_eq!(reads.get(),1);
+}
+
+#[test]
 fn stop_releases_all_workers_and_disables_auto_attach() {
     let (mut cdp, state) = client();
     cdp.har_auto_attach("H").unwrap();

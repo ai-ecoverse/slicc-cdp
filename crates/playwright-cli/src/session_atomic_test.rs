@@ -41,6 +41,19 @@ fn session_atomic_publication_preserves_the_old_generation_for_an_open_reader() 
 }
 
 #[test]
+fn empty_har_publication_preserves_a_destination_created_while_staging() {
+    let root = std::env::temp_dir().join(format!("har-create-race-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let path = root.join("out.har");
+    fs::create_dir_all(&root).unwrap();
+    assert!(!path.exists());
+    fs::write(&path, "concurrent archive").unwrap();
+    write_har(&path, false, |_, _| panic!("empty writer must not acquire an existing output")).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "concurrent archive");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn session_atomic_publication_failure_preserves_the_destination_and_removes_its_stage() {
     let root = std::env::temp_dir().join(format!("slicc-state-failure-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
     let path = root.join("directory.json");

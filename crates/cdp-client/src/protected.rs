@@ -18,6 +18,7 @@ pub struct Protected {
     kept: Vec<String>,
     credential: Vec<String>,
     credential_refusal: String,
+    protect_credentials: bool,
 }
 
 const CREDENTIAL_ORIGIN_FLOOR: &[&str] = &[
@@ -97,6 +98,7 @@ impl Protected {
             kept: Vec::new(),
             credential: credential_hosts(&credential.origins),
             credential_refusal: credential.refusal.clone(),
+            protect_credentials: false,
         };
         guard.kept = kept.into_iter().filter(|origin| guard.url(origin)).collect();
         guard
@@ -119,6 +121,10 @@ impl Protected {
         self.credential = credential_hosts(&origins.iter().map(|origin| origin.to_string()).collect::<Vec<_>>());
         self.credential_refusal = refusal.to_string();
         self
+    }
+
+    pub(crate) fn protect_credential_traffic(&mut self) {
+        self.protect_credentials = true;
     }
 
     pub fn credential_refusal(&self) -> &str {
@@ -202,6 +208,7 @@ impl Protected {
     pub(crate) fn redaction_host(&self, host: &str) -> bool {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         self.rules.hosts.contains(&host) || self.extra_hosts.contains(&host)
+            || self.protect_credentials && self.credential.contains(&host)
             || self.rules.domains.iter().any(|domain| under(&host, domain))
     }
 
@@ -214,6 +221,9 @@ impl Protected {
             return !read_only && self.rules.unparseable == "protected" && !matches!(text, "" | "null" | "://");
         };
         let scheme = url.scheme();
+        if self.protect_credentials && matches!(scheme, "http" | "https") && self.credential.contains(&credential_host_of(&url)) {
+            return true;
+        }
         if self
             .rules
             .protected_schemes

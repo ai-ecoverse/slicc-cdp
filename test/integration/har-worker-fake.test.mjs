@@ -41,7 +41,7 @@ async function workerFixture(body, options = {}) {
   try {
     held = harHolder(
       backend.url,
-      ['har-start', '--tab', 'TAB', ...(options.flags ?? []), file],
+      ['har-start', '--tab', 'TAB', ...(options.flags ?? ['--content=embed']), file],
       home
     );
     await held.event('ready');
@@ -87,6 +87,43 @@ async function admitWorker(backend, emitters, held, session = 'WORKER') {
   return { pageSession, pageEmit, workerEmit };
 }
 
+for (const protectedWorker of [false, true])
+  test(`HAR keeps a page and ${protectedWorker ? 'protected' : 'ordinary'} worker request with the same CDP request id separate`, async () => {
+    await workerFixture(async ({ backend, file, held, emitters }) => {
+      const { pageEmit, workerEmit } = await admitWorker(backend, emitters, held);
+      const url = 'https://example.test/page-fetch';
+      pageEmit('Network.requestWillBeSent', {
+        requestId: 'SAME',
+        frameId: 'TAB',
+        loaderId: 'L',
+        documentURL: 'https://example.test/',
+        type: 'Fetch',
+        request: { url, method: 'POST', headers: {}, postData: 'page' },
+      });
+      workerNetwork(
+        workerEmit,
+        'SAME',
+        protectedWorker ? 'https://seven.sliccy.ai/private' : 'https://example.test/worker-fetch',
+        { postData: 'worker' }
+      );
+      pageEmit('Network.responseReceived', {
+        requestId: 'SAME',
+        response: { url, status: 200, mimeType: 'text/plain', headers: {} },
+      });
+      pageEmit('Network.loadingFinished', { requestId: 'SAME' });
+      held.child.stdin.end();
+      const result = await held.ended;
+      assert.equal(result.code, 0, result.stderr);
+      const entries = JSON.parse(await readFile(file, 'utf8')).log.entries;
+      assert.deepEqual(
+        Object.fromEntries(
+          entries.map((e) => [new URL(e.request.url).pathname, e.request.postData.text])
+        ),
+        protectedWorker ? {} : { '/page-fetch': 'page', '/worker-fetch': 'worker' }
+      );
+    });
+  });
+
 function workerNetwork(workerEmit, id, url, options = {}) {
   const params = {
     requestId: id,
@@ -97,7 +134,8 @@ function workerNetwork(workerEmit, id, url, options = {}) {
     type: 'Fetch',
     request: {
       url,
-      method: 'GET',
+      method: options.postData ? 'POST' : 'GET',
+      ...(options.postData ? { postData: options.postData } : {}),
       headers: options.headers ?? {},
       ...(options.headersText ? { headersText: options.headersText } : {}),
     },
@@ -430,6 +468,7 @@ test('extension-style setAutoAttach refusal prints one notice and keeps page rec
       const pageEmit = emitters.get(pageSession);
       assert.ok(pageEmit, `missing emitter for ${pageSession}`);
       pageEmit('Network.requestWillBeSent', {
+        frameId: 'TAB',
         requestId: 'P1',
         loaderId: 'L',
         timestamp: 1,
@@ -693,60 +732,71 @@ test('HAR --content embed refuses ExtraInfo that arrives after responseReceived 
   );
 });
 
-test('HAR --content embed drops a worker body if the creator flips during getResponseBody', async () => {
-  let pageSession;
-  await workerFixture(
-    async ({ home, backend, tab, file, held, emitters }) => {
-      const admitted = await admitWorker(backend, emitters, held);
-      pageSession = admitted.pageSession;
-      const { pageEmit, workerEmit } = admitted;
-      workerNetwork(workerEmit, 'RACE', 'https://example.test/race');
-      pageEmit('Page.frameNavigated', {
-        frame: {
-          id: 'TAB',
-          loaderId: tab.loaderId,
-          url: tab.url,
-          securityOrigin: 'https://example.test',
-        },
-      });
-      await held.event('checkpoint', (event) => event.entries >= 1);
-      const har = JSON.parse(await readFile(file, 'utf8'));
-      const entry = har.log.entries.find(
-        (item) => item.request.url === 'https://example.test/race'
-      );
-      assert.ok(entry, JSON.stringify(har));
-      assert.equal(entry.response.content.text, undefined, JSON.stringify(entry));
-      assert.ok(
-        backend.calls.some(
-          (call) => call.method === 'Network.getResponseBody' && call.params.requestId === 'RACE'
-        )
-      );
-      const stopped = await harCommand(backend.url, ['har-stop'], home);
-      assert.equal(stopped.code, 0, stopped.stderr);
-      assert.equal((await held.ended).code, 0);
-    },
-    {
-      flags: ['--content', 'embed'],
-      intercept(message, send) {
-        if (message.method === 'Network.getResponseBody' && message.params?.requestId === 'RACE') {
-          send({
-            method: 'Page.frameNavigated',
-            sessionId: pageSession,
-            params: {
-              frame: {
-                id: 'TAB',
-                loaderId: 'P',
-                url: 'https://seven.sliccy.ai/',
-                securityOrigin: 'https://seven.sliccy.ai',
-              },
-            },
-          });
-        }
-        return false;
+for (const origin of ['https://seven.sliccy.ai', 'https://ims-na1.adobelogin.com'])
+  test(`HAR --content embed drops a worker body if the creator commits ${new URL(origin).hostname} during getResponseBody`, async () => {
+    let pageSession;
+    await workerFixture(
+      async ({ home, backend, tab, file, held, emitters }) => {
+        const admitted = await admitWorker(backend, emitters, held);
+        pageSession = admitted.pageSession;
+        const { pageEmit, workerEmit } = admitted;
+        workerNetwork(workerEmit, 'RACE', 'https://example.test/race', {
+          postData: 'not-retained',
+        });
+        pageEmit('Page.frameNavigated', {
+          frame: {
+            id: 'TAB',
+            loaderId: tab.loaderId,
+            url: tab.url,
+            securityOrigin: 'https://example.test',
+          },
+        });
+        await held.event('checkpoint', (event) => event.entries >= 1);
+        const har = JSON.parse(await readFile(file, 'utf8'));
+        const entry = har.log.entries.find(
+          (item) => item.request.url === 'https://example.test/race'
+        );
+        assert.ok(entry, JSON.stringify(har));
+        assert.equal(entry.response.content.text, undefined, JSON.stringify(entry));
+        assert.equal(entry.request.postData, undefined, JSON.stringify(entry));
+        assert.ok(
+          backend.calls.some(
+            (call) => call.method === 'Network.getResponseBody' && call.params.requestId === 'RACE'
+          )
+        );
+        const stopped = await harCommand(backend.url, ['har-stop'], home);
+        assert.equal(stopped.code, 0, stopped.stderr);
+        assert.equal((await held.ended).code, 0);
       },
-    }
-  );
-});
+      {
+        flags: ['--content', 'embed'],
+        intercept(message, send, _close, { backend }) {
+          if (
+            message.method === 'Network.getResponseBody' &&
+            message.params?.requestId === 'RACE'
+          ) {
+            Object.assign(
+              backend.targets.find((t) => t.targetId === 'TAB'),
+              { loaderId: 'P', url: `${origin}/` }
+            );
+            send({
+              method: 'Page.frameNavigated',
+              sessionId: pageSession,
+              params: {
+                frame: {
+                  id: 'TAB',
+                  loaderId: 'P',
+                  url: `${origin}/`,
+                  securityOrigin: origin,
+                },
+              },
+            });
+          }
+          return false;
+        },
+      }
+    );
+  });
 
 const BLANK = { id: 'TAB', loaderId: 'BLANK', url: 'about:blank', securityOrigin: '://' };
 const PAGE = ['https://example.test/page', 'NEXT'];
@@ -923,7 +973,13 @@ async function staleRow(plan, check) {
 
 test('a stale failed page check does not pause the holder or drop the worker fetch that follows the resume', async () => {
   await staleRow(
-    { commit: PAGE, document: true, navigate: true, at: { 2: { inject: true } }, flags: [] },
+    {
+      commit: PAGE,
+      document: true,
+      navigate: true,
+      at: { 2: { inject: true } },
+      flags: ['--content=omit'],
+    },
     ({ states, bodies, body, urls, detail }) => {
       assert.deepEqual(states, ['resumed'], detail);
       assert.deepEqual(urls, ['https://example.test/page', 'https://example.test/body'], detail);

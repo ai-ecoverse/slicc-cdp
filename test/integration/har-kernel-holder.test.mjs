@@ -6,7 +6,7 @@ import { kernelRunner } from './runners.mjs';
 import './watchdog.mjs';
 
 const holder =
-  '(while sleep 5; do echo || break; done) | playwright-cli -s har har-start --tab TAB /tmp/traffic.har > /tmp/har.log 2>&1 &';
+  '(while sleep 5; do echo || break; done) | playwright-cli -s har har-start --content=embed --tab TAB /tmp/traffic.har > /tmp/har.log 2>&1 &';
 
 async function until(what, check, ms = 60000) {
   const end = Date.now() + ms;
@@ -21,6 +21,10 @@ async function until(what, check, ms = 60000) {
 test('a backgrounded har-start fed by a sleep loop records across bash calls until har-stop in the kernel', async () => {
   const emitters = new Map();
   const backend = await fakeCdp({
+    answers: {
+      'Network.getRequestPostData': { postData: '{"item":"café"}' },
+      'Network.getResponseBody': { body: '{"saved":true}', base64Encoded: false },
+    },
     onCommand(message, emit) {
       if (message.sessionId) emitters.set(message.sessionId, emit);
     },
@@ -67,13 +71,19 @@ test('a backgrounded har-start fed by a sleep loop records across bash calls unt
       running.join('\n')
     );
     send('Network.requestWillBeSent', {
+      frameId: 'TAB',
       requestId: 'R',
       loaderId: 'L',
       timestamp: 1,
       wallTime: 1700000000,
       documentURL: 'https://example.test/',
       type: 'Fetch',
-      request: { url: 'https://example.test/api/items', method: 'GET', headers: {} },
+      request: {
+        url: 'https://example.test/api/items',
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        hasPostData: true,
+      },
     });
     send('Network.responseReceived', {
       requestId: 'R',
@@ -114,7 +124,12 @@ test('a backgrounded har-start fed by a sleep loop records across bash calls unt
       har.log.entries.map((entry) => entry.request.url),
       ['https://example.test/api/items']
     );
-    assert.equal(har.log.entries[0].response.status, 200);
+    const { request, response } = har.log.entries[0];
+    assert.equal(request.postData.mimeType, 'application/json');
+    assert.equal(request.postData.text, '{"item":"café"}');
+    assert.equal(request.bodySize, Buffer.byteLength(request.postData.text));
+    assert.equal(response.status, 200);
+    assert.equal(response.content.text, '{"saved":true}');
     await until('the holder to log stopped', async () =>
       (await log()).find((event) => event.event === 'stopped' && event.reason === 'stop')
     );

@@ -319,6 +319,32 @@ pub fn redact_text(guard: &Protected, text: &str) -> (String, bool) {
     }
 }
 
+pub fn har_url(guard: &Protected, raw: &str) -> Option<String> {
+    let mut url = url::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() || guard.url(raw) || guard.credential_url(raw) { return None }
+    let query = url.query().map(str::to_owned);
+    let fragment = url.fragment().map(str::to_owned);
+    url.set_query(None);
+    url.set_fragment(None);
+    let (base, mut changed) = redact_text(guard, url.as_str());
+    let mut out = url::Url::parse(&base).ok()?;
+    if let Some(query) = query {
+        let mut pairs = out.query_pairs_mut();
+        for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            let (name, a) = redact_text(guard, &name);
+            let (value, b) = redact_text(guard, &value);
+            changed |= a || b;
+            pairs.append_pair(&name, &value);
+        }
+    }
+    if let Some(fragment) = fragment {
+        let (fragment, found) = redact_text(guard, &fragment);
+        changed |= found;
+        out.set_fragment(Some(&fragment));
+    }
+    Some(if changed { out.to_string() } else { raw.to_owned() })
+}
+
 fn text_boundary(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'')
 }

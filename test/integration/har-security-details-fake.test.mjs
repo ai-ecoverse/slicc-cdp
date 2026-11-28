@@ -68,6 +68,7 @@ function traffic() {
 function replay(send, rows) {
   for (const row of rows) {
     send('Network.requestWillBeSent', {
+      frameId: 'TAB',
       requestId: row.id,
       loaderId: 'L',
       timestamp: 1,

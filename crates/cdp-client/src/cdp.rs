@@ -32,6 +32,11 @@ use targets::{FrameOwners, Infos, Listing, Targets};
 pub trait Transport {
     fn send_text(&mut self, text: &str) -> Result<(), String>;
     fn recv_text(&mut self, deadline: Instant) -> Result<Option<String>, String>;
+    fn recv_limited(&mut self, deadline: Instant, limit: usize) -> Result<Option<String>, String> {
+        let reply = self.recv_text(deadline)?;
+        if reply.as_ref().is_some_and(|text| text.len() > limit) { return Err("websocket reply exceeds limit".into()) }
+        Ok(reply)
+    }
 }
 
 impl Transport for Ws {
@@ -41,6 +46,10 @@ impl Transport for Ws {
 
     fn recv_text(&mut self, deadline: Instant) -> Result<Option<String>, String> {
         Ws::recv_text(self, deadline)
+    }
+
+    fn recv_limited(&mut self, deadline: Instant, limit: usize) -> Result<Option<String>, String> {
+        self.recv_text_limited(deadline, limit)
     }
 }
 
@@ -2802,7 +2811,8 @@ impl Cdp {
         };
         let target = session_id.and_then(|session| self.session_target(session));
         self.scrub_failed_load_carriers(&mut result, target.as_deref());
-        shield::redact_strings(&self.guard, &mut result);
+        let policy = if shield::body_method(method) && session_id.is_some_and(|s| self.har_recording_session(s)) { self.har_guard() } else { &self.guard };
+        shield::redact_strings(policy, &mut result);
         if let Some(flags) = history_flags.as_deref() {
             Self::clear_protected_history_non_urls(&mut result, flags);
         }
@@ -6188,8 +6198,18 @@ impl Cdp {
             && !self.protected_body_requests.contains(&key.1) && self.client_navigation_urls.get(&key.0).is_some_and(|url| value.pointer("/params/request/url").and_then(Value::as_str) == Some(url.as_str()))).then(|| value["params"]["request"]["url"].clone());
         let event_target = value.get("sessionId").and_then(Value::as_str).and_then(|session| self.session_target(session));
         self.scrub_failed_load_carriers(&mut value, event_target.as_deref());
-        shield::redact_strings(&self.guard, &mut value);
+        let policy = if self.har_recording_session(&key.0) { self.har_guard() } else { &self.guard };
+        let recording = self.har_recording_session(&key.0) && !guarded;
+        let safe_urls: Vec<_> = ["/params/request/url", "/params/response/url", "/params/redirectResponse/url", "/params/documentURL"].into_iter().filter(|_| recording).filter_map(|path| {
+            let raw = value.pointer(path)?.as_str()?;
+            Some((path, shield::har_url(policy, raw)?))
+        }).collect();
+        shield::redact_strings(policy, &mut value);
         if let Some(url) = echoed_url { value["params"]["request"]["url"] = url; }
+        for (path, url) in safe_urls {
+            if path == "/params/documentURL" { value["params"]["documentURL"] = json!(url); }
+            else if let Some(field) = value.pointer_mut(path) { *field = json!(url); }
+        }
         let settle_guard = self.settling_attach.get()
             && matches!(value.get("method").and_then(Value::as_str), Some("Target.attachedToTarget") | Some("Target.detachedFromTarget"))
             && value.pointer("/params/sessionId").and_then(Value::as_str).is_some_and(|session| self.guard_sessions.contains(session));
@@ -6277,6 +6297,7 @@ impl Cdp {
         let session = if method == "Target.detachedFromTarget" { value.pointer("/params/sessionId") } else { value.get("sessionId") }
             .and_then(Value::as_str).filter(|session| !session.is_empty());
         if let Some(session) = session {
+            self.har_crash(session);
             self.crashed_sessions.insert(session.to_string());
             if let Some(target) = self.session_target(session) {
                 self.crashed_targets.insert(target.clone());
@@ -6406,6 +6427,7 @@ impl Cdp {
     }
 
     fn send(&mut self, method: &str, params: Value, session_id: Option<&str>) -> Result<i64, String> {
+        self.connected()?;
         if self.next_id >= (1 << 30) - 1 { return Err("CDP client message ID range exhausted\n".into()) }
         self.next_id += 1;
         let id = self.next_id;
@@ -6443,8 +6465,10 @@ impl Cdp {
     }
 
     fn receive(&mut self, deadline: Instant) -> Result<Option<String>, String> {
+        self.connected()?;
         loop {
-            let Some(mut waiter) = self.waiter.take() else { return self.ws.recv_text(deadline) };
+            let limit = if self.har_receiving() { 12 * 1024 * 1024 } else { usize::MAX };
+            let Some(mut waiter) = self.waiter.take() else { return self.ws.recv_limited(deadline, limit) };
             let now = Instant::now();
             if now >= self.waiter_due {
                 waiter(self);
@@ -6452,7 +6476,7 @@ impl Cdp {
             }
             self.waiter = Some(waiter);
             let until = deadline.min(self.waiter_due);
-            if let Some(text) = self.ws.recv_text(until)? { return Ok(Some(text)) }
+            if let Some(text) = self.ws.recv_limited(until, limit)? { return Ok(Some(text)) }
             if until == deadline { return Ok(None) }
         }
     }
@@ -6636,6 +6660,7 @@ impl Cdp {
             }
             return;
         }
+        self.har_observe(&mut value);
         self.observe_renderer_crash(&value);
         if self.away_event(&value) { return }
         self.observe_dialog(&value);
@@ -6668,6 +6693,12 @@ impl Cdp {
             return;
         }
         if value.get("method").and_then(|item| item.as_str()) == Some("Fetch.requestPaused") {
+            if value["sessionId"].as_str().is_some_and(|session| self.har_recording_session(session)) {
+                if let Some(request) = value.pointer_mut("/params/request").and_then(Value::as_object_mut) {
+                    request.remove("postData");
+                    request.remove("postDataEntries");
+                }
+            }
             let Some(mut paused) = Paused::from_event(&value) else {
                 return;
             };
