@@ -690,6 +690,17 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_production_embed_records_metadata_only_and_withholds() {
+        for invocation in starts(&["--content", "embed"]).iter().chain(&starts(&["--content=embed"])) {
+            assert_eq!(production_mode(invocation), (false, true));
+        }
+        for invocation in starts(&[]).iter().chain(&starts(&["--content", "omit"])) {
+            assert_eq!(production_mode(invocation), (false, false));
+        }
+    }
+
     #[derive(Clone, Copy, PartialEq)]
     enum Fault { Clean, Write, Flush }
 
