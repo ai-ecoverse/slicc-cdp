@@ -25,6 +25,11 @@ jobs:
     secrets: inherit
     with:
       test-glob: test/integration/*.test.mjs
+      windows-test: |
+        rustup toolchain install
+        cargo test --locked -p slicc-cdp --lib -- har:: | Tee-Object -Variable har
+        cargo test --locked -p slicc-cdp --lib -- --exact har::tests::windows_production_embed_records_metadata_only_and_withholds | Tee-Object -Variable row
+        if (-not ($har -match '^test har::tests::windows_production_embed_records_metadata_only_and_withholds \.\.\. ok$') -or -not ($har -match '^test result: ok\. [1-9][0-9]* passed; 0 failed;') -or -not ($row -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) { throw 'the Windows HAR tests did not run' }
       strict-tests: |
         **/*guard*.test.*
         **/*security*.test.*
