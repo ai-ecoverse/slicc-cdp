@@ -197,7 +197,9 @@ test('in-flight ordinary fetches survive a soft verify pause without a protected
 
 test('HAR sizes come from the finished load and protected responses still carry no body', async () => {
   await harFixture(async ({ backend, tab, start, send, checkpoint }) => {
-    await start(['--content', 'embed']);
+    const held = await start(['--content', 'embed']);
+    const ready = await held.event('ready');
+    assert.deepEqual(Object.keys(ready), ['entries', 'event', 'path', 'recordingId', 'tab']);
     const load = (id, url, finished, documentURL = tab.url) => {
       send('Network.requestWillBeSent', {
         requestId: id,
@@ -206,7 +208,7 @@ test('HAR sizes come from the finished load and protected responses still carry 
         wallTime: 1700000000,
         documentURL,
         type: 'Fetch',
-        request: { url, method: 'GET', headers: {} },
+        request: { url, method: 'POST', headers: {}, postData: `post-${id}` },
       });
       send('Network.responseReceived', {
         requestId: id,
@@ -243,6 +245,13 @@ test('HAR sizes come from the finished load and protected responses still carry 
     assert.equal(sized.response.content.text, 'ordinary-body');
     assert.equal(unsized.response.content.size, 0);
     assert.equal(unsized.response.content.text, 'ordinary-body');
+    assert.deepEqual(sized.request.postData, {
+      mimeType: 'application/octet-stream',
+      text: 'post-SIZED',
+    });
+    assert.equal(sized.request.bodySize, 10);
+    assert.ok(!JSON.stringify(har).includes('post-PROTECTED'));
+    assert.doesNotMatch(held.output().stderr, /private output/);
     assert.deepEqual(
       har.log.entries.map((entry) => entry.request.url),
       ['https://example.test/api/sized', 'https://example.test/api/unsized']
@@ -264,6 +273,7 @@ test('HAR captures ordinary traffic, atomically checkpoints, strips credentials 
     const ready = await held.event('ready');
     assert.match(ready.recordingId, /^rec-/);
     assert.equal(ready.path, file);
+    assert.deepEqual(Object.keys(ready), ['entries', 'event', 'path', 'recordingId', 'tab']);
     const other = await harCommand(backend.url, ['-s=other', 'har-stop'], home);
     assert.equal(other.code, 1);
     assert.match(other.stderr, /no HAR recording/);
@@ -280,10 +290,20 @@ test('HAR captures ordinary traffic, atomically checkpoints, strips credentials 
       'Set-Cookie': 'credential-set-cookie',
       'X-OK': 'yes',
     });
-    const har = await checkpoint(1);
+    const form = 'https://example.test/form';
+    const post = { url: form, method: 'POST', headers: {}, postData: 'ordinary-post' };
+    request('P', form, {}, { request: post });
+    response('P', form);
+    const har = await checkpoint(2);
     assert.equal(har.log.version, '1.2');
-    assert.equal(har.log.entries.length, 1);
+    assert.equal(har.log.entries.length, 2);
     const entry = har.log.entries[0];
+    const posted = har.log.entries[1];
+    assert.equal(posted.request.method, 'POST');
+    assert.equal(posted.request.postData, undefined);
+    assert.equal(posted.request.bodySize, -1);
+    assert.equal(posted.response.content.text, undefined);
+    assert.ok(!JSON.stringify(har).includes('ordinary-post'));
     assert.equal(entry.startedDateTime, '2023-11-14T22:13:20.000Z');
     assert.deepEqual(entry.request.queryString, [{ name: 'q', value: 'one' }]);
     assert.deepEqual(entry.request.cookies, []);
