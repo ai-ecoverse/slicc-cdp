@@ -41,6 +41,9 @@ pub trait ReadWrite: Read + Write {
     fn set_nonblocking(&mut self, on: bool) -> std::io::Result<()>;
     fn read_timeout(&self) -> std::io::Result<Option<Duration>>;
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()>;
+    fn set_write_timeout(&mut self, _: Option<Duration>) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
     fn shutdown_both(&mut self) -> std::io::Result<()>;
 }
 
@@ -59,6 +62,10 @@ impl ReadWrite for TcpStream {
 
     fn shutdown_both(&mut self) -> std::io::Result<()> {
         TcpStream::shutdown(self, wasix_net::Shutdown::Both)
+    }
+
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        TcpStream::set_write_timeout(self, timeout)
     }
 }
 
@@ -85,6 +92,7 @@ impl<S: ReadWrite> ReadWrite for native_tls::TlsStream<S> {
 struct Deadlined<S> {
     inner: S,
     deadline: Rc<Cell<Option<Instant>>>,
+    budget: ReceiveBudget,
 }
 
 impl<S: ReadWrite> Read for Deadlined<S> {
@@ -97,12 +105,19 @@ impl<S: ReadWrite> Read for Deadlined<S> {
             self.inner
                 .set_read_timeout(Some(remaining.min(READ_SLICE)))?;
         }
+        if let Some(left) = self.budget.remaining()? {
+            let poll = self.inner.read_timeout()?.unwrap_or(READ_SLICE);
+            self.inner.set_read_timeout(Some(left.min(poll)))?;
+        }
         self.inner.read(buf)
     }
 }
 
 impl<S: ReadWrite> Write for Deadlined<S> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(left) = self.budget.remaining()? {
+            self.inner.set_write_timeout(Some(left))?;
+        }
         self.inner.write(buf)
     }
 
@@ -853,13 +868,13 @@ fn connect_error(parts: &Parts, err: &str) -> String {
 }
 
 fn dial(parts: &Parts) -> Result<Box<dyn ReadWrite>, String> {
-    secure(parts, dial_tcp(parts)?)
+    secure(parts, dial_tcp(parts, None)?)
 }
 
-fn dial_tcp(parts: &Parts) -> Result<TcpStream, String> {
+fn dial_tcp(parts: &Parts, deadline: Option<Instant>) -> Result<TcpStream, String> {
     refuse_real_debug_port(parts);
     let addrs = candidates(&parts.host, parts.port)?;
-    let tcp = connect_any(&addrs, CONNECT_TIMEOUT, None)
+    let tcp = connect_any(&addrs, CONNECT_TIMEOUT, deadline)
         .map_err(|err| connect_error(parts, &err.to_string()))?;
     tcp.set_read_timeout(Some(READ_SLICE))
         .map_err(|err| connect_error(parts, &err.to_string()))?;
@@ -1208,6 +1223,8 @@ fn read_chunked_capped(
 pub const RECEIVE_MESSAGE_LIMIT: u64 = 12 * 1024 * 1024;
 pub const RECEIVE_MESSAGES_LIMIT: u64 = 150_000;
 pub const RECEIVE_BYTES_LIMIT: u64 = 128 * 1024 * 1024;
+pub const TEARDOWN_CLOSED: &str = "websocket closed: recording teardown ended\n";
+pub const HAR_TEARDOWN: Duration = Duration::from_secs(5);
 pub const RECEIVE_LIMITED: &str =
     "websocket closed: the browser connection reached its receive limit\n";
 const REFUSED_FRAME: &str =
@@ -1228,14 +1245,16 @@ pub struct ReceiveLimit {
     pub limit: u64,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Charges {
+    deadline: Option<Instant>,
+    disposed: bool,
     bytes: u64,
     messages: u64,
     limited: Option<ReceiveLimit>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ReceiveBudget(std::rc::Rc<std::cell::RefCell<Charges>>);
 
 impl ReceiveBudget {
@@ -1245,6 +1264,42 @@ impl ReceiveBudget {
 
     pub fn reported(&self, message: &str) -> bool {
         self.limited().is_some() && message == RECEIVE_LIMITED
+    }
+
+    pub(crate) fn begin(&self, deadline: Instant) -> Instant {
+        *self.0.borrow_mut().deadline.get_or_insert(deadline)
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.0.borrow().deadline
+    }
+
+    fn remaining(&self) -> std::io::Result<Option<Duration>> {
+        let left = self
+            .deadline()
+            .map(|end| end.saturating_duration_since(Instant::now()));
+        if left == Some(Duration::ZERO) {
+            Err(std::io::ErrorKind::TimedOut.into())
+        } else {
+            Ok(left)
+        }
+    }
+
+    pub(crate) fn dispose(&self) {
+        self.0.borrow_mut().disposed = true;
+    }
+
+    pub fn teardown_reported(&self, message: &str) -> bool {
+        self.0.borrow().disposed && message == TEARDOWN_CLOSED
+    }
+
+    pub(crate) fn status(&self) -> Option<&'static str> {
+        let mut state = self.0.borrow_mut();
+        if state.limited.is_some() {
+            return Some(RECEIVE_LIMITED);
+        }
+        state.disposed |= state.deadline.is_some_and(|end| Instant::now() >= end);
+        state.disposed.then_some(TEARDOWN_CLOSED)
     }
 
     fn charge(
@@ -1278,6 +1333,9 @@ impl ReceiveBudget {
                 limit,
             };
             charges.limited = Some(limit);
+            charges
+                .deadline
+                .get_or_insert_with(|| Instant::now() + HAR_TEARDOWN);
             return Err(limit);
         }
         charges.bytes = bytes;
@@ -1314,16 +1372,20 @@ pub fn ws_connect_with(url: &str, budget: ReceiveBudget) -> Result<Capped, Strin
     if parts.scheme != "ws" && parts.scheme != "wss" {
         return Err(format!("WebSocket URL must be ws or wss: {url}\n"));
     }
-    if budget.limited().is_some() {
-        return Err(RECEIVE_LIMITED.to_string());
+    if let Some(status) = budget.status() {
+        return Err(status.to_string());
     }
-    let tcp = dial_tcp(&parts)?;
+    if budget.deadline().is_some() {
+        return Err(TEARDOWN_CLOSED.to_string());
+    }
+    let tcp = dial_tcp(&parts, budget.deadline())?;
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let armed = Rc::new(Cell::new(Some(deadline)));
     let stream = secure(
         &parts,
         Deadlined {
             inner: tcp,
+            budget: budget.clone(),
             deadline: Rc::clone(&armed),
         },
     )?;
@@ -1471,18 +1533,18 @@ impl Capped {
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.usable()?;
         let frame = encode_client_frame(0x1, text.as_bytes(), mask_key(text.len()));
-        self.write(&frame)
-            .map_err(|err| format!("websocket write failed: {err}\n"))
+        self.usable()?;
+        let sent = self.write(&frame);
+        self.usable()?;
+        sent.map_err(|err| format!("websocket write failed: {err}\n"))
     }
 
     pub fn recv_text(&mut self, deadline: Instant) -> Result<Option<String>, String> {
         self.usable()?;
         let received = self.receive(deadline);
+        self.usable()?;
         received.map_err(|message| {
-            if self.budget.limited().is_some() {
-                self.shut();
-                RECEIVE_LIMITED.to_string()
-            } else if connection_closed(&message) {
+            if connection_closed(&message) {
                 self.closed.get_or_insert(message).clone()
             } else {
                 message
@@ -1495,9 +1557,9 @@ impl Capped {
     }
 
     fn usable(&mut self) -> Result<(), String> {
-        if self.budget.limited().is_some() {
+        if let Some(status) = self.budget.status() {
             self.shut();
-            return Err(RECEIVE_LIMITED.to_string());
+            return Err(status.to_string());
         }
         match &self.closed {
             Some(closed) => Err(closed.clone()),
@@ -1527,7 +1589,12 @@ impl Capped {
 
     fn receive(&mut self, deadline: Instant) -> Result<Option<String>, String> {
         let mut idle = false;
+        let deadline = self
+            .budget
+            .deadline()
+            .map_or(deadline, |end| deadline.min(end));
         loop {
+            self.usable()?;
             if let Some(text) = self.advance()? {
                 return Ok(Some(text));
             }
@@ -1669,6 +1736,10 @@ impl Capped {
 }
 
 impl crate::cdp::Transport for Capped {
+    fn shutdown(&mut self) {
+        self.shut();
+    }
+
     fn send_text(&mut self, text: &str) -> Result<(), String> {
         Capped::send_text(self, text)
     }

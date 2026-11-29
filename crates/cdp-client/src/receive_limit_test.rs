@@ -132,6 +132,42 @@ fn capped(steps: Vec<Step>, budget: &ReceiveBudget) -> (Capped, Rc<RefCell<Log>>
     (Capped::new(stream, Vec::new(), budget.clone()), log)
 }
 
+impl ReceiveBudget {
+    pub(crate) fn oversized_peer(&self) -> Capped {
+        capped(
+            vec![Step::Bytes(header(true, 1, RECEIVE_MESSAGE_LIMIT + 1))],
+            self,
+        )
+        .0
+    }
+}
+
+#[test]
+fn recording_write_requires_timeout_support_only_after_teardown_starts() {
+    use std::io::ErrorKind::{TimedOut, Unsupported};
+    for (deadline, expected, writes) in [
+        (None, Ok(1), 1),
+        (Some(later()), Err(Unsupported), 0),
+        (Some(Instant::now()), Err(TimedOut), 0),
+    ] {
+        let budget = ReceiveBudget::default();
+        if let Some(end) = deadline {
+            budget.begin(end);
+        }
+        let log = Rc::new(RefCell::new(Log::default()));
+        let mut stream = Deadlined {
+            inner: Wire {
+                steps: VecDeque::new(),
+                log: log.clone(),
+            },
+            deadline: Rc::default(),
+            budget,
+        };
+        assert_eq!(stream.write(b"x").map_err(|err| err.kind()), expected);
+        assert_eq!(log.borrow().calls, writes);
+    }
+}
+
 fn header(fin: bool, opcode: u8, len: u64) -> Vec<u8> {
     let mut out = vec![if fin { 0x80 } else { 0 } | opcode];
     if len < 126 {
@@ -629,6 +665,21 @@ fn bytes_after_the_upgrade_response_go_through_the_same_admission() {
 }
 
 #[test]
+fn a_zero_length_pump_delivers_frames_buffered_before_teardown() {
+    let budget = ReceiveBudget::default();
+    let mut response = format!("{SWITCHING}\r\n").into_bytes();
+    let event = serde_json::json!({"method":"Page.loadEventFired","params":{"timestamp":1}});
+    response.extend(text(&event.to_string()));
+    let (ws, log) = upgrade(&response, &budget);
+    let reads = log.borrow().reads;
+    let mut cdp = crate::cdp::Cdp::from_transport_with(Box::new(ws.unwrap()), budget);
+    cdp.begin_teardown(Instant::now() + Duration::from_secs(30));
+    assert_eq!(cdp.pump(Instant::now()), Ok(true));
+    assert_eq!(cdp.events().last(), Some(&event));
+    assert_eq!(log.borrow().reads, reads);
+}
+
+#[test]
 fn an_upgrade_with_a_body_or_an_extension_is_refused_and_an_error_status_keeps_its_text() {
     let budget = ReceiveBudget::default();
     for extra in [
@@ -722,6 +773,7 @@ fn the_upgrade_deadline_ends_a_read_loop_that_keeps_receiving_bytes_below_the_tl
         let deadline = Instant::now() + Duration::from_millis(50);
         let armed = Rc::new(std::cell::Cell::new(Some(deadline)));
         let mut stream = Deadlined {
+            budget: ReceiveBudget::default(),
             inner: Wire {
                 steps,
                 log: log.clone(),

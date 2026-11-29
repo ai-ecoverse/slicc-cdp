@@ -32,6 +32,7 @@ pub(crate) use issued::target_refusal;
 use targets::{FrameOwners, Infos, Listing, Targets};
 
 pub trait Transport {
+    fn shutdown(&mut self) {}
     fn send_text(&mut self, text: &str) -> Result<(), String>;
     fn recv_text(&mut self, deadline: Instant) -> Result<Option<String>, String>;
 }
@@ -261,7 +262,11 @@ struct FrameCarrierVerifyCache {
 
 impl Drop for Cdp {
     fn drop(&mut self) {
-        self.retire_private_sessions(Instant::now() + DOCUMENT_CHECK);
+        if self.receive_budget.is_some() {
+            self.ws.shutdown();
+        } else {
+            self.retire_private_sessions(Instant::now() + DOCUMENT_CHECK);
+        }
     }
 }
 
@@ -276,19 +281,63 @@ impl Drop for SettlingAttachClear {
 }
 
 impl Cdp {
-    fn retire_private_sessions(&mut self, deadline: Instant) {
+    pub fn begin_teardown(&self, deadline: Instant) -> Instant {
+        self.receive_budget
+            .as_ref()
+            .map_or(deadline, |budget| budget.begin(deadline))
+    }
+
+    pub fn force_close(&mut self) {
+        if let Some(budget) = &self.receive_budget {
+            budget.dispose();
+            self.ws.shutdown();
+        }
+    }
+
+    pub fn teardown_started(&self) -> bool {
+        self.receive_budget
+            .as_ref()
+            .and_then(crate::net::ReceiveBudget::deadline)
+            .is_some()
+    }
+
+    pub fn check_recording(&mut self) -> Result<(), String> {
+        if let Some(status) = self
+            .receive_budget
+            .as_ref()
+            .and_then(crate::net::ReceiveBudget::status)
+        {
+            self.ws.shutdown();
+            self.closed.get_or_insert_with(|| status.to_string());
+            return Err(status.to_string());
+        }
+        Ok(())
+    }
+
+    pub fn closed_by_teardown(&self, message: &str) -> bool {
+        self.receive_budget
+            .as_ref()
+            .is_some_and(|budget| budget.teardown_reported(message))
+    }
+
+    pub fn retire_private_sessions(&mut self, deadline: Instant) {
+        let deadline = self.begin_teardown(deadline);
         self.waiter = None;
         let sessions = self.guard_sessions.clone();
         for session in sessions {
+            if self.check_recording().is_err() { break }
             if !self.guard_sessions.contains(&session) { continue }
             if self.guards.values().any(|guard| guard == &session) {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() { let _ = self.send("Fetch.disable", json!({}), Some(&session)); }
-                else { let _ = self.raw_call("Fetch.disable", json!({}), Some(&session), left); }
+                else { let _ = self.raw_call("Fetch.disable", json!({}), Some(&session), left.min(DOCUMENT_CHECK)); }
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() { let _ = self.send("Target.detachFromTarget", json!({"sessionId":session}), None); }
-            else { let _ = self.raw_call("Target.detachFromTarget", json!({"sessionId":session}), None, left); }
+            else { let _ = self.raw_call("Target.detachFromTarget", json!({"sessionId":session}), None, left.min(DOCUMENT_CHECK)); }
+        }
+        if self.receive_budget.is_some() {
+            while !self.detaching.is_empty() && matches!(self.pump(deadline), Ok(true)) {}
         }
     }
 
@@ -686,6 +735,7 @@ impl Cdp {
         holder_debugger: bool,
         retry_opt_in: bool,
     ) -> Result<Value, String> {
+        self.check_recording()?;
         if method != "Target.attachToTarget" {
             return self.guarded_call(method, params, session_id, timeout, holder_debugger, retry_opt_in);
         }
@@ -6442,6 +6492,7 @@ impl Cdp {
     }
 
     fn send(&mut self, method: &str, params: Value, session_id: Option<&str>) -> Result<i64, String> {
+        self.check_recording()?;
         if self.next_id >= (1 << 30) - 1 { return Err("CDP client message ID range exhausted\n".into()) }
         self.next_id += 1;
         let id = self.next_id;
@@ -6474,7 +6525,10 @@ impl Cdp {
     }
 
     fn recv(&mut self, deadline: Instant) -> Result<Option<String>, String> {
+        self.check_recording()?;
+        let deadline = self.receive_budget.as_ref().and_then(crate::net::ReceiveBudget::deadline).map_or(deadline, |end| deadline.min(end));
         let received = self.receive(deadline).map(|text| text.map(opaque_blank_origin));
+        self.check_recording()?;
         received.map_err(|error| self.closing(error))
     }
 
@@ -7212,6 +7266,11 @@ pub fn attach(cdp: &mut Cdp, target_id: &str) -> Result<String, String> {
         .ok_or_else(|| "Target.attachToTarget returned no sessionId\n".to_string())
 }
 
+pub fn detach_until(cdp: &mut Cdp, session_id: &str, deadline: Instant) {
+    cdp.begin_teardown(deadline);
+    detach(cdp, session_id);
+}
+
 pub fn detach(cdp: &mut Cdp, session_id: &str) {
     let _ = cdp.call(
         "Target.detachFromTarget",
@@ -7494,6 +7553,7 @@ mod tests {
     include!("client_id_test.rs");
     include!("late_reply_test.rs");
     include!("close_latch_test.rs");
+    include!("recording_close_test.rs");
     include!("protected_close_test.rs");
     include!("page_scope_retry_test.rs");
     include!("iframe_ancestor_test.rs");

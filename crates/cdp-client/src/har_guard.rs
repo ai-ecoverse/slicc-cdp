@@ -47,6 +47,11 @@ impl Cdp {
         }
     }
 
+    pub fn har_stop_until(&mut self, session: &str, deadline: Instant) {
+        self.begin_teardown(deadline);
+        self.har_stop(session);
+    }
+
     pub fn har_stop(&mut self, session: &str) {
         if !self.har.tried.contains(session) && !self.har.armed.contains(session) {
             return;

@@ -132,6 +132,7 @@ export async function fakeCdp({
   delayHistoryEvents = false,
   onUpgrade,
   onDisconnect,
+  onEnd,
   onCommand,
   pauseNavigation = false,
   childFrames = [],
@@ -198,6 +199,7 @@ export async function fakeCdp({
   server.on('upgrade', (req, socket) => {
     onUpgrade?.(req.headers);
     sockets.add(socket);
+    if (onEnd) socket.once('end', onEnd);
     socket.on('close', () => {
       onDisconnect?.(send);
       sockets.delete(socket);

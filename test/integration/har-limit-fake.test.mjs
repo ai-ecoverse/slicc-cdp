@@ -313,6 +313,7 @@ test('record ends at the 9,997th ExtraInfo-only request id after three completed
       const last = await terminal(held, ready.path);
       const { stopped } = await endedAtLimit(held);
       assert.equal(stopped.entries, 3);
+      assert.equal(stopped.teardown, undefined);
       const final = await settledFile(ready.path, last);
       const har = JSON.parse(final.text);
       assert.equal(har.log.version, '1.2');
@@ -444,6 +445,7 @@ test('a target destruction without the limit keeps reason closed and prints no w
     const ended = await held.ended;
     assert.equal(ended.code, 0, ended.stderr);
     assert.equal(stopped.reason, 'closed');
+    assert.equal(stopped.teardown, undefined);
     assert.equal(stopped.entries, 3);
     assert.equal(warnings(ended.stderr).length, 0, ended.stderr);
     assert.equal(JSON.parse(await readFile(file, 'utf8')).log.entries.length, 3);

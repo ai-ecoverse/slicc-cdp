@@ -54,11 +54,11 @@ function html(title, body) {
 
 const PAGE = html(
   'page',
-  "<p>page</p><script>window.outcomes={held:'pending',worker:'pending'};window.begin=()=>{fetch('/held',{cache:'no-store'}).then(r=>r.text()).then(t=>{outcomes.held='ok:'+t},e=>{outcomes.held='failed:'+e.message});const worker=new Worker('/worker.js');worker.onmessage=(e)=>{outcomes.worker=String(e.data)};worker.onerror=()=>{outcomes.worker='error'};return true}</script>"
+  "<p>page</p><script>window.outcomes={held:'pending',worker:'pending'};window.begin=()=>{fetch('/held',{cache:'no-store'}).then(r=>r.text()).then(t=>{outcomes.held='ok:'+t;navigator.sendBeacon('/outcome/response-ok')},e=>{outcomes.held='failed:'+e.message;navigator.sendBeacon('/outcome/response-failed')});const worker=new Worker('/worker.js');worker.onmessage=(e)=>{outcomes.worker=String(e.data)};worker.onerror=()=>{outcomes.worker='error'};return true}</script>"
 );
 
 const WORKER =
-  "fetch('/worker-fetch',{cache:'no-store'}).then(r=>r.text()).then(t=>postMessage('done:'+t),e=>postMessage('failed:'+e.message))";
+  "fetch('/outcome/worker-running',{keepalive:true});fetch('/worker-fetch',{cache:'no-store'}).then(r=>r.text()).then(t=>postMessage('done:'+t),e=>postMessage('failed:'+e.message))";
 
 async function servers() {
   const hits = { ordinary: [], protected: [] };
@@ -71,6 +71,7 @@ async function servers() {
     };
     if (name === '/start') return send('text/html; charset=utf-8', html('start', '<p>start</p>'));
     if (name === '/page') return send('text/html; charset=utf-8', PAGE);
+    if (name.startsWith('/outcome/')) return send('text/plain', 'reported');
     if (name === '/held') return send('text/plain', 'held-body');
     if (name === '/worker.js') return send('text/javascript', WORKER);
     if (name === '/worker-fetch') return send('text/plain', 'worker-body');
@@ -159,6 +160,7 @@ function line(report) {
     `href=${JSON.stringify(report.href)}`,
     `held=${JSON.stringify(report.held)}`,
     `worker=${JSON.stringify(report.worker)}`,
+    `disconnectOutcomes=${JSON.stringify(report.disconnectOutcomes)}`,
     `observedProtectedPaths=${JSON.stringify(report.protectedHits)}`,
     `ordinaryHits=${JSON.stringify(report.ordinaryHits)}`,
     `checkpointEntries=${report.checkpointEntries}`,
@@ -197,6 +199,7 @@ async function scenario(mode) {
       flatten: true,
     });
     await observer.send('Page.enable', {}, driver);
+    await observer.send('Network.enable', {}, driver);
     proxy = await receiveProxy(browser.wsUrl);
     const file = path.join(home, `${mode}.har`);
     held = harHolder(proxy.url, ['har-start', '--tab', target, file], home, { killMs: 240000 });
@@ -251,6 +254,13 @@ async function scenario(mode) {
           message.params?.request?.url === `${origin}/held`
       )
     );
+    let terminalResponse;
+    const heldRequest = (params) => params.requestId === response.params.networkId;
+    for (const method of ['Network.loadingFinished', 'Network.loadingFailed']) {
+      observer.event(method, driver, heldRequest).seen.then((params) => {
+        terminalResponse = { method, error: params.errorText };
+      });
+    }
     const worker = await within(
       'the worker waiting for the debugger',
       30000,
@@ -295,6 +305,17 @@ async function scenario(mode) {
     ].filter(Boolean);
     const checkpoint = JSON.parse(await readFile(file, 'utf8'));
     report.checkpointEntries = checkpoint.log.entries.length;
+    const outcomes = () => ({
+      response:
+        hits.ordinary.find((hit) => hit.startsWith('/outcome/response-')) ??
+        terminalResponse ??
+        null,
+      document: hits.protected.includes('/doc') ? '/doc' : null,
+      worker:
+        hits.ordinary.find((hit) => hit === '/outcome/worker-running' || hit === '/worker-fetch') ??
+        null,
+    });
+    const beforeDisconnect = outcomes();
     const started = Date.now();
     if (mode === 'forced') {
       await within(
@@ -322,6 +343,11 @@ async function scenario(mode) {
     report.stoppedEntries = stopped?.entries;
     report.after = connection.fromHolder.after;
     report.warnings = ended.stderr.split('\n').filter((text) => text.includes('receive limit'));
+    const afterDisconnect = await settle(SETTLE_MS, () => {
+      const observed = outcomes();
+      return { settled: Object.values(observed).every(Boolean), observed };
+    });
+    report.disconnectOutcomes = { beforeDisconnect, afterDisconnect: afterDisconnect.observed };
     await observer.send('Target.detachFromTarget', { sessionId: driver });
     const detachedAt = Date.now();
     report.attachedAfter = await settle(SETTLE_MS, async () => {
@@ -427,7 +453,7 @@ test('a receive limit forced by a frame above 12 MiB with response, document and
     (pathname) => !(pathname in (baseline?.protectedHits ?? {}))
   );
   t.diagnostic(
-    `diagnostic only, not asserted: sampled protected paths forced=${JSON.stringify(forced.protectedHits)} baseline=${JSON.stringify(baseline?.protectedHits ?? 'unresolved')} forcedOnly=${JSON.stringify(extra)} navigation forced=${forced.navigation} baseline=${baseline.navigation}`
+    `diagnostic only, not asserted: sampled protected paths forced=${JSON.stringify(forced.protectedHits)} baseline=${JSON.stringify(baseline?.protectedHits ?? 'unresolved')} forcedOnly=${JSON.stringify(extra)} navigation forced=${forced.navigation} baseline=${baseline?.navigation}`
   );
   assert.equal(
     forced.archiveEntries,

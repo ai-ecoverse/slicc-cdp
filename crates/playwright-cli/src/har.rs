@@ -194,27 +194,40 @@ pub fn hold(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, endpoin
 }
 
 fn hold_inner(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, endpoint: &str) -> Output {
-    let files = match files(invocation) { Ok(files) => files, Err(message) => return Output::err(message) };
-    if read(&files.record).is_some_and(|value| recent(&files, &value)) { return Output::err(ALREADY) }
+    let files = match files(invocation) { Ok(files) => files, Err(message) => return refused(cdp, None, &message, |_| {}) };
+    if read(&files.record).is_some_and(|value| recent(&files, &value)) { return refused(cdp, None, ALREADY, |_| {}) }
     let alias = invocation.command.as_deref() == Some("record");
     let target = if alias {
         browser::create_target(cdp, state, "about:blank", true).map(|opened| opened.id)
     } else {
         browser::list_pages(cdp).and_then(|pages| resolve_target(cdp, invocation, state, &pages, false))
     };
-    let target = match latched(target, cdp) { Ok(target) => target, Err(message) => return Output::err(message) };
-    let session = match latched(attach(cdp, state, &target), cdp) { Ok(session) => session, Err(message) => return Output::err(message) };
+    let target = match latched(target, cdp) {
+        Ok(target) => target,
+        Err(message) => return refused(cdp, None, &message, |_| {}),
+    };
+    let session = match attach(cdp, state, &target) {
+        Ok(session) => session,
+        Err((session, message)) => return refused(cdp, session.as_deref(), &message, |_| {}),
+    };
     let id = format!("rec-{}-{}", now_ms(), &cdp_client::hash::sha256_hex(format!("{target}:{session}:{:?}", SystemTime::now()).as_bytes())[..12]);
+    let close_alias = |cdp: &mut Cdp| {
+        if alias {
+            let _ = browser::close_target(cdp, &target);
+            state.owned.retain(|owned| owned != &target);
+            state.created_blanks.remove(&target);
+        }
+    };
     let path = if alias {
         match session::recording_har(&id) {
             Some(path) => path,
             None => {
-                cdp.set_decider(&session, None);
-                cdp::detach(cdp, &session);
-                let _ = browser::close_target(cdp, &target);
-                state.owned.retain(|owned| owned != &target);
-                state.created_blanks.remove(&target);
-                return refused("session: user config dir is not absolute\n", cdp);
+                return refused(
+                    cdp,
+                    Some(&session),
+                    "session: user config dir is not absolute\n",
+                    close_alias,
+                )
             }
         }
     } else {
@@ -235,30 +248,18 @@ fn hold_inner(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, endpo
     };
     holder.paused = holder.verify(cdp).is_none();
     if cdp.receive_limit().is_some() {
-        cdp.set_decider(holder.session.as_deref().unwrap(), None);
-        cdp::detach(cdp, holder.session.as_deref().unwrap());
-        if alias {
-            let _ = browser::close_target(cdp, &target);
-            state.owned.retain(|owned| owned != &target);
-            state.created_blanks.remove(&target);
-        }
-        return Output::err(crate::net::RECEIVE_LIMITED);
+        return refused(
+            cdp,
+            holder.session.as_deref(),
+            crate::net::RECEIVE_LIMITED,
+            close_alias,
+        );
     }
     let _lease = match Lease::claim(&holder.files.record, read(&holder.files.record).is_some_and(|value| recent(&holder.files, &value))) {
         Ok(lease) => lease,
-        Err(message) => {
-            cdp.set_decider(holder.session.as_deref().unwrap(), None);
-            cdp::detach(cdp, holder.session.as_deref().unwrap());
-            if alias {
-                let _ = browser::close_target(cdp, &target);
-                state.owned.retain(|owned| owned != &target);
-                state.created_blanks.remove(&target);
-            }
-            return refused(&message, cdp);
-        }
+        Err(message) => return refused(cdp, holder.session.as_deref(), &message, close_alias),
     };
     let result = holder.run(cdp, state, endpoint, if alias { invocation.positionals.first().map(String::as_str) } else { None });
-    if let Some(session) = &holder.session { teardown(cdp, session); }
     let mut latest = session::load_in(state.session_name.as_deref(), state.cwd.as_deref());
     latest.endpoint = state.endpoint.clone();
     latest.provenance = state.provenance.clone();
@@ -270,7 +271,6 @@ fn hold_inner(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, endpo
     *state = latest;
     match result {
         Ok(()) => Output::ok(""),
-        Err(message) if !holder.announced => refused(&message, cdp),
         Err(message) => Output::err(message),
     }
 }
@@ -280,36 +280,63 @@ fn latched<T>(result: Result<T, String>, cdp: &Cdp) -> Result<T, String> {
     result
 }
 
-fn refused(message: &str, cdp: &Cdp) -> Output {
+fn teardown_deadline() -> Instant {
+    Instant::now() + crate::net::HAR_TEARDOWN
+}
+
+fn refused(
+    cdp: &mut Cdp,
+    session: Option<&str>,
+    message: &str,
+    cleanup: impl FnOnce(&mut Cdp),
+) -> Output {
+    let deadline = cdp.begin_teardown(teardown_deadline());
+    if let Some(session) = session {
+        cdp.har_stop_until(session, deadline);
+    }
+    teardown_until(cdp, session, deadline, cleanup);
     Output::err(if cdp.receive_limit().is_some() { crate::net::RECEIVE_LIMITED } else { message })
 }
 
-fn teardown(cdp: &mut Cdp, session: &str) {
-    cdp.har_stop(session);
-    cdp.set_decider(session, None);
-    cdp::detach(cdp, session);
+fn teardown_until(
+    cdp: &mut Cdp,
+    session: Option<&str>,
+    deadline: Instant,
+    cleanup: impl FnOnce(&mut Cdp),
+) -> bool {
+    if let Some(session) = session {
+        cdp.set_decider(session, None);
+        cdp::detach_until(cdp, session, deadline);
+    }
+    cleanup(cdp);
+    cdp.retire_private_sessions(deadline);
+    let forced = cdp.receive_limit().is_none() && Instant::now() >= deadline;
+    cdp.force_close();
+    forced
 }
 
-fn attach(cdp: &mut Cdp, state: &Session, target: &str) -> Result<String, String> {
+fn attach(
+    cdp: &mut Cdp,
+    state: &Session,
+    target: &str,
+) -> Result<String, (Option<String>, String)> {
     cdp.limit_requests(REQUEST_LIMIT);
-    let session = cdp::attach(cdp, target)?;
+    let session = cdp::attach(cdp, target).map_err(|message| (None, message))?;
     if let Some(proof) = state.created_blanks.get(target) { cdp.restore_created_blank(target, proof); }
     for method in ["Page.enable", "Network.enable"] {
-        if let Err(message) = cdp.call(method, json!({}), Some(&session)) { cdp::detach(cdp, &session); return Err(message) }
+        if let Err(message) = cdp.call(method, json!({}), Some(&session)) {
+            return Err((Some(session), message));
+        }
     }
     cdp.set_decider(&session, Some(Box::new(|paused| {
         if paused.status.is_some() { cdp_client::fetch::Decision::ContinueResponse(Default::default()) }
         else { cdp_client::fetch::Decision::default() }
     })));
     if let Err(message) = cdp.call("Fetch.enable", json!({"patterns":[{"urlPattern":"*","requestStage":"Response"}]}), Some(&session)) {
-        cdp.set_decider(&session, None);
-        cdp::detach(cdp, &session);
-        return Err(message);
+        return Err((Some(session), message));
     }
-    if let Err(message) = cdp.har_auto_attach(&session) {
-        cdp.set_decider(&session, None);
-        cdp::detach(cdp, &session);
-        return Err(message);
+    if let Err(message) = latched(cdp.har_auto_attach(&session), cdp) {
+        return Err((Some(session), message));
     }
     Ok(session)
 }
@@ -383,25 +410,61 @@ impl Holder {
     }
 
     fn run(&mut self, cdp: &mut Cdp, state: &Session, endpoint: &str, url: Option<&str>) -> Result<(), String> {
-        self.beat()?;
-        if let Err(message) = self.checkpoint(cdp) { clear(&self.files, &self.id); return Err(message) }
-        let mut input = crate::holder_input::input()?;
-        self.announced = true;
-        announce(self.status("ready"), &mut self.withheld, &mut io::stdout(), &mut io::stderr())?;
-        if self.paused { emit(self.status("paused"))?; }
+        let mut input = match self.start(cdp) {
+            Ok(input) => input,
+            Err(message) => {
+                let cleanup = refused(cdp, self.session.as_deref(), &message, |_| {});
+                return Err(if self.announced {
+                    message
+                } else {
+                    cleanup.stderr
+                });
+            }
+        };
         let observed = (|| {
             if let Some(url) = url {
                 cdp.call("Page.navigate", json!({"url":url}), self.session.as_deref())?;
             }
             self.watch(cdp, state, endpoint, &mut input)
         })();
-        let (reason, captured) = self.conclude(cdp, observed);
+        self.end_until(cdp, observed, teardown_deadline(), emit)
+    }
+
+    fn start(&mut self, cdp: &Cdp) -> Result<crate::holder_input::Input, String> {
+        self.beat()?;
+        if let Err(message) = self.checkpoint(cdp) {
+            clear(&self.files, &self.id);
+            return Err(message);
+        }
+        let input = crate::holder_input::input()?;
+        self.announced = true;
+        announce(
+            self.status("ready"),
+            &mut self.withheld,
+            &mut io::stdout(),
+            &mut io::stderr(),
+        )?;
+        if self.paused && !cdp.teardown_started() {
+            emit(self.status("paused"))?;
+        }
+        Ok(input)
+    }
+
+    fn end_until(
+        &mut self,
+        cdp: &mut Cdp,
+        observed: Result<String, String>,
+        deadline: Instant,
+        publish: impl FnOnce(Value) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let (reason, captured, forced) = self.conclude(cdp, observed, deadline);
         let saved = self.checkpoint(cdp);
         let failure = captured.clone().and(saved.clone()).err().map(|message| clean_error(&message));
-        let stopped = concluded(self.status("stopped"), &reason, self.persisted, failure.as_deref());
+        let mut stopped = concluded(self.status("stopped"), &reason, self.persisted, failure.as_deref());
+        if forced { stopped["teardown"] = json!("forced"); }
         let stored = if reason == "stdin" { clear(&self.files, &self.id); Ok(()) } else { atomic_session(&completion(&self.files, &self.id), &stopped) };
         let _ = fs::remove_file(&self.files.stop);
-        let emitted = emit(stopped);
+        let emitted = publish(stopped);
         captured.and(saved).and(stored).and(emitted)
     }
 
@@ -421,7 +484,7 @@ impl Holder {
         for _ in 0..RECHECKS {
             let started = self.generation;
             if let Some(loader) = self.verify(cdp) {
-                if self.paused { self.paused = false; emit(self.status("resumed"))?; }
+                self.set_paused(cdp, false)?;
                 self.release(cdp, &loader, false)?;
                 return Ok(false);
             }
@@ -436,7 +499,7 @@ impl Holder {
             self.held.clear();
         }
         self.checkpoint(cdp)?;
-        self.pause()?;
+        self.set_paused(cdp, true)?;
         Ok(false)
     }
 
@@ -456,15 +519,18 @@ impl Holder {
                     cdp.har_stop(&session);
                     cdp.set_decider(&session, None);
                     cdp::detach(cdp, &session);
+                    if self.absorb(cdp)? {
+                        return Ok("closed".into());
+                    }
                 }
                 self.pending.clear();
                 self.failed.clear();
                 self.held.clear();
-                self.checkpoint(cdp)?;
-                emit(self.status("checkpoint"))?;
-                self.pause()?;
+                self.checkpoint_event(cdp)?;
+                self.set_paused(cdp, true)?;
             }
             if cdp.receive_limit().is_some() { return Ok("receive-limit".into()) }
+            if cdp.request_limit_reached() { return Ok("limit".into()) }
             if Instant::now() >= retry {
                 if self.session.is_none() { self.reattach(cdp, state, endpoint)?; }
                 if self.recheck(cdp)? { return Ok("closed".into()) }
@@ -503,8 +569,23 @@ impl Holder {
         }
     }
 
-    fn pause(&mut self) -> Result<(), String> {
-        if !self.paused { self.paused = true; emit(self.status("paused"))?; }
+    fn checkpoint_event(&mut self, cdp: &mut Cdp) -> Result<(), String> {
+        if cdp.check_recording().is_ok() {
+            self.checkpoint(cdp)?;
+            if cdp.check_recording().is_ok() {
+                emit(self.status("checkpoint"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn set_paused(&mut self, cdp: &Cdp, paused: bool) -> Result<(), String> {
+        if self.paused != paused {
+            self.paused = paused;
+            if !cdp.teardown_started() {
+                emit(self.status(if paused { "paused" } else { "resumed" }))?;
+            }
+        }
         Ok(())
     }
 
@@ -528,10 +609,9 @@ impl Holder {
             match text(&event, "method") {
                 "Page.frameNavigated" if !worker && params["frame"].get("parentId").is_none() => {
                     self.generation += 1;
-                    self.checkpoint(cdp)?;
-                    emit(self.status("checkpoint"))?;
+                    self.checkpoint_event(cdp)?;
                     if let Some(loader) = self.verify(cdp) {
-                        if self.paused { self.paused = false; emit(self.status("resumed"))?; }
+                        self.set_paused(cdp, false)?;
                         self.release(cdp, &loader, true)?;
                     } else {
                         let protected = cdp.is_protected_target(&self.target)
@@ -542,7 +622,7 @@ impl Holder {
                             self.failed.clear();
                             self.held.clear();
                         }
-                        self.pause()?;
+                        self.set_paused(cdp, true)?;
                     }
                 }
                 "Network.requestWillBeSent" => {
@@ -684,13 +764,19 @@ impl Holder {
         let redirect = response["status"].as_u64().is_some_and(|status| matches!(status, 301 | 302 | 303 | 307 | 308));
         if self.paused && !pending.ordinary_document && !redirect { return Ok(()) }
         let body_session = if pending.worker { pending.session.as_str() } else { self.session.as_deref().unwrap_or("") };
-        let can_embed = self.embed && verified && !self.paused && !body_session.is_empty() && cdp.ordinary_response_body(body_session, id);
+        let eligible = self.embed && !self.paused && !body_session.is_empty() && cdp.ordinary_response_body(body_session, id);
+        let can_embed = eligible && verified;
+        let mut withheld =
+            eligible && body && !verified && cdp.closed_by_teardown(crate::net::TEARDOWN_CLOSED);
         let content = if can_embed && body {
             cdp.call_for("Network.getResponseBody", json!({"requestId":id}), Some(body_session), Duration::from_secs(2))
+                .inspect_err(|error| withheld = cdp.closed_by_teardown(error))
                 .ok()
                 .filter(|_| !self.paused && cdp.ordinary_response_body(body_session, id))
         } else { None };
-        self.entries.push(entry(cdp, &pending, content.as_ref(), self.credentials, can_embed && pending.ordinary_document, self.minimal));
+        let mut admitted = entry(cdp, &pending, content.as_ref(), self.credentials, can_embed && pending.ordinary_document && !withheld, self.minimal);
+        if withheld { admitted["_embed"] = json!("withheld"); }
+        self.entries.push(admitted);
         self.walls.push((pending.wall > 0.0).then_some((pending.wall * 1000.0) as u64));
         Ok(())
     }
@@ -737,16 +823,24 @@ fn receive_limit_warning(limit: &crate::net::ReceiveLimit) -> String {
 }
 
 impl Holder {
-    fn conclude(&mut self, cdp: &mut Cdp, observed: Result<String, String>) -> (String, Result<(), String>) {
+    fn conclude(
+        &mut self,
+        cdp: &mut Cdp,
+        observed: Result<String, String>,
+        deadline: Instant,
+    ) -> (String, Result<(), String>, bool) {
+        let deadline = cdp.begin_teardown(deadline);
         let observed = observed.or_else(|message| {
             if cdp.closed_by_receive_limit(&message) {
                 Ok("receive-limit".to_string())
+            } else if cdp.closed_by_teardown(&message) {
+                Ok("closed".to_string())
             } else {
                 Err(message)
             }
         });
         let (mut reason, mut captured) = match observed { Ok(reason) => (reason, Ok(())), Err(message) => ("error".to_string(), Err(message)) };
-        if reason != "closed" {
+        if reason != "closed" || self.seen < cdp.events().len() {
             drain(cdp);
             while self.seen < cdp.events().len() {
                 match self.absorb(cdp) {
@@ -756,9 +850,10 @@ impl Holder {
                 }
             }
         }
-        if reason != "closed" {
-            if let Some(session) = self.session.as_deref() { cdp.har_stop(session); }
+        if let Some(session) = self.session.as_deref() {
+            cdp.har_stop_until(session, deadline);
         }
+        let forced = teardown_until(cdp, self.session.as_deref(), deadline, |_| {});
         if let Some(limit) = cdp.receive_limit() {
             eprint!("{}", receive_limit_warning(&limit));
             reason = "receive-limit".into();
@@ -766,7 +861,7 @@ impl Holder {
             eprint!("{}", limit_warning());
             reason = "limit".into();
         }
-        (reason, captured)
+        (reason, captured, forced)
     }
 }
 
@@ -1175,13 +1270,12 @@ mod tests {
         assert_eq!(observed, Ok("limit".to_string()));
         assert_eq!(state.borrow().1.len(), 1);
         assert!(!cdp.events().iter().any(|event| destroyed(&event)));
-        let (reason, captured) = holder.conclude(&mut cdp, observed);
+        holder
+            .end_until(&mut cdp, observed, teardown_deadline(), |_| Ok(()))
+            .unwrap();
         assert_eq!(cdp.events().iter().filter(destroyed).count(), 1);
         assert_eq!(holder.seen, cdp.events().len());
-        assert_eq!(reason, "limit");
-        assert_eq!(captured, Ok(()));
-        let saved = holder.checkpoint(&cdp);
-        let stopped = concluded(holder.status("stopped"), &reason, holder.persisted, captured.and(saved).err().as_deref());
+        let stopped = read(&completion(&holder.files, &holder.id)).unwrap();
         assert_eq!(stopped, json!({"event":"stopped","recordingId":"rec-1","tab":"fixture-page","path":path,"entries":1,"reason":"limit","state":"stopped"}));
         assert_eq!(read(&path).unwrap()["log"]["entries"].as_array().unwrap().len(), 1);
         fs::remove_dir_all(root).unwrap();
@@ -1238,10 +1332,15 @@ mod tests {
         inbound: Vec<u8>,
         out: std::collections::VecDeque<u8>,
         methods: Vec<String>,
+        commands: Vec<Value>,
+        eof: bool,
         answers: Vec<(String, Vec<u8>)>,
         shutdowns: usize,
         methods_at_shutdown: usize,
         reads_after_shutdown: usize,
+        publication: Option<PathBuf>,
+        events: Vec<&'static str>,
+        body_timeout: Duration,
     }
 
     impl Peer {
@@ -1265,6 +1364,7 @@ mod tests {
                 let call: Value = serde_json::from_slice(&payload).unwrap();
                 let method = text(&call, "method").to_string();
                 self.methods.push(method.clone());
+                self.commands.push(call.clone());
                 let answer = match self.answers.iter().position(|(name, _)| name == &method) {
                     Some(index) => self.answers.remove(index).1,
                     None => {
@@ -1287,6 +1387,7 @@ mod tests {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             let mut peer = self.0.borrow_mut();
             if peer.shutdowns > 0 { peer.reads_after_shutdown += 1; return Ok(0) }
+            if peer.out.is_empty() && peer.eof { return Ok(0) }
             if peer.out.is_empty() { return Err(io::ErrorKind::WouldBlock.into()) }
             let n = buf.len().min(peer.out.len());
             for (slot, byte) in buf.iter_mut().zip(peer.out.drain(..n)) { *slot = byte; }
@@ -1308,9 +1409,21 @@ mod tests {
     impl crate::net::ReadWrite for PeerWire {
         fn set_nonblocking(&mut self, _: bool) -> io::Result<()> { Ok(()) }
         fn read_timeout(&self) -> io::Result<Option<Duration>> { Ok(None) }
-        fn set_read_timeout(&mut self, _: Option<Duration>) -> io::Result<()> { Ok(()) }
+        fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+            let mut peer = self.0.borrow_mut();
+            if peer
+                .methods
+                .last()
+                .is_some_and(|method| method == "Network.getResponseBody")
+            {
+                peer.body_timeout = peer.body_timeout.max(timeout.unwrap_or_default());
+            }
+            Ok(())
+        }
         fn shutdown_both(&mut self) -> io::Result<()> {
             let mut peer = self.0.borrow_mut();
+            assert!(!peer.publication.as_ref().is_some_and(|path| path.exists()));
+            peer.events.push("shutdown");
             peer.shutdowns += 1;
             peer.methods_at_shutdown = peer.methods.len();
             Ok(())
@@ -1412,7 +1525,7 @@ mod tests {
             let mut holder = holding(&root.0, &cdp, true);
             queue(&peer, &exchange("NEXT"));
             peer.borrow_mut().out.extend(oversized());
-            let (reason, captured) = holder.conclude(&mut cdp, Ok("stop".into()));
+            let (reason, captured, _) = holder.conclude(&mut cdp, Ok("stop".into()), teardown_deadline());
             assert_eq!((reason.as_str(), &captured), ("receive-limit", &Ok(())));
             assert_eq!(peer.borrow().shutdowns, 1);
             assert_eq!(peer.borrow().reads_after_shutdown, 0);
@@ -1436,7 +1549,7 @@ mod tests {
             let (mut cdp, peer) = capped_client(vec![("Network.getResponseBody", answer)]);
             let mut holder = holding(&root.0, &cdp, true);
             queue(&peer, &exchange("LAST"));
-            let (reason, captured) = holder.conclude(&mut cdp, Ok("stop".into()));
+            let (reason, captured, _) = holder.conclude(&mut cdp, Ok("stop".into()), teardown_deadline());
             assert_eq!((reason.as_str(), &captured), ("receive-limit", &Ok(())));
             assert!(cdp.events().iter().any(|event| destroyed(&event)));
             assert_eq!(peer.borrow().methods.iter().filter(|method| *method == "Network.getResponseBody").count(), 1);
@@ -1466,7 +1579,7 @@ mod tests {
             drain(&mut cdp);
             assert!(cdp.receive_limit().is_some());
             assert!(!cdp.closed_by_receive_limit(&error));
-            let (reason, captured) = holder.conclude(&mut cdp, observed);
+            let (reason, captured, _) = holder.conclude(&mut cdp, observed, teardown_deadline());
             assert_eq!(reason, "receive-limit");
             assert_eq!(captured, Err(error.clone()));
             let stopped = published(&mut holder, &cdp, &reason, captured);
@@ -1487,7 +1600,7 @@ mod tests {
         assert_eq!(observed, Err(crate::net::RECEIVE_LIMITED.to_string()));
         assert!(cdp.closed_by_receive_limit(crate::net::RECEIVE_LIMITED));
         assert!(!cdp.closed_by_receive_limit(&format!("Page.navigate: {}", crate::net::RECEIVE_LIMITED)));
-        let (reason, captured) = holder.conclude(&mut cdp, observed.clone());
+        let (reason, captured, _) = holder.conclude(&mut cdp, observed.clone(), teardown_deadline());
         assert_eq!((reason.as_str(), captured), ("receive-limit", Ok(())));
         assert!(restored.receive_limit().is_some());
         assert!(restored.closed_by_receive_limit(crate::net::RECEIVE_LIMITED));
@@ -1523,20 +1636,8 @@ mod tests {
         undialed(&listener);
     }
 
-    #[test]
-    fn after_publication_a_latch_reads_nothing_further() {
-        let mut answer = oversized();
-        answer.extend(vec![b'x'; 4096]);
-        let (mut cdp, peer) = capped_client(vec![("Target.detachFromTarget", answer)]);
-        teardown(&mut cdp, "S");
-        assert!(cdp.receive_limit().is_some());
-        assert_eq!(peer.borrow().out.len(), 4096);
-        assert_eq!(peer.borrow().reads_after_shutdown, 0);
-        drop(cdp);
-        assert_eq!(peer.borrow().out.len(), 4096);
-        assert_eq!(peer.borrow().reads_after_shutdown, 0);
-        assert_eq!(peer.borrow().methods_at_shutdown, peer.borrow().methods.len());
-    }
+    include!("har/teardown_test.rs");
+    include!("har/ending_status_test.rs");
 
     struct Upstream {
         url: String,
@@ -1582,10 +1683,10 @@ mod tests {
     }
 
     #[test]
-    fn after_publication_a_latch_closes_the_socket_at_once_as_seen_by_the_peer() {
+    fn a_latch_during_detach_closes_the_socket_at_once_as_seen_by_the_peer() {
         let upstream = upstream();
         let mut cdp = Cdp::connect_with(&upstream.url, crate::net::ReceiveBudget::default()).unwrap();
-        teardown(&mut cdp, "S");
+        cdp::detach_until(&mut cdp, "S", teardown_deadline());
         assert!(cdp.receive_limit().is_some());
         let (calls, after) = upstream.eof.recv_timeout(Duration::from_secs(30)).expect("the peer saw no close while the connection object was still alive");
         assert_eq!((calls, after), (1, 0));
