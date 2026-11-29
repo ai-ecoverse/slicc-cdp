@@ -234,7 +234,7 @@ fn run_picked(invocation: &Invocation, env_url: Option<&str>, picked: &mut Picke
     report.fallback_tab(fallback.map(String::as_str));
     if cdp.navigation_away_pending() {
         let mut result = result;
-        for notice in cdp.take_notices() { result.stderr.push_str(&notice); }
+        append_notices(&mut result, command, cdp.take_notices());
         report.finish(&mut cdp, &result);
         let result = match cdp.finish_navigation_away() {
             Ok(target) if result.code == 0 => {
@@ -257,11 +257,31 @@ fn run_picked(invocation: &Invocation, env_url: Option<&str>, picked: &mut Picke
         _ => result,
     };
     let mut result = result;
-    for notice in cdp.take_notices() {
-        result.stderr.push_str(&notice);
-    }
+    append_notices(&mut result, command, cdp.take_notices());
     report.finish(&mut cdp, &result);
     result
+}
+
+fn append_notices(result: &mut Output, command: &str, notices: Vec<String>) {
+    for notice in notices {
+        if matches!(command, "har-start" | "record") {
+            result.stderr.push_str(&crate::har::clean_error(&notice));
+        } else {
+            result.stderr.push_str(&notice);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn har_leftover_notices_use_metadata_blanking() {
+    let notice = "See https://ims-na1.adobelogin.com/p?code=SYNTH-NOTICE\n";
+    for command in ["har-start", "record", "navigate"] {
+        let mut result = Output::ok("");
+        append_notices(&mut result, command, vec![notice.into()]);
+        let expected = if command == "navigate" { notice } else { "HAR command failed\n" };
+        assert_eq!(result.stderr, expected, "{command}");
+    }
 }
 
 fn start_by_launching(

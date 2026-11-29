@@ -15,6 +15,8 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod credential;
+
 const NONE: &str = "har-stop: no HAR recording in progress\n";
 const ALREADY: &str = "har-start: a HAR recording is already in progress\n";
 const RECHECKS: usize = 4;
@@ -117,10 +119,23 @@ fn clear(files: &Files, id: &str) {
     if fs::read_to_string(&files.stop).is_ok_and(|owner| owner == id) { let _ = fs::remove_file(&files.stop); }
 }
 
+pub(super) fn clean_error(message: &str) -> String {
+    if credential::blanks(message) {
+        "HAR command failed\n".into()
+    } else {
+        message.into()
+    }
+}
+
+fn cleaned(mut value: Value) -> Value {
+    if value["error"].as_str().is_some_and(credential::blanks) { value["error"] = json!("HAR command failed"); }
+    value
+}
+
 fn ended(files: &Files, owner: &str) -> Output {
     if let Some(value) = completed(files, owner) {
         clear(files, owner);
-        return acknowledged(&value);
+        return acknowledged(&cleaned(value));
     }
     clear(files, owner);
     let _ = fs::remove_dir_all(files.record.with_extension("lock"));
@@ -128,6 +143,12 @@ fn ended(files: &Files, owner: &str) -> Output {
 }
 
 pub fn stop(invocation: &Invocation) -> Output {
+    let mut output = stop_inner(invocation);
+    if output.code != 0 && output.stdout.is_empty() { output.stderr = clean_error(&output.stderr); }
+    output
+}
+
+fn stop_inner(invocation: &Invocation) -> Output {
     let files = match files(invocation) { Ok(files) => files, Err(message) => return Output::err(message) };
     let Some(found) = read(&files.record) else { return Output::err(NONE) };
     if invocation.positionals.first().is_some_and(|id| found["recordingId"].as_str() != Some(id)) {
@@ -136,7 +157,7 @@ pub fn stop(invocation: &Invocation) -> Output {
     let owner = found["recordingId"].as_str().unwrap_or("");
     if let Some(stopped) = completed(&files, owner).or_else(|| (found["state"] == "stopped").then(|| found.clone())) {
         clear(&files, owner);
-        return acknowledged(&stopped);
+        return acknowledged(&cleaned(stopped));
     }
     if !live(&found) {
         let checked = inspect(&files.record);
@@ -154,7 +175,7 @@ pub fn stop(invocation: &Invocation) -> Output {
         std::thread::sleep(Duration::from_millis(50));
         if let Some(value) = completed(&files, owner).or_else(|| read(&files.record).filter(|value| value["recordingId"] == owner && value["state"] == "stopped")) {
             clear(&files, owner);
-            return acknowledged(&value);
+            return acknowledged(&cleaned(value));
         }
         let checked = inspect(&files.record);
         if !checked.alive {
@@ -167,6 +188,12 @@ pub fn stop(invocation: &Invocation) -> Output {
 }
 
 pub fn hold(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, endpoint: &str) -> Output {
+    let mut output = hold_inner(cdp, state, invocation, endpoint);
+    if output.code != 0 { output.stderr = clean_error(&output.stderr); }
+    output
+}
+
+fn hold_inner(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, endpoint: &str) -> Output {
     let files = match files(invocation) { Ok(files) => files, Err(message) => return Output::err(message) };
     if read(&files.record).is_some_and(|value| recent(&files, &value)) { return Output::err(ALREADY) }
     let alias = invocation.command.as_deref() == Some("record");
@@ -303,7 +330,7 @@ struct Holder {
 
 impl Holder {
     fn status(&self, event: &str) -> Value {
-        json!({"event":event,"recordingId":self.id,"tab":self.target,"path":self.path,"entries":self.entries.len()})
+        json!({"event":event,"recordingId":self.id,"tab":self.target,"path":self.path,"entries":self.persisted})
     }
 
     fn checkpoint(&mut self, cdp: &Cdp) -> Result<(), String> {
@@ -342,7 +369,7 @@ impl Holder {
         })();
         let (reason, captured) = self.conclude(cdp, observed);
         let saved = self.checkpoint(cdp);
-        let failure = captured.clone().and(saved.clone()).err();
+        let failure = captured.clone().and(saved.clone()).err().map(|message| clean_error(&message));
         let stopped = concluded(self.status("stopped"), &reason, self.persisted, failure.as_deref());
         let stored = if reason == "stdin" { clear(&self.files, &self.id); Ok(()) } else { atomic_session(&completion(&self.files, &self.id), &stopped) };
         let _ = fs::remove_file(&self.files.stop);
@@ -413,7 +440,7 @@ impl Holder {
                 if self.recheck(cdp)? { return Ok("closed".into()) }
                 retry = Instant::now() + Duration::from_millis(250);
             }
-            for notice in cdp.take_notices() { eprint!("{notice}"); }
+            for notice in cdp.take_notices() { eprint!("{}", clean_error(&notice)); }
             cdp.pump(Instant::now() + Duration::from_millis(50))?;
         }
     }
@@ -640,7 +667,7 @@ impl Holder {
 const REQUEST_LIMIT: usize = 10_000;
 
 fn save(path: &Path, entries: &[Value], guard: &cdp_client::protected::Protected) -> Result<usize, String> {
-    let kept: Vec<_> = entries.iter().filter(|entry| ordinary(guard, text(&entry["request"], "url")) && ordinary(guard, text(&entry["response"], "_url"))).cloned().collect();
+    let kept: Vec<_> = entries.iter().filter(|entry| ordinary(guard, text(&entry["request"], "url")) && ordinary(guard, text(&entry["response"], "_url")) && !credential::hop(entry)).map(credential::metadata).collect();
     atomic(path, &json!({"log":{"version":"1.2","creator":{"name":"SLICC playwright-cli","version":env!("PLAYWRIGHT_CLI_VERSION")},"entries":kept}}))?;
     Ok(kept.len())
 }
@@ -948,6 +975,31 @@ mod tests {
     }
 
     #[test]
+    fn har_stop_after_a_dead_holder_cleans_the_stored_error_once() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+        let scratch = Scratch(std::env::temp_dir().join(format!("slicc-har-ended-error-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos())));
+        let root = scratch.0.join("session");
+        let files = Files { record: root.join("record.har.json"), stop: root.join("record.har.stop") };
+        let id = "rec-ended-error";
+        let bounded = "a".repeat(262_144);
+        let matching = "Could not complete https://ims-na1.adobelogin.com/p?code=SYNTH-ENDED\n";
+        for (stored, expected) in [("disk full  \n", "disk full  \n"), (bounded.as_str(), bounded.as_str()), (matching, "HAR command failed")] {
+            atomic_session(&files.record, &json!({"state":"recording","recordingId":id,"beat":now_ms()})).unwrap();
+            let result = json!({"state":"stopped","event":"stopped","recordingId":id,"reason":"error","entries":0,"error":stored});
+            atomic_session(&completion(&files, id), &result).unwrap();
+            assert!(!inspect(&files.record).alive);
+            let reply = ended(&files, id);
+            let value: Value = serde_json::from_str(&reply.stdout).unwrap();
+            assert_eq!(value["error"], json!(expected));
+            assert_eq!(reply.stderr, format!("{expected}\n"));
+            assert_eq!(reply.code, 1);
+            assert!(!completion(&files, id).exists());
+        }
+        fs::remove_dir_all(&scratch.0).unwrap();
+    }
+
+    #[test]
     fn har_completion_is_an_immutable_generation_ack_not_a_heartbeat_replacement() {
         let root = std::env::temp_dir().join(format!("slicc-har-completion-{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
         let files = Files { record: root.join("record.har.json"), stop: root.join("record.har.stop") };
@@ -1116,7 +1168,6 @@ fn entry(cdp: &Cdp, pending: &Pending, body: Option<&Value>, credentials: bool, 
     let location = response_headers.iter().find(|header| text(header, "name").eq_ignore_ascii_case("location")).map(|header| text(header, "value")).unwrap_or("");
     let duration = ((pending.end - pending.timestamp) * 1000.0).max(0.0);
     let size = pending.size.unwrap_or_else(|| number(response, "encodedDataLength")).max(0.0);
-    let query: Vec<Value> = url::Url::parse(url).ok().into_iter().flat_map(|url| url.query_pairs().map(|(name, value)| json!({"name":name,"value":value})).collect::<Vec<_>>()).collect();
     let mut content = json!({"size":size,"mimeType":response["mimeType"].as_str().unwrap_or("application/octet-stream")});
     if let Some(body) = body { content["text"] = json!(text(body, "body")); if body["base64Encoded"] == true { content["encoding"] = json!("base64"); } }
     let mut timings = json!({"blocked":-1,"dns":-1,"connect":-1,"ssl":-1,"send":0,"wait":if minimal { 0.0 } else { duration },"receive":0});
@@ -1131,7 +1182,7 @@ fn entry(cdp: &Cdp, pending: &Pending, body: Option<&Value>, credentials: bool, 
     }
     let mut entry = json!({
         "startedDateTime":date(pending.wall),"time":if minimal { 0.0 } else { duration },
-        "request":{"method":request["method"].as_str().unwrap_or("GET"),"url":url,"httpVersion":"HTTP/1.1","cookies":[],"headers":request_headers,"queryString":query,"headersSize":-1,"bodySize":-1},
+        "request":{"method":request["method"].as_str().unwrap_or("GET"),"url":url,"httpVersion":"HTTP/1.1","cookies":[],"headers":request_headers,"queryString":[],"headersSize":-1,"bodySize":-1},
         "response":{"status":response["status"].as_u64().unwrap_or(0),"statusText":text(response,"statusText"),"httpVersion":response["protocol"].as_str().unwrap_or("HTTP/1.1"),"cookies":[],"headers":response_headers,"content":content,"redirectURL":location,"headersSize":-1,"bodySize":size,"_url":text(response,"url")},
         "cache":{},"timings":timings
     });
