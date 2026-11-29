@@ -120,7 +120,7 @@ fn clear(files: &Files, id: &str) {
 fn ended(files: &Files, owner: &str) -> Output {
     if let Some(value) = completed(files, owner) {
         clear(files, owner);
-        return Output::ok(format!("{value}\n"));
+        return acknowledged(&value);
     }
     clear(files, owner);
     let _ = fs::remove_dir_all(files.record.with_extension("lock"));
@@ -136,7 +136,7 @@ pub fn stop(invocation: &Invocation) -> Output {
     let owner = found["recordingId"].as_str().unwrap_or("");
     if let Some(stopped) = completed(&files, owner).or_else(|| (found["state"] == "stopped").then(|| found.clone())) {
         clear(&files, owner);
-        return Output::ok(format!("{stopped}\n"));
+        return acknowledged(&stopped);
     }
     if !live(&found) {
         let checked = inspect(&files.record);
@@ -154,7 +154,7 @@ pub fn stop(invocation: &Invocation) -> Output {
         std::thread::sleep(Duration::from_millis(50));
         if let Some(value) = completed(&files, owner).or_else(|| read(&files.record).filter(|value| value["recordingId"] == owner && value["state"] == "stopped")) {
             clear(&files, owner);
-            return Output::ok(format!("{value}\n"));
+            return acknowledged(&value);
         }
         let checked = inspect(&files.record);
         if !checked.alive {
@@ -198,6 +198,7 @@ pub fn hold(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, endpoin
     let mut holder = Holder {
         files, id, target: target.clone(), session: Some(session), path, main_frame: String::new(), seen: cdp.events().len(), paused: true, generation: 0,
         entries: Vec::new(), walls: Vec::new(), pending: BTreeMap::new(), failed: BTreeMap::new(), held: Vec::new(), denied: BTreeSet::new(),
+        persisted: 0,
         embed,
         withheld,
         minimal: invocation.flags.get("mode").is_some_and(|value| value == "minimal"),
@@ -237,6 +238,7 @@ pub fn hold(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, endpoin
 }
 
 fn attach(cdp: &mut Cdp, state: &Session, target: &str) -> Result<String, String> {
+    cdp.limit_requests(REQUEST_LIMIT);
     let session = cdp::attach(cdp, target)?;
     if let Some(proof) = state.created_blanks.get(target) { cdp.restore_created_blank(target, proof); }
     for method in ["Page.enable", "Network.enable"] {
@@ -291,6 +293,7 @@ struct Holder {
     failed: BTreeMap<String, Pending>,
     held: Vec<(String, Pending, bool)>,
     denied: BTreeSet<String>,
+    persisted: usize,
     embed: bool,
     withheld: bool,
     minimal: bool,
@@ -305,8 +308,8 @@ impl Holder {
 
     fn checkpoint(&mut self, cdp: &Cdp) -> Result<(), String> {
         self.annotate();
-        let entries: Vec<_> = self.entries.iter().filter(|entry| ordinary(cdp.guard(), text(&entry["request"], "url")) && ordinary(cdp.guard(), text(&entry["response"], "_url"))).cloned().collect();
-        atomic(&self.path, &json!({"log":{"version":"1.2","creator":{"name":"SLICC playwright-cli","version":env!("PLAYWRIGHT_CLI_VERSION")},"entries":entries}}))
+        self.persisted = save(&self.path, &self.entries, cdp.guard())?;
+        Ok(())
     }
 
     fn annotate(&mut self) {
@@ -331,21 +334,20 @@ impl Holder {
         let mut input = crate::holder_input::input()?;
         announce(self.status("ready"), &mut self.withheld, &mut io::stdout(), &mut io::stderr())?;
         if self.paused { emit(self.status("paused"))?; }
-        let watched = (|| {
+        let observed = (|| {
             if let Some(url) = url {
                 cdp.call("Page.navigate", json!({"url":url}), self.session.as_deref())?;
             }
             self.watch(cdp, state, endpoint, &mut input)
         })();
-        let reason = watched.as_deref().unwrap_or("error");
+        let (reason, captured) = self.conclude(cdp, observed);
         let saved = self.checkpoint(cdp);
-        let mut stopped = self.status("stopped");
-        stopped["reason"] = json!(reason);
-        stopped["state"] = json!("stopped");
+        let failure = captured.clone().and(saved.clone()).err();
+        let stopped = concluded(self.status("stopped"), &reason, self.persisted, failure.as_deref());
         let stored = if reason == "stdin" { clear(&self.files, &self.id); Ok(()) } else { atomic_session(&completion(&self.files, &self.id), &stopped) };
         let _ = fs::remove_file(&self.files.stop);
         let emitted = emit(stopped);
-        watched.and(saved).and(stored).and(emitted).map(|_| ())
+        captured.and(saved).and(stored).and(emitted)
     }
 
     fn verify(&mut self, cdp: &mut Cdp) -> Option<String> {
@@ -388,8 +390,9 @@ impl Holder {
         let mut retry = Instant::now();
         loop {
             if self.absorb(cdp)? { return Ok("closed".into()) }
-            if let Err(mpsc::TryRecvError::Disconnected) = input() { return self.finish_capture(cdp, "stdin") }
-            if fs::read_to_string(&self.files.stop).is_ok_and(|id| id == self.id) { return self.finish_capture(cdp, "stop") }
+            if cdp.request_limit_reached() { return Ok("limit".into()) }
+            if let Err(mpsc::TryRecvError::Disconnected) = input() { return Ok("stdin".into()) }
+            if fs::read_to_string(&self.files.stop).is_ok_and(|id| id == self.id) { return Ok("stop".into()) }
             if beat.elapsed() >= Duration::from_secs(1) { self.beat()?; beat = Instant::now(); }
             if self.session.as_deref().is_some_and(|session| cdp.content_blocked(session) || cdp.is_protected_target(&self.target)) {
                 if self.absorb(cdp)? { return Ok("closed".into()) }
@@ -415,19 +418,9 @@ impl Holder {
         }
     }
 
-    fn finish_capture(&mut self, cdp: &mut Cdp, reason: &str) -> Result<String, String> {
-        drain(cdp);
-        while self.seen < cdp.events().len() {
-            if self.absorb(cdp)? { return Ok("closed".into()) }
-        }
-        if let Some(session) = self.session.as_deref() {
-            cdp.har_stop(session);
-        }
-        Ok(reason.into())
-    }
-
     fn reattach(&mut self, cdp: &mut Cdp, state: &Session, endpoint: &str) -> Result<(), String> {
         let previous = Rc::new(RefCell::new(Some(std::mem::replace(cdp, Cdp::connect(endpoint)?))));
+        if let Some(old) = previous.borrow().as_ref() { cdp.share_request_limit(old); }
         let pumped = Rc::clone(&previous);
         cdp.set_waiter(Some(Box::new(move |_: &Cdp| {
             if let Some(previous) = pumped.borrow_mut().as_mut() { drain(previous); }
@@ -467,6 +460,7 @@ impl Holder {
             if event["method"] == "Target.targetDestroyed" && event["params"]["targetId"] == self.target {
                 return Ok(true);
             }
+            if cdp.request_limit_reached() && !cdp.request_admitted(&event) { continue }
             let session = event["sessionId"].as_str();
             if !self.owns(cdp, session) { continue }
             let worker = session.is_some_and(|session| cdp.har_owns(session));
@@ -640,6 +634,59 @@ impl Holder {
         self.entries.push(entry(cdp, &pending, content.as_ref(), self.credentials, can_embed && pending.ordinary_document, self.minimal));
         self.walls.push((pending.wall > 0.0).then_some((pending.wall * 1000.0) as u64));
         Ok(())
+    }
+}
+
+const REQUEST_LIMIT: usize = 10_000;
+
+fn save(path: &Path, entries: &[Value], guard: &cdp_client::protected::Protected) -> Result<usize, String> {
+    let kept: Vec<_> = entries.iter().filter(|entry| ordinary(guard, text(&entry["request"], "url")) && ordinary(guard, text(&entry["response"], "_url"))).cloned().collect();
+    atomic(path, &json!({"log":{"version":"1.2","creator":{"name":"SLICC playwright-cli","version":env!("PLAYWRIGHT_CLI_VERSION")},"entries":kept}}))?;
+    Ok(kept.len())
+}
+
+fn concluded(mut stopped: Value, reason: &str, persisted: usize, failure: Option<&str>) -> Value {
+    stopped["entries"] = json!(persisted);
+    stopped["reason"] = json!(reason);
+    stopped["state"] = json!("stopped");
+    if let Some(message) = failure { stopped["error"] = json!(message.trim_end()); }
+    stopped
+}
+
+fn acknowledged(value: &Value) -> Output {
+    let mut output = Output::ok(format!("{value}\n"));
+    if let Some(message) = value["error"].as_str() {
+        output.stderr = format!("{message}\n");
+        output.code = 1;
+    }
+    output
+}
+
+fn limit_warning() -> String {
+    format!("har-start: the recording ended because it reached the limit of {},{:03} requests\n", REQUEST_LIMIT / 1000, REQUEST_LIMIT % 1000)
+}
+
+impl Holder {
+    fn conclude(&mut self, cdp: &mut Cdp, observed: Result<String, String>) -> (String, Result<(), String>) {
+        let (mut reason, mut captured) = match observed { Ok(reason) => (reason, Ok(())), Err(message) => ("error".to_string(), Err(message)) };
+        if reason != "closed" {
+            drain(cdp);
+            while self.seen < cdp.events().len() {
+                match self.absorb(cdp) {
+                    Ok(false) => {}
+                    Ok(true) => { if captured.is_ok() { reason = "closed".into(); } break }
+                    Err(message) => { captured = captured.and(Err(message)); reason = "error".into(); break }
+                }
+            }
+        }
+        if reason != "closed" {
+            if let Some(session) = self.session.as_deref() { cdp.har_stop(session); }
+        }
+        if cdp.request_limit_reached() {
+            eprint!("{}", limit_warning());
+            reason = "limit".into();
+        }
+        (reason, captured)
     }
 }
 
@@ -821,7 +868,7 @@ mod tests {
         let mut holder = Holder {
             files: Files { record: PathBuf::new(), stop: PathBuf::new() }, id: "rec-1".into(), target: "fixture-page".into(), session: Some("S".into()),
             path: PathBuf::new(), main_frame: "F".into(), seen: cdp.events().len(), paused: false, generation: 0, entries: Vec::new(), walls: Vec::new(),
-            pending: BTreeMap::new(), failed: BTreeMap::new(), held: Vec::new(), denied: BTreeSet::new(), embed, withheld: false, minimal: false, credentials: false, filter: None,
+            pending: BTreeMap::new(), failed: BTreeMap::new(), held: Vec::new(), denied: BTreeSet::new(), persisted: 0, embed, withheld: false, minimal: false, credentials: false, filter: None,
         };
         let url = "https://example.test/form";
         let events = [
@@ -921,6 +968,114 @@ mod tests {
         assert!(!files.record.exists());
         assert!(!completion(&files, id).exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_final_write_after_a_filtered_checkpoint_reports_the_entries_on_disk() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("slicc-har-filtered-{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("traffic.har");
+        let guard = cdp_client::protected::Protected::default();
+        let kept = json!({"request":{"url":"https://example.test/kept"},"response":{"_url":"https://example.test/kept"}});
+        let omitted = json!({"request":{"url":"https://seven.sliccy.ai/omitted"},"response":{"_url":"https://seven.sliccy.ai/omitted"}});
+        let mut entries = vec![kept.clone(), omitted, kept];
+        let persisted = save(&path, &entries, &guard).unwrap();
+        assert_eq!(persisted, 2);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+        let writable = fs::write(root.join("probe"), "").is_ok();
+        entries.push(json!({"request":{"url":"https://example.test/late"},"response":{"_url":"https://example.test/late"}}));
+        let failed = save(&path, &entries, &guard);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        if writable { fs::remove_dir_all(root).unwrap(); return }
+        let message = failed.unwrap_err();
+        let stopped = concluded(json!({"event":"stopped","entries":entries.len()}), "stop", persisted, Some(&message));
+        let on_disk = read(&path).unwrap()["log"]["entries"].as_array().unwrap().len();
+        assert_eq!(stopped["entries"], json!(on_disk));
+        assert_eq!(on_disk, 2);
+        assert_eq!(stopped["reason"], "stop");
+        assert_eq!(stopped["error"], json!(message.trim_end()));
+        let reply = acknowledged(&stopped);
+        assert_eq!(reply.code, 1);
+        assert_eq!(reply.stderr, format!("{}\n", message.trim_end()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    const CONCLUDE_CHILD: &str = "SLICC_HAR_CONCLUDE_CHILD";
+    const CONCLUDE_PAYLOAD: &str = "conclude-payload ";
+
+    fn destroyed(event: &&Value) -> bool {
+        event["method"] == "Target.targetDestroyed" && event["params"]["targetId"] == "fixture-page"
+    }
+
+    fn concluded_with_an_unread_destruction_after_the_limit() -> Value {
+        let root = std::env::temp_dir().join(format!("slicc-har-conclude-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("traffic.har");
+        let state = Rc::new(RefCell::new((Vec::new(), std::collections::VecDeque::new())));
+        let mut cdp = crate::document_client::client(Box::new(Browser(Rc::clone(&state))), "S");
+        cdp.limit_requests(2);
+        let mut holder = Holder {
+            files: Files { record: root.join("record.har.json"), stop: root.join("record.har.stop") }, id: "rec-1".into(), target: "fixture-page".into(), session: Some("S".into()),
+            path: path.clone(), main_frame: "F".into(), seen: cdp.events().len(), paused: false, generation: 0, entries: Vec::new(), walls: Vec::new(),
+            pending: BTreeMap::new(), failed: BTreeMap::new(), held: Vec::new(), denied: BTreeSet::new(), persisted: 0, embed: false, withheld: false, minimal: false, credentials: false, filter: None,
+        };
+        let url = |id: &str| format!("https://example.test/api/{id}");
+        let events = [
+            json!({"method":"Network.requestWillBeSent","sessionId":"S","params":{"requestId":"R1","loaderId":"L","frameId":"F","documentURL":"https://example.test/","type":"XHR","timestamp":1.0,"wallTime":1.0,"request":{"url":url("R1"),"method":"GET","headers":{}}}}),
+            json!({"method":"Network.responseReceived","sessionId":"S","params":{"requestId":"R1","loaderId":"L","frameId":"F","type":"XHR","timestamp":1.5,"response":{"url":url("R1"),"status":200,"headers":{},"mimeType":"text/plain"}}}),
+            json!({"method":"Network.loadingFinished","sessionId":"S","params":{"requestId":"R1","timestamp":2.0,"encodedDataLength":1}}),
+            json!({"method":"Network.requestWillBeSent","sessionId":"S","params":{"requestId":"R2","loaderId":"L","frameId":"F","documentURL":"https://example.test/","type":"XHR","timestamp":3.0,"wallTime":3.0,"request":{"url":url("R2"),"method":"GET","headers":{}}}}),
+        ];
+        state.borrow_mut().1.extend(events.iter().map(Value::to_string));
+        drain(&mut cdp);
+        assert!(cdp.request_limit_reached());
+        assert_eq!(holder.absorb(&mut cdp), Ok(false));
+        assert_eq!(holder.entries.len(), 1);
+        assert_eq!(holder.seen, cdp.events().len());
+        assert!(cdp.events().iter().any(|event| event["params"]["requestId"] == "R2"));
+        assert!(state.borrow().1.is_empty());
+        state.borrow_mut().1.push_back(json!({"method":"Target.targetDestroyed","params":{"targetId":"fixture-page"}}).to_string());
+        let mut input: crate::holder_input::Input = Box::new(|| Err(mpsc::TryRecvError::Empty));
+        let observed = holder.watch(&mut cdp, &Session::default(), "", &mut input);
+        assert_eq!(observed, Ok("limit".to_string()));
+        assert_eq!(state.borrow().1.len(), 1);
+        assert!(!cdp.events().iter().any(|event| destroyed(&event)));
+        let (reason, captured) = holder.conclude(&mut cdp, observed);
+        assert_eq!(cdp.events().iter().filter(destroyed).count(), 1);
+        assert_eq!(holder.seen, cdp.events().len());
+        assert_eq!(reason, "limit");
+        assert_eq!(captured, Ok(()));
+        let saved = holder.checkpoint(&cdp);
+        let stopped = concluded(holder.status("stopped"), &reason, holder.persisted, captured.and(saved).err().as_deref());
+        assert_eq!(stopped, json!({"event":"stopped","recordingId":"rec-1","tab":"fixture-page","path":path,"entries":1,"reason":"limit","state":"stopped"}));
+        assert_eq!(read(&path).unwrap()["log"]["entries"].as_array().unwrap().len(), 1);
+        fs::remove_dir_all(root).unwrap();
+        stopped
+    }
+
+    #[test]
+    fn a_destruction_unread_when_conclude_starts_with_the_limit_latched_keeps_reason_limit_one_warning_and_the_stopped_payload() {
+        const NAME: &str = "har::tests::a_destruction_unread_when_conclude_starts_with_the_limit_latched_keeps_reason_limit_one_warning_and_the_stopped_payload";
+        if std::env::var_os(CONCLUDE_CHILD).is_some() {
+            println!("{CONCLUDE_PAYLOAD}{}", concluded_with_an_unread_destruction_after_the_limit());
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(CONCLUDE_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(child.status.success(), "{stdout}{stderr}");
+        assert!(stdout.contains("test result: ok. 1 passed;"), "{stdout}");
+        assert_eq!(stderr, limit_warning());
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+        let payload: Value = serde_json::from_str(stdout.lines().find_map(|line| line.split_once(CONCLUDE_PAYLOAD).map(|(_, rest)| rest)).unwrap()).unwrap();
+        assert_eq!((&payload["event"], &payload["reason"], &payload["state"], &payload["entries"]), (&json!("stopped"), &json!("limit"), &json!("stopped"), &json!(1)));
+        assert!(payload.get("error").is_none(), "{payload}");
     }
 }
 

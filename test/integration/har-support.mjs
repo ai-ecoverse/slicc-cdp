@@ -9,7 +9,7 @@ export const harBinary =
     process.platform === 'win32' ? 'playwright-cli.exe' : 'playwright-cli'
   );
 
-export function harHolder(endpoint, args, cwd) {
+export function harHolder(endpoint, args, cwd, { killMs = 60000 } = {}) {
   const env = {
     ...process.env,
     HOME: cwd,
@@ -35,7 +35,7 @@ export function harHolder(endpoint, args, cwd) {
   child.stderr.on('data', (chunk) => {
     stderr += chunk;
   });
-  const timer = setTimeout(() => child.kill('SIGKILL'), 60000);
+  const timer = setTimeout(() => child.kill('SIGKILL'), killMs);
   let finished = false;
   const ended = new Promise((resolve) => {
     child.on('close', (code) => {
