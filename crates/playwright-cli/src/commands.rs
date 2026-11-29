@@ -144,7 +144,12 @@ fn run_picked(invocation: &Invocation, env_url: Option<&str>, picked: &mut Picke
         }
         None => return Output::err(resolve::not_found("playwright-cli", &resolved.trail)),
     };
-    let mut opened = cdp::open_dialed(start.clone(), runtime.as_deref());
+    let budget = matches!(command, "har-start" | "record").then(crate::net::ReceiveBudget::default);
+    let open = |start: connect::Start| match &budget {
+        Some(budget) => cdp::open_dialed_with(start, runtime.as_deref(), budget.clone()),
+        None => cdp::open_dialed(start, runtime.as_deref()),
+    };
+    let mut opened = open(start.clone());
     if let Err(message) = &opened {
         if from_memory && launch::retry_open_without_endpoint(command, message) {
             from_memory = false;
@@ -153,7 +158,7 @@ fn run_picked(invocation: &Invocation, env_url: Option<&str>, picked: &mut Picke
                     from_probe = probed;
                     picked.set(launched(&next, probed));
                     start = next;
-                    opened = cdp::open_dialed(start.clone(), runtime.as_deref());
+                    opened = open(start.clone());
                 }
                 Err(next) => return Output::err(next),
             }
@@ -230,11 +235,12 @@ fn run_picked(invocation: &Invocation, env_url: Option<&str>, picked: &mut Picke
         _ if crate::page_tools::is_command(command) => crate::page_tools::run(&mut cdp, &mut state, invocation, &mut report),
         _ => Output::err(format!("playwright-cli {command}: not implemented yet\n")),
     };
+    let classified = result.code != 0 && cdp.closed_by_receive_limit(&result.stderr);
     let fallback = invocation.flags.get("tab").or(state.current.as_ref()).filter(|_| result.code == 0);
     report.fallback_tab(fallback.map(String::as_str));
     if cdp.navigation_away_pending() {
         let mut result = result;
-        append_notices(&mut result, command, cdp.take_notices());
+        append_notices(&mut result, command, cdp.take_notices(), classified);
         report.finish(&mut cdp, &result);
         let result = match cdp.finish_navigation_away() {
             Ok(target) if result.code == 0 => {
@@ -257,12 +263,15 @@ fn run_picked(invocation: &Invocation, env_url: Option<&str>, picked: &mut Picke
         _ => result,
     };
     let mut result = result;
-    append_notices(&mut result, command, cdp.take_notices());
+    append_notices(&mut result, command, cdp.take_notices(), classified);
     report.finish(&mut cdp, &result);
     result
 }
 
-fn append_notices(result: &mut Output, command: &str, notices: Vec<String>) {
+fn append_notices(result: &mut Output, command: &str, notices: Vec<String>, classified: bool) {
+    if classified {
+        return;
+    }
     for notice in notices {
         if matches!(command, "har-start" | "record") {
             result.stderr.push_str(&crate::har::clean_error(&notice));
@@ -278,7 +287,7 @@ fn har_leftover_notices_use_metadata_blanking() {
     let notice = "See https://ims-na1.adobelogin.com/p?code=SYNTH-NOTICE\n";
     for command in ["har-start", "record", "navigate"] {
         let mut result = Output::ok("");
-        append_notices(&mut result, command, vec![notice.into()]);
+        append_notices(&mut result, command, vec![notice.into()], false);
         let expected = if command == "navigate" { notice } else { "HAR command failed\n" };
         assert_eq!(result.stderr, expected, "{command}");
     }

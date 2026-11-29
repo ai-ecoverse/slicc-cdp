@@ -135,3 +135,127 @@ test('a backgrounded har-start fed by a sleep loop records across bash calls unt
     await backend.close();
   }
 });
+
+test('a backgrounded har-start in the kernel ends at a reply above 12 MiB with receive-limit, closes its socket and sends nothing more', async () => {
+  const emitters = new Map();
+  const closed = [];
+  let armed = false;
+  let injected = -1;
+  const backend = await fakeCdp({
+    onCommand(message, emit) {
+      if (message.sessionId) emitters.set(message.sessionId, emit);
+    },
+    intercept(message, send) {
+      if (!armed || message.method !== 'Page.getFrameTree') return false;
+      armed = false;
+      injected = backend.calls.length;
+      send({
+        id: message.id,
+        sessionId: message.sessionId,
+        result: { padding: 'p'.repeat(12 * 1024 * 1024 + 1024) },
+      });
+      return true;
+    },
+    onDisconnect() {
+      closed.push(backend.calls.length);
+    },
+  });
+  backend.targets.push({ targetId: 'TAB', url: 'https://example.test/', loaderId: 'L' });
+  const send = (method, params) => {
+    for (const emit of emitters.values()) emit(method, params);
+  };
+  const limited =
+    '(while sleep 5; do echo || break; done) | playwright-cli -s limit har-start --tab TAB /tmp/limit.har > /tmp/limit.log 2>&1 &';
+  let runner;
+  try {
+    runner = await kernelRunner(
+      path.resolve('target/wasm32-wasip1/debug/playwright-cli.wasm'),
+      path.resolve('target/wasm32-wasip1/debug/curlwright.wasm'),
+      backend.url
+    );
+    await runner.install('@ai-ecoverse/wasm-bash');
+    await runner.install('@ai-ecoverse/wasm-coreutils');
+    const cwd = await runner.fresh();
+    const text = async () =>
+      new TextDecoder().decode(
+        await runner.readFile('/tmp/limit.log').catch(() => new Uint8Array())
+      );
+    const log = async () =>
+      (await text())
+        .split('\n')
+        .filter((line) => line.startsWith('{'))
+        .map(JSON.parse);
+    const first = await runner.run(['bash', '-c', limited], cwd);
+    assert.equal(first.code, 0, first.stderr);
+    await until('ready', async () => (await log()).find((event) => event.event === 'ready'));
+    send('Network.requestWillBeSent', {
+      requestId: 'R',
+      loaderId: 'L',
+      timestamp: 1,
+      wallTime: 1700000000,
+      documentURL: 'https://example.test/',
+      type: 'Fetch',
+      request: { url: 'https://example.test/api/items', method: 'GET', headers: {} },
+    });
+    send('Network.responseReceived', {
+      requestId: 'R',
+      timestamp: 1.1,
+      response: {
+        url: 'https://example.test/api/items',
+        headers: {},
+        status: 200,
+        mimeType: 'application/json',
+      },
+    });
+    send('Network.loadingFinished', { requestId: 'R', timestamp: 1.2 });
+    send('Page.frameNavigated', {
+      frame: {
+        id: 'TAB',
+        loaderId: 'L',
+        url: 'https://example.test/',
+        securityOrigin: 'https://example.test',
+      },
+    });
+    await until('checkpoint', async () =>
+      (await log()).find((event) => event.event === 'checkpoint' && event.entries === 1)
+    );
+    armed = true;
+    const stopped = await until('stopped', async () =>
+      (await log()).find((event) => event.event === 'stopped')
+    );
+    assert.equal(stopped.reason, 'receive-limit');
+    assert.equal(stopped.entries, 1);
+    assert.equal(stopped.error, undefined);
+    const warnings = (await text()).split('\n').filter((line) => line.includes('receive limit'));
+    assert.deepEqual(warnings, [
+      'har-start: the recording ended because the browser connection reached its receive limit (12 MiB per message)',
+    ]);
+    assert.ok(injected > 0);
+    assert.deepEqual(
+      backend.calls.slice(injected).map((call) => call.method),
+      []
+    );
+    await until('the kernel to close the upstream socket', async () => closed.length > 0, 30000);
+    assert.equal(closed[0], injected);
+    let left = [];
+    await until(
+      `no process left running: ${JSON.stringify(left)}`,
+      async () => {
+        left = (await runner.processes()).map((entry) => entry.argv.join(' '));
+        return left.length === 0;
+      },
+      30000
+    ).catch(() => assert.deepEqual(left, []));
+    const stop = await runner.run(['bash', '-c', 'playwright-cli -s limit har-stop'], cwd);
+    assert.equal(stop.code, 0, stop.stderr);
+    assert.deepEqual(JSON.parse(stop.stdout.trim()), stopped);
+    const har = JSON.parse(new TextDecoder().decode(await runner.readFile('/tmp/limit.har')));
+    assert.deepEqual(
+      har.log.entries.map((entry) => entry.request.url),
+      ['https://example.test/api/items']
+    );
+  } finally {
+    runner?.close();
+    await backend.close();
+  }
+});

@@ -57,10 +57,19 @@ impl Transport for Scripted {
     }
 }
 
-pub(crate) fn client(inner: Box<dyn Transport>, session: &str) -> Cdp {
-    let mut cdp = Cdp::from_transport(Box::new(Scripted {
-        inner, session:session.into(), attached:false, incoming:VecDeque::new(), pending:VecDeque::new(),
-    }));
+fn scripted(inner: Box<dyn Transport>, session: &str) -> Box<dyn Transport> {
+    Box::new(Scripted { inner, session:session.into(), attached:false, incoming:VecDeque::new(), pending:VecDeque::new() })
+}
+
+fn attached(mut cdp: Cdp) -> Cdp {
     cdp.call("Target.attachToTarget", json!({"targetId":"fixture-page","flatten":true}), None).unwrap();
     cdp
+}
+
+pub(crate) fn client(inner: Box<dyn Transport>, session: &str) -> Cdp {
+    attached(Cdp::from_transport(scripted(inner, session)))
+}
+
+pub(crate) fn client_with(inner: Box<dyn Transport>, session: &str, budget: cdp_client::net::ReceiveBudget) -> Cdp {
+    attached(Cdp::from_transport_with(scripted(inner, session), budget))
 }

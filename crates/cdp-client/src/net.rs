@@ -1,6 +1,8 @@
 use crate::connect::format_http_error;
+use std::cell::Cell;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 use wasix_net::TcpStream;
 
@@ -35,10 +37,11 @@ pub struct Ws {
     closed: Option<String>,
 }
 
-trait ReadWrite: Read + Write {
+pub trait ReadWrite: Read + Write {
     fn set_nonblocking(&mut self, on: bool) -> std::io::Result<()>;
     fn read_timeout(&self) -> std::io::Result<Option<Duration>>;
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()>;
+    fn shutdown_both(&mut self) -> std::io::Result<()>;
 }
 
 impl ReadWrite for TcpStream {
@@ -53,10 +56,14 @@ impl ReadWrite for TcpStream {
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
         TcpStream::set_read_timeout(self, timeout)
     }
+
+    fn shutdown_both(&mut self) -> std::io::Result<()> {
+        TcpStream::shutdown(self, wasix_net::Shutdown::Both)
+    }
 }
 
 #[cfg(not(target_os = "wasi"))]
-impl ReadWrite for native_tls::TlsStream<TcpStream> {
+impl<S: ReadWrite> ReadWrite for native_tls::TlsStream<S> {
     fn set_nonblocking(&mut self, on: bool) -> std::io::Result<()> {
         self.get_mut().set_nonblocking(on)
     }
@@ -66,7 +73,59 @@ impl ReadWrite for native_tls::TlsStream<TcpStream> {
     }
 
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
-        self.get_ref().set_read_timeout(timeout)
+        self.get_mut().set_read_timeout(timeout)
+    }
+
+    fn shutdown_both(&mut self) -> std::io::Result<()> {
+        self.get_mut().shutdown_both()
+    }
+}
+
+#[derive(Debug)]
+struct Deadlined<S> {
+    inner: S,
+    deadline: Rc<Cell<Option<Instant>>>,
+}
+
+impl<S: ReadWrite> Read for Deadlined<S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(deadline) = self.deadline.get() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            self.inner
+                .set_read_timeout(Some(remaining.min(READ_SLICE)))?;
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl<S: ReadWrite> Write for Deadlined<S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<S: ReadWrite> ReadWrite for Deadlined<S> {
+    fn set_nonblocking(&mut self, on: bool) -> std::io::Result<()> {
+        self.inner.set_nonblocking(on)
+    }
+
+    fn read_timeout(&self) -> std::io::Result<Option<Duration>> {
+        self.inner.read_timeout()
+    }
+
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.inner.set_read_timeout(timeout)
+    }
+
+    fn shutdown_both(&mut self) -> std::io::Result<()> {
+        self.inner.shutdown_both()
     }
 }
 
@@ -794,18 +853,29 @@ fn connect_error(parts: &Parts, err: &str) -> String {
 }
 
 fn dial(parts: &Parts) -> Result<Box<dyn ReadWrite>, String> {
+    secure(parts, dial_tcp(parts)?)
+}
+
+fn dial_tcp(parts: &Parts) -> Result<TcpStream, String> {
     refuse_real_debug_port(parts);
     let addrs = candidates(&parts.host, parts.port)?;
-    let tcp = connect_any(&addrs, Duration::from_secs(10), None)
+    let tcp = connect_any(&addrs, CONNECT_TIMEOUT, None)
         .map_err(|err| connect_error(parts, &err.to_string()))?;
     tcp.set_read_timeout(Some(READ_SLICE))
         .map_err(|err| connect_error(parts, &err.to_string()))?;
     tcp.set_nodelay(true).ok();
+    Ok(tcp)
+}
+
+fn secure<S: ReadWrite + std::fmt::Debug + 'static>(
+    parts: &Parts,
+    stream: S,
+) -> Result<Box<dyn ReadWrite>, String> {
     if parts.scheme == "https" || parts.scheme == "wss" {
         let pin = dial_pin(&parts.host, std::env::var(CERT_PIN_ENV).ok().as_deref())?;
-        wrap_tls(&parts.host, tcp, pin.as_deref())
+        wrap_tls(&parts.host, stream, pin.as_deref())
     } else {
-        Ok(Box::new(tcp))
+        Ok(Box::new(stream))
     }
 }
 
@@ -826,6 +896,7 @@ fn tcp_set_read_deadline(_stream: &mut dyn ReadWrite, _remaining: Duration) {}
 const LOOPBACK_V6: std::net::IpAddr = std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
 const LOOPBACK_V4: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
 const PER_ADDRESS: Duration = Duration::from_secs(2);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn candidates(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     let resolved = wasix_net::resolve(host, port);
@@ -893,7 +964,7 @@ fn connect_any(
 }
 
 #[cfg(not(target_os = "wasi"))]
-fn wrap_tls(host: &str, tcp: TcpStream, pin: Option<&str>) -> Result<Box<dyn ReadWrite>, String> {
+fn wrap_tls<S: ReadWrite + std::fmt::Debug + 'static>(host: &str, tcp: S, pin: Option<&str>) -> Result<Box<dyn ReadWrite>, String> {
     let mut builder = native_tls::TlsConnector::builder();
     if pin.is_some() {
         builder.danger_accept_invalid_certs(true).danger_accept_invalid_hostnames(true);
@@ -912,7 +983,7 @@ fn wrap_tls(host: &str, tcp: TcpStream, pin: Option<&str>) -> Result<Box<dyn Rea
 }
 
 #[cfg(not(target_os = "wasi"))]
-fn presented_fingerprint(stream: &native_tls::TlsStream<TcpStream>, host: &str) -> Result<String, String> {
+fn presented_fingerprint<S: ReadWrite>(stream: &native_tls::TlsStream<S>, host: &str) -> Result<String, String> {
     let certificate = stream
         .peer_certificate()
         .map_err(|err| format!("TLS certificate of {host} couldn't be read: {err}\n"))?
@@ -922,7 +993,7 @@ fn presented_fingerprint(stream: &native_tls::TlsStream<TcpStream>, host: &str) 
 }
 
 #[cfg(target_os = "wasi")]
-fn wrap_tls(_host: &str, _tcp: TcpStream, _pin: Option<&str>) -> Result<Box<dyn ReadWrite>, String> {
+fn wrap_tls<S>(_host: &str, _tcp: S, _pin: Option<&str>) -> Result<Box<dyn ReadWrite>, String> {
     Err("wss and https are not available in this build; a program in the kernel reaches the browser through the ws:// URL the kernel puts in SLICC_CDP_URL\n".to_string())
 }
 
@@ -1134,9 +1205,486 @@ fn read_chunked_capped(
     }
 }
 
+pub const RECEIVE_MESSAGE_LIMIT: u64 = 12 * 1024 * 1024;
+pub const RECEIVE_MESSAGES_LIMIT: u64 = 150_000;
+pub const RECEIVE_BYTES_LIMIT: u64 = 128 * 1024 * 1024;
+pub const RECEIVE_LIMITED: &str =
+    "websocket closed: the browser connection reached its receive limit\n";
+const REFUSED_FRAME: &str =
+    "websocket closed: the browser sent a WebSocket frame this connection does not accept\n";
+const UPGRADE_HEAD_LIMIT: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dimension {
+    MessageSize,
+    Messages,
+    Bytes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReceiveLimit {
+    pub dimension: Dimension,
+    pub observed: u64,
+    pub limit: u64,
+}
+
+#[derive(Default)]
+struct Charges {
+    bytes: u64,
+    messages: u64,
+    limited: Option<ReceiveLimit>,
+}
+
+#[derive(Clone, Default)]
+pub struct ReceiveBudget(std::rc::Rc<std::cell::RefCell<Charges>>);
+
+impl ReceiveBudget {
+    pub fn limited(&self) -> Option<ReceiveLimit> {
+        self.0.borrow().limited
+    }
+
+    pub fn reported(&self, message: &str) -> bool {
+        self.limited().is_some() && message == RECEIVE_LIMITED
+    }
+
+    fn charge(
+        &self,
+        header: u64,
+        len: u64,
+        message: Option<(bool, u64)>,
+    ) -> Result<(), ReceiveLimit> {
+        let mut charges = self.0.borrow_mut();
+        if let Some(limit) = charges.limited {
+            return Err(limit);
+        }
+        let bytes = charges.bytes.saturating_add(header).saturating_add(len);
+        let messages = charges
+            .messages
+            .saturating_add(u64::from(message.is_some_and(|(first, _)| first)));
+        let size = message.map_or(0, |(_, assembled)| assembled.saturating_add(len));
+        let breach = if size > RECEIVE_MESSAGE_LIMIT {
+            Some((Dimension::MessageSize, size, RECEIVE_MESSAGE_LIMIT))
+        } else if messages > RECEIVE_MESSAGES_LIMIT {
+            Some((Dimension::Messages, messages, RECEIVE_MESSAGES_LIMIT))
+        } else if bytes > RECEIVE_BYTES_LIMIT {
+            Some((Dimension::Bytes, bytes, RECEIVE_BYTES_LIMIT))
+        } else {
+            None
+        };
+        if let Some((dimension, observed, limit)) = breach {
+            let limit = ReceiveLimit {
+                dimension,
+                observed,
+                limit,
+            };
+            charges.limited = Some(limit);
+            return Err(limit);
+        }
+        charges.bytes = bytes;
+        charges.messages = messages;
+        Ok(())
+    }
+}
+
+pub struct Capped {
+    stream: Option<Box<dyn ReadWrite>>,
+    budget: ReceiveBudget,
+    early: Vec<u8>,
+    head: [u8; 14],
+    have: usize,
+    frame: Option<Admitted>,
+    message: Vec<u8>,
+    open: bool,
+    control: [u8; 125],
+    closed: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct Admitted {
+    opcode: u8,
+    fin: bool,
+    mask: Option<[u8; 4]>,
+    start: usize,
+    len: usize,
+    read: usize,
+}
+
+pub fn ws_connect_with(url: &str, budget: ReceiveBudget) -> Result<Capped, String> {
+    let parts = parse_url(url)?;
+    if parts.scheme != "ws" && parts.scheme != "wss" {
+        return Err(format!("WebSocket URL must be ws or wss: {url}\n"));
+    }
+    if budget.limited().is_some() {
+        return Err(RECEIVE_LIMITED.to_string());
+    }
+    let tcp = dial_tcp(&parts)?;
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let armed = Rc::new(Cell::new(Some(deadline)));
+    let stream = secure(
+        &parts,
+        Deadlined {
+            inner: tcp,
+            deadline: Rc::clone(&armed),
+        },
+    )?;
+    let upgraded = capped_upgrade(&parts, stream, budget, deadline);
+    armed.set(None);
+    upgraded
+}
+
+fn capped_upgrade(
+    parts: &Parts,
+    mut stream: Box<dyn ReadWrite>,
+    budget: ReceiveBudget,
+    deadline: Instant,
+) -> Result<Capped, String> {
+    if budget.limited().is_some() {
+        let _ = stream.shutdown_both();
+        return Err(RECEIVE_LIMITED.to_string());
+    }
+    let key = ws_key();
+    let host_header = host_header(parts);
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        parts.path, host_header, key
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|err| connect_error(parts, &err.to_string()))?;
+    let mut head = Vec::new();
+    let end = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("timed out reading HTTP headers\n".to_string());
+        }
+        if let Some(end) = find_header_end(&head) {
+            if end + 4 > UPGRADE_HEAD_LIMIT {
+                return Err("HTTP headers too large\n".to_string());
+            }
+            break end;
+        }
+        if head.len() >= UPGRADE_HEAD_LIMIT {
+            return Err("HTTP headers too large\n".to_string());
+        }
+        stream
+            .set_read_timeout(Some(remaining.min(READ_SLICE)))
+            .map_err(|err| connect_error(parts, &err.to_string()))?;
+        let mut tmp = [0u8; 4096];
+        let room = tmp.len().min(UPGRADE_HEAD_LIMIT - head.len());
+        match stream.read(&mut tmp[..room]) {
+            Ok(0) => return Err("HTTP connection closed before headers\n".to_string()),
+            Ok(n) => head.extend_from_slice(&tmp[..n]),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::TimedOut
+                    || err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(err) => return Err(format!("HTTP read failed: {err}\n")),
+        }
+    };
+    let early = head.split_off(end + 4);
+    let text = String::from_utf8_lossy(&head[..end]);
+    let mut lines = text.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|text| text.parse::<u16>().ok())
+        .ok_or_else(|| format!("bad HTTP status line: {status_line}\n"))?;
+    let headers: Vec<(&str, &str)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim(), value.trim()))
+        .collect();
+    let named = |name: &'static str| {
+        headers
+            .iter()
+            .filter(move |(found, _)| found.eq_ignore_ascii_case(name))
+            .map(|(_, value)| *value)
+    };
+    if status != 101 {
+        return Err(format_http_error(status, &early));
+    }
+    let upgrade = named("upgrade").next().unwrap_or("");
+    if !upgrade.to_ascii_lowercase().contains("websocket") && !upgrade.is_empty() {
+        return Err(format_http_error(status, &[]));
+    }
+    let mut lengths = named("content-length");
+    if named("transfer-encoding").next().is_some()
+        || lengths.next().is_some_and(|value| value != "0")
+        || lengths.next().is_some()
+        || named("sec-websocket-extensions").next().is_some()
+    {
+        return Err("the WebSocket upgrade carried a body or an extension this connection does not accept\n".to_string());
+    }
+    Ok(Capped::new(stream, early, budget))
+}
+
+pub fn capped_over(stream: Box<dyn ReadWrite>, budget: ReceiveBudget) -> Result<Capped, String> {
+    if budget.limited().is_some() {
+        let mut stream = stream;
+        let _ = stream.shutdown_both();
+        return Err(RECEIVE_LIMITED.to_string());
+    }
+    Ok(Capped::new(stream, Vec::new(), budget))
+}
+
+fn header_need(head: &[u8]) -> usize {
+    if head.len() < 2 {
+        return 2;
+    }
+    let extended = match head[1] & 0x7f {
+        126 => 2,
+        127 => 8,
+        _ => 0,
+    };
+    2 + extended + if head[1] & 0x80 != 0 { 4 } else { 0 }
+}
+
+fn pull(
+    early: &mut Vec<u8>,
+    stream: &mut dyn ReadWrite,
+    into: &mut [u8],
+) -> std::io::Result<usize> {
+    if early.is_empty() {
+        return stream.read(into);
+    }
+    let n = into.len().min(early.len());
+    into[..n].copy_from_slice(&early[..n]);
+    early.drain(..n);
+    Ok(n)
+}
+
+impl Capped {
+    fn new(stream: Box<dyn ReadWrite>, early: Vec<u8>, budget: ReceiveBudget) -> Self {
+        Self {
+            stream: Some(stream),
+            budget,
+            early,
+            head: [0; 14],
+            have: 0,
+            frame: None,
+            message: Vec::new(),
+            open: false,
+            control: [0; 125],
+            closed: None,
+        }
+    }
+
+    pub fn send_text(&mut self, text: &str) -> Result<(), String> {
+        self.usable()?;
+        let frame = encode_client_frame(0x1, text.as_bytes(), mask_key(text.len()));
+        self.write(&frame)
+            .map_err(|err| format!("websocket write failed: {err}\n"))
+    }
+
+    pub fn recv_text(&mut self, deadline: Instant) -> Result<Option<String>, String> {
+        self.usable()?;
+        let received = self.receive(deadline);
+        received.map_err(|message| {
+            if self.budget.limited().is_some() {
+                self.shut();
+                RECEIVE_LIMITED.to_string()
+            } else if connection_closed(&message) {
+                self.closed.get_or_insert(message).clone()
+            } else {
+                message
+            }
+        })
+    }
+
+    pub fn receive_limit(&self) -> Option<ReceiveLimit> {
+        self.budget.limited()
+    }
+
+    fn usable(&mut self) -> Result<(), String> {
+        if self.budget.limited().is_some() {
+            self.shut();
+            return Err(RECEIVE_LIMITED.to_string());
+        }
+        match &self.closed {
+            Some(closed) => Err(closed.clone()),
+            None => Ok(()),
+        }
+    }
+
+    fn write(&mut self, frame: &[u8]) -> std::io::Result<()> {
+        let stream = self
+            .stream
+            .as_mut()
+            .ok_or(std::io::ErrorKind::NotConnected)?;
+        stream.write_all(frame)?;
+        stream.flush()
+    }
+
+    fn shut(&mut self) {
+        if let Some(mut stream) = self.stream.take() {
+            let _ = stream.shutdown_both();
+        }
+        self.early = Vec::new();
+        self.message = Vec::new();
+        self.frame = None;
+        self.have = 0;
+        self.open = false;
+    }
+
+    fn receive(&mut self, deadline: Instant) -> Result<Option<String>, String> {
+        let mut idle = false;
+        loop {
+            if let Some(text) = self.advance()? {
+                return Ok(Some(text));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() && idle {
+                return Ok(None);
+            }
+            let Some(stream) = self.stream.as_mut() else {
+                return Err(CONNECTION_CLOSED.to_string());
+            };
+            stream
+                .set_read_timeout(Some(remaining.clamp(Duration::from_millis(1), READ_SLICE)))
+                .map_err(|err| format!("websocket timeout setup failed: {err}\n"))?;
+            let need = header_need(&self.head[..self.have]);
+            let into = match self.frame {
+                None => &mut self.head[self.have..need],
+                Some(frame) if frame.opcode >= 0x8 => &mut self.control[frame.read..frame.len],
+                Some(frame) => &mut self.message[frame.start + frame.read..frame.start + frame.len],
+            };
+            match pull(&mut self.early, stream.as_mut(), into) {
+                Ok(0) => return Err(CONNECTION_CLOSED.to_string()),
+                Ok(n) => {
+                    idle = false;
+                    self.took(n)
+                }
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::TimedOut
+                        || err.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    idle = true
+                }
+                Err(err) => return Err(format!("websocket read failed: {err}\n")),
+            }
+        }
+    }
+
+    fn took(&mut self, n: usize) {
+        let Some(frame) = self.frame.as_mut() else {
+            self.have += n;
+            return;
+        };
+        if let Some(mask) = frame.mask {
+            let bytes = if frame.opcode >= 0x8 {
+                &mut self.control[frame.read..frame.read + n]
+            } else {
+                &mut self.message[frame.start + frame.read..frame.start + frame.read + n]
+            };
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                *byte ^= mask[(frame.read + i) % 4];
+            }
+        }
+        frame.read += n;
+    }
+
+    fn advance(&mut self) -> Result<Option<String>, String> {
+        loop {
+            let Some(frame) = self.frame else {
+                if self.have < header_need(&self.head[..self.have]) {
+                    return Ok(None);
+                }
+                self.admit()?;
+                continue;
+            };
+            if frame.read < frame.len {
+                return Ok(None);
+            }
+            self.frame = None;
+            self.have = 0;
+            match frame.opcode {
+                0x8 => return Err(close_message(&self.control[..frame.len])),
+                0x9 => {
+                    let pong =
+                        encode_client_frame(0xA, &self.control[..frame.len], mask_key(frame.len));
+                    self.write(&pong)
+                        .map_err(|err| format!("websocket pong failed: {err}\n"))?;
+                }
+                0xA => {}
+                _ if frame.fin => {
+                    self.open = false;
+                    return String::from_utf8(std::mem::take(&mut self.message))
+                        .map(Some)
+                        .map_err(|err| format!("websocket text: {err}\n"));
+                }
+                _ => self.open = true,
+            }
+        }
+    }
+
+    fn admit(&mut self) -> Result<(), String> {
+        let (head, have) = (self.head, self.have);
+        let fin = head[0] & 0x80 != 0;
+        let opcode = head[0] & 0x0f;
+        let len = match head[1] & 0x7f {
+            126 => u64::from(u16::from_be_bytes([head[2], head[3]])),
+            127 => u64::from_be_bytes([
+                head[2], head[3], head[4], head[5], head[6], head[7], head[8], head[9],
+            ]),
+            short => u64::from(short),
+        };
+        let mask = (head[1] & 0x80 != 0).then(|| {
+            [
+                head[have - 4],
+                head[have - 3],
+                head[have - 2],
+                head[have - 1],
+            ]
+        });
+        let message = match opcode {
+            0x1 if !self.open => Some((true, 0)),
+            0x0 if self.open => Some((false, self.message.len() as u64)),
+            0x8..=0xA if fin && len <= 125 => None,
+            _ => {
+                self.shut();
+                return Err(REFUSED_FRAME.to_string());
+            }
+        };
+        if self.budget.charge(have as u64, len, message).is_err() {
+            self.shut();
+            return Err(RECEIVE_LIMITED.to_string());
+        }
+        let Ok(len) = usize::try_from(len) else {
+            self.shut();
+            return Err(REFUSED_FRAME.to_string());
+        };
+        let start = self.message.len();
+        if message.is_some() {
+            self.message.resize(start + len, 0);
+        }
+        self.frame = Some(Admitted {
+            opcode,
+            fin,
+            mask,
+            start,
+            len,
+            read: 0,
+        });
+        Ok(())
+    }
+}
+
+impl crate::cdp::Transport for Capped {
+    fn send_text(&mut self, text: &str) -> Result<(), String> {
+        Capped::send_text(self, text)
+    }
+
+    fn recv_text(&mut self, deadline: Instant) -> Result<Option<String>, String> {
+        Capped::recv_text(self, deadline)
+    }
+}
+
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
+
+#[cfg(test)]
+#[path = "receive_limit_test.rs"]
+mod receive_limit_test;
 
 #[cfg(test)]
 mod tests {
@@ -1178,6 +1726,7 @@ mod tests {
         fn set_nonblocking(&mut self, on: bool) -> std::io::Result<()> { self.state.borrow_mut().1 = on; Ok(()) }
         fn read_timeout(&self) -> std::io::Result<Option<Duration>> { Ok(self.state.borrow().2) }
         fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> { self.state.borrow_mut().2 = timeout; Ok(()) }
+        fn shutdown_both(&mut self) -> std::io::Result<()> { Ok(()) }
     }
 
     #[test]
@@ -1220,6 +1769,7 @@ mod tests {
             self.timeout = timeout;
             Ok(())
         }
+        fn shutdown_both(&mut self) -> std::io::Result<()> { Ok(()) }
     }
 
     #[test]
@@ -1265,6 +1815,7 @@ mod tests {
         fn set_nonblocking(&mut self, _on: bool) -> std::io::Result<()> { Ok(()) }
         fn read_timeout(&self) -> std::io::Result<Option<Duration>> { Ok(Some(READ_SLICE)) }
         fn set_read_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> { Ok(()) }
+        fn shutdown_both(&mut self) -> std::io::Result<()> { Ok(()) }
     }
 
     fn scripted(reads: Vec<std::io::Result<Vec<u8>>>) -> (Ws, std::rc::Rc<std::cell::RefCell<Vec<u8>>>) {

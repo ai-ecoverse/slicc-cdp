@@ -226,6 +226,7 @@ pub struct Cdp {
     eval_early: eval_early::Early,
     har: har_guard::Har,
     request_limit: Option<std::rc::Rc<std::cell::RefCell<request_limit::RequestLimit>>>,
+    receive_budget: Option<crate::net::ReceiveBudget>,
     waiting_calls: BTreeSet<i64>,
     call_replies: BTreeMap<i64, Value>,
     pub(crate) batch_wait: Duration,
@@ -293,6 +294,36 @@ impl Cdp {
 
     pub fn connect(url: &str) -> Result<Self, String> {
         Ok(Self::from_transport(Box::new(crate::net::ws_connect(url)?)))
+    }
+
+    pub fn connect_with(url: &str, budget: crate::net::ReceiveBudget) -> Result<Self, String> {
+        let ws = crate::net::ws_connect_with(url, budget.clone())?;
+        Ok(Self::from_transport_with(Box::new(ws), budget))
+    }
+
+    pub fn from_transport_with(
+        ws: Box<dyn Transport>,
+        budget: crate::net::ReceiveBudget,
+    ) -> Self {
+        let mut cdp = Self::from_transport(ws);
+        cdp.receive_budget = Some(budget);
+        cdp
+    }
+
+    pub fn receive_budget(&self) -> Option<crate::net::ReceiveBudget> {
+        self.receive_budget.clone()
+    }
+
+    pub fn closed_by_receive_limit(&self, message: &str) -> bool {
+        self.receive_budget
+            .as_ref()
+            .is_some_and(|budget| budget.reported(message))
+    }
+
+    pub fn receive_limit(&self) -> Option<crate::net::ReceiveLimit> {
+        self.receive_budget
+            .as_ref()
+            .and_then(crate::net::ReceiveBudget::limited)
     }
 
     pub fn from_transport(ws: Box<dyn Transport>) -> Self {
@@ -388,6 +419,7 @@ impl Cdp {
             eval_early: eval_early::Early::default(),
             har: har_guard::Har::default(),
             request_limit: None,
+            receive_budget: None,
             waiting_calls: BTreeSet::new(),
             call_replies: BTreeMap::new(),
             batch_wait: BATCH_WAIT,
@@ -7408,6 +7440,16 @@ pub fn open_dialed(
 ) -> Result<(String, Cdp), String> {
     let dialed = resolve_websocket(start, runtime)?;
     let cdp = Cdp::connect(&dialed)?;
+    Ok((dialed, cdp))
+}
+
+pub fn open_dialed_with(
+    start: crate::connect::Start,
+    runtime: Option<&str>,
+    budget: crate::net::ReceiveBudget,
+) -> Result<(String, Cdp), String> {
+    let dialed = resolve_websocket(start, runtime)?;
+    let cdp = Cdp::connect_with(&dialed, budget)?;
     Ok((dialed, cdp))
 }
 
