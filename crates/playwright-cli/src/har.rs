@@ -202,8 +202,8 @@ fn hold_inner(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, endpo
     } else {
         browser::list_pages(cdp).and_then(|pages| resolve_target(cdp, invocation, state, &pages, false))
     };
-    let target = match target { Ok(target) => target, Err(message) => return Output::err(message) };
-    let session = match attach(cdp, state, &target) { Ok(session) => session, Err(message) => return Output::err(message) };
+    let target = match latched(target, cdp) { Ok(target) => target, Err(message) => return Output::err(message) };
+    let session = match latched(attach(cdp, state, &target), cdp) { Ok(session) => session, Err(message) => return Output::err(message) };
     let id = format!("rec-{}-{}", now_ms(), &cdp_client::hash::sha256_hex(format!("{target}:{session}:{:?}", SystemTime::now()).as_bytes())[..12]);
     let path = if alias {
         match session::recording_har(&id) {
@@ -214,7 +214,7 @@ fn hold_inner(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, endpo
                 let _ = browser::close_target(cdp, &target);
                 state.owned.retain(|owned| owned != &target);
                 state.created_blanks.remove(&target);
-                return Output::err("session: user config dir is not absolute\n");
+                return refused("session: user config dir is not absolute\n", cdp);
             }
         }
     } else {
@@ -226,6 +226,7 @@ fn hold_inner(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, endpo
         files, id, target: target.clone(), session: Some(session), path, main_frame: String::new(), seen: cdp.events().len(), paused: true, generation: 0,
         entries: Vec::new(), walls: Vec::new(), pending: BTreeMap::new(), failed: BTreeMap::new(), held: Vec::new(), denied: BTreeSet::new(),
         persisted: 0,
+        announced: false,
         embed,
         withheld,
         minimal: invocation.flags.get("mode").is_some_and(|value| value == "minimal"),
@@ -233,6 +234,16 @@ fn hold_inner(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, endpo
         filter: invocation.flags.get("filter").or_else(|| invocation.flags.get("url-filter")).and_then(|pattern| Glob::parse(pattern).ok()),
     };
     holder.paused = holder.verify(cdp).is_none();
+    if cdp.receive_limit().is_some() {
+        cdp.set_decider(holder.session.as_deref().unwrap(), None);
+        cdp::detach(cdp, holder.session.as_deref().unwrap());
+        if alias {
+            let _ = browser::close_target(cdp, &target);
+            state.owned.retain(|owned| owned != &target);
+            state.created_blanks.remove(&target);
+        }
+        return Output::err(crate::net::RECEIVE_LIMITED);
+    }
     let _lease = match Lease::claim(&holder.files.record, read(&holder.files.record).is_some_and(|value| recent(&holder.files, &value))) {
         Ok(lease) => lease,
         Err(message) => {
@@ -243,15 +254,11 @@ fn hold_inner(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, endpo
                 state.owned.retain(|owned| owned != &target);
                 state.created_blanks.remove(&target);
             }
-            return Output::err(message);
+            return refused(&message, cdp);
         }
     };
     let result = holder.run(cdp, state, endpoint, if alias { invocation.positionals.first().map(String::as_str) } else { None });
-    if let Some(session) = &holder.session {
-        cdp.har_stop(session);
-        cdp.set_decider(session, None);
-        cdp::detach(cdp, session);
-    }
+    if let Some(session) = &holder.session { teardown(cdp, session); }
     let mut latest = session::load_in(state.session_name.as_deref(), state.cwd.as_deref());
     latest.endpoint = state.endpoint.clone();
     latest.provenance = state.provenance.clone();
@@ -261,7 +268,26 @@ fn hold_inner(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, endpo
         if let Some(proof) = state.created_blanks.get(&target) { latest.created_blanks.insert(target, proof.clone()); }
     }
     *state = latest;
-    match result { Ok(()) => Output::ok(""), Err(message) => Output::err(message) }
+    match result {
+        Ok(()) => Output::ok(""),
+        Err(message) if !holder.announced => refused(&message, cdp),
+        Err(message) => Output::err(message),
+    }
+}
+
+fn latched<T>(result: Result<T, String>, cdp: &Cdp) -> Result<T, String> {
+    if cdp.receive_limit().is_some() { return Err(crate::net::RECEIVE_LIMITED.to_string()) }
+    result
+}
+
+fn refused(message: &str, cdp: &Cdp) -> Output {
+    Output::err(if cdp.receive_limit().is_some() { crate::net::RECEIVE_LIMITED } else { message })
+}
+
+fn teardown(cdp: &mut Cdp, session: &str) {
+    cdp.har_stop(session);
+    cdp.set_decider(session, None);
+    cdp::detach(cdp, session);
 }
 
 fn attach(cdp: &mut Cdp, state: &Session, target: &str) -> Result<String, String> {
@@ -321,6 +347,7 @@ struct Holder {
     held: Vec<(String, Pending, bool)>,
     denied: BTreeSet<String>,
     persisted: usize,
+    announced: bool,
     embed: bool,
     withheld: bool,
     minimal: bool,
@@ -359,6 +386,7 @@ impl Holder {
         self.beat()?;
         if let Err(message) = self.checkpoint(cdp) { clear(&self.files, &self.id); return Err(message) }
         let mut input = crate::holder_input::input()?;
+        self.announced = true;
         announce(self.status("ready"), &mut self.withheld, &mut io::stdout(), &mut io::stderr())?;
         if self.paused { emit(self.status("paused"))?; }
         let observed = (|| {
@@ -416,6 +444,7 @@ impl Holder {
         let mut beat = Instant::now();
         let mut retry = Instant::now();
         loop {
+            if cdp.receive_limit().is_some() { return Ok("receive-limit".into()) }
             if self.absorb(cdp)? { return Ok("closed".into()) }
             if cdp.request_limit_reached() { return Ok("limit".into()) }
             if let Err(mpsc::TryRecvError::Disconnected) = input() { return Ok("stdin".into()) }
@@ -435,6 +464,7 @@ impl Holder {
                 emit(self.status("checkpoint"))?;
                 self.pause()?;
             }
+            if cdp.receive_limit().is_some() { return Ok("receive-limit".into()) }
             if Instant::now() >= retry {
                 if self.session.is_none() { self.reattach(cdp, state, endpoint)?; }
                 if self.recheck(cdp)? { return Ok("closed".into()) }
@@ -446,7 +476,9 @@ impl Holder {
     }
 
     fn reattach(&mut self, cdp: &mut Cdp, state: &Session, endpoint: &str) -> Result<(), String> {
-        let previous = Rc::new(RefCell::new(Some(std::mem::replace(cdp, Cdp::connect(endpoint)?))));
+        let budget = cdp.receive_budget().unwrap_or_default();
+        if budget.limited().is_some() { return Err(crate::net::RECEIVE_LIMITED.to_string()) }
+        let previous = Rc::new(RefCell::new(Some(std::mem::replace(cdp, Cdp::connect_with(endpoint, budget)?))));
         if let Some(old) = previous.borrow().as_ref() { cdp.share_request_limit(old); }
         let pumped = Rc::clone(&previous);
         cdp.set_waiter(Some(Box::new(move |_: &Cdp| {
@@ -693,8 +725,26 @@ fn limit_warning() -> String {
     format!("har-start: the recording ended because it reached the limit of {},{:03} requests\n", REQUEST_LIMIT / 1000, REQUEST_LIMIT % 1000)
 }
 
+fn receive_limit_warning(limit: &crate::net::ReceiveLimit) -> String {
+    let reached = match limit.dimension {
+        crate::net::Dimension::MessageSize => format!("{} MiB per message", limit.limit >> 20),
+        crate::net::Dimension::Messages => {
+            format!("{},{:03} messages", limit.limit / 1000, limit.limit % 1000)
+        }
+        crate::net::Dimension::Bytes => format!("{} MiB", limit.limit >> 20),
+    };
+    format!("har-start: the recording ended because the browser connection reached its receive limit ({reached})\n")
+}
+
 impl Holder {
     fn conclude(&mut self, cdp: &mut Cdp, observed: Result<String, String>) -> (String, Result<(), String>) {
+        let observed = observed.or_else(|message| {
+            if cdp.closed_by_receive_limit(&message) {
+                Ok("receive-limit".to_string())
+            } else {
+                Err(message)
+            }
+        });
         let (mut reason, mut captured) = match observed { Ok(reason) => (reason, Ok(())), Err(message) => ("error".to_string(), Err(message)) };
         if reason != "closed" {
             drain(cdp);
@@ -709,7 +759,10 @@ impl Holder {
         if reason != "closed" {
             if let Some(session) = self.session.as_deref() { cdp.har_stop(session); }
         }
-        if cdp.request_limit_reached() {
+        if let Some(limit) = cdp.receive_limit() {
+            eprint!("{}", receive_limit_warning(&limit));
+            reason = "receive-limit".into();
+        } else if cdp.request_limit_reached() {
             eprint!("{}", limit_warning());
             reason = "limit".into();
         }
@@ -867,6 +920,34 @@ mod tests {
         assert!(!withheld);
     }
 
+    #[test]
+    fn a_receive_limit_warning_names_the_breached_dimension_in_one_line() {
+        use crate::net::{
+            Dimension, ReceiveLimit, RECEIVE_BYTES_LIMIT, RECEIVE_MESSAGES_LIMIT,
+            RECEIVE_MESSAGE_LIMIT,
+        };
+        let warning = |dimension, limit| {
+            receive_limit_warning(&ReceiveLimit {
+                dimension,
+                observed: limit + 1,
+                limit,
+            })
+        };
+        let prefix = "har-start: the recording ended because the browser connection reached its receive limit";
+        assert_eq!(
+            warning(Dimension::MessageSize, RECEIVE_MESSAGE_LIMIT),
+            format!("{prefix} (12 MiB per message)\n")
+        );
+        assert_eq!(
+            warning(Dimension::Messages, RECEIVE_MESSAGES_LIMIT),
+            format!("{prefix} (150,000 messages)\n")
+        );
+        assert_eq!(
+            warning(Dimension::Bytes, RECEIVE_BYTES_LIMIT),
+            format!("{prefix} (128 MiB)\n")
+        );
+    }
+
     struct Browser(Rc<RefCell<(Vec<String>, std::collections::VecDeque<String>)>>);
 
     impl cdp::Transport for Browser {
@@ -895,7 +976,7 @@ mod tests {
         let mut holder = Holder {
             files: Files { record: PathBuf::new(), stop: PathBuf::new() }, id: "rec-1".into(), target: "fixture-page".into(), session: Some("S".into()),
             path: PathBuf::new(), main_frame: "F".into(), seen: cdp.events().len(), paused: false, generation: 0, entries: Vec::new(), walls: Vec::new(),
-            pending: BTreeMap::new(), failed: BTreeMap::new(), held: Vec::new(), denied: BTreeSet::new(), persisted: 0, embed, withheld: false, minimal: false, credentials: false, filter: None,
+            pending: BTreeMap::new(), failed: BTreeMap::new(), held: Vec::new(), denied: BTreeSet::new(), persisted: 0, announced: false, embed, withheld: false, minimal: false, credentials: false, filter: None,
         };
         let url = "https://example.test/form";
         let events = [
@@ -1071,7 +1152,7 @@ mod tests {
         let mut holder = Holder {
             files: Files { record: root.join("record.har.json"), stop: root.join("record.har.stop") }, id: "rec-1".into(), target: "fixture-page".into(), session: Some("S".into()),
             path: path.clone(), main_frame: "F".into(), seen: cdp.events().len(), paused: false, generation: 0, entries: Vec::new(), walls: Vec::new(),
-            pending: BTreeMap::new(), failed: BTreeMap::new(), held: Vec::new(), denied: BTreeSet::new(), persisted: 0, embed: false, withheld: false, minimal: false, credentials: false, filter: None,
+            pending: BTreeMap::new(), failed: BTreeMap::new(), held: Vec::new(), denied: BTreeSet::new(), persisted: 0, announced: false, embed: false, withheld: false, minimal: false, credentials: false, filter: None,
         };
         let url = |id: &str| format!("https://example.test/api/{id}");
         let events = [
@@ -1129,6 +1210,388 @@ mod tests {
         assert_eq!((&payload["event"], &payload["reason"], &payload["state"], &payload["entries"]), (&json!("stopped"), &json!("limit"), &json!("stopped"), &json!(1)));
         assert!(payload.get("error").is_none(), "{payload}");
     }
+
+    fn oversized() -> Vec<u8> {
+        let mut out = vec![0x81, 127];
+        out.extend_from_slice(&(crate::net::RECEIVE_MESSAGE_LIMIT + 1).to_be_bytes());
+        out
+    }
+
+    fn served(value: &Value) -> Vec<u8> {
+        let payload = value.to_string().into_bytes();
+        let mut out = vec![0x81];
+        if payload.len() < 126 {
+            out.push(payload.len() as u8);
+        } else if payload.len() <= 0xffff {
+            out.push(126);
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            out.push(127);
+            out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        out.extend(payload);
+        out
+    }
+
+    #[derive(Default)]
+    struct Peer {
+        inbound: Vec<u8>,
+        out: std::collections::VecDeque<u8>,
+        methods: Vec<String>,
+        answers: Vec<(String, Vec<u8>)>,
+        shutdowns: usize,
+        methods_at_shutdown: usize,
+        reads_after_shutdown: usize,
+    }
+
+    impl Peer {
+        fn serve(&mut self) {
+            loop {
+                if self.inbound.len() < 2 { return }
+                let (len, at) = match self.inbound[1] & 0x7f {
+                    126 if self.inbound.len() >= 4 => (u16::from_be_bytes([self.inbound[2], self.inbound[3]]) as usize, 4),
+                    127 if self.inbound.len() >= 10 => (u64::from_be_bytes(self.inbound[2..10].try_into().unwrap()) as usize, 10),
+                    126 | 127 => return,
+                    short => (short as usize, 2),
+                };
+                let start = at + if self.inbound[1] & 0x80 != 0 { 4 } else { 0 };
+                if self.inbound.len() < start + len { return }
+                let mut payload = self.inbound[start..start + len].to_vec();
+                if start > at {
+                    let key = self.inbound[at..start].to_vec();
+                    for (index, byte) in payload.iter_mut().enumerate() { *byte ^= key[index & 3]; }
+                }
+                self.inbound.drain(..start + len);
+                let call: Value = serde_json::from_slice(&payload).unwrap();
+                let method = text(&call, "method").to_string();
+                self.methods.push(method.clone());
+                let answer = match self.answers.iter().position(|(name, _)| name == &method) {
+                    Some(index) => self.answers.remove(index).1,
+                    None => {
+                        let result = match method.as_str() {
+                            "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"F","loaderId":"L","url":"https://example.test/","securityOrigin":"https://example.test"}}}),
+                            "Network.getResponseBody" => json!({"body":"ordinary-body","base64Encoded":false}),
+                            _ => json!({}),
+                        };
+                        served(&json!({"id":call["id"],"result":result}))
+                    }
+                };
+                self.out.extend(answer);
+            }
+        }
+    }
+
+    struct PeerWire(Rc<RefCell<Peer>>);
+
+    impl io::Read for PeerWire {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut peer = self.0.borrow_mut();
+            if peer.shutdowns > 0 { peer.reads_after_shutdown += 1; return Ok(0) }
+            if peer.out.is_empty() { return Err(io::ErrorKind::WouldBlock.into()) }
+            let n = buf.len().min(peer.out.len());
+            for (slot, byte) in buf.iter_mut().zip(peer.out.drain(..n)) { *slot = byte; }
+            Ok(n)
+        }
+    }
+
+    impl Write for PeerWire {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let mut peer = self.0.borrow_mut();
+            peer.inbound.extend_from_slice(bytes);
+            peer.serve();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    impl crate::net::ReadWrite for PeerWire {
+        fn set_nonblocking(&mut self, _: bool) -> io::Result<()> { Ok(()) }
+        fn read_timeout(&self) -> io::Result<Option<Duration>> { Ok(None) }
+        fn set_read_timeout(&mut self, _: Option<Duration>) -> io::Result<()> { Ok(()) }
+        fn shutdown_both(&mut self) -> io::Result<()> {
+            let mut peer = self.0.borrow_mut();
+            peer.shutdowns += 1;
+            peer.methods_at_shutdown = peer.methods.len();
+            Ok(())
+        }
+    }
+
+    fn capped_client(answers: Vec<(&str, Vec<u8>)>) -> (Cdp, Rc<RefCell<Peer>>) {
+        let peer = Rc::new(RefCell::new(Peer {
+            answers: answers.into_iter().map(|(method, bytes)| (method.to_string(), bytes)).collect(),
+            ..Peer::default()
+        }));
+        let budget = crate::net::ReceiveBudget::default();
+        let capped = crate::net::capped_over(Box::new(PeerWire(Rc::clone(&peer))), budget.clone()).unwrap();
+        (crate::document_client::client_with(Box::new(capped), "S", budget), peer)
+    }
+
+    struct Root(PathBuf);
+
+    impl Drop for Root {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    fn scratch(name: &str) -> Root {
+        let root = std::env::temp_dir().join(format!("slicc-har-{name}-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&root).unwrap();
+        Root(root)
+    }
+
+    fn holding(root: &Path, cdp: &Cdp, embed: bool) -> Holder {
+        Holder {
+            files: Files { record: root.join("record.har.json"), stop: root.join("record.har.stop") }, id: "rec-1".into(), target: "fixture-page".into(), session: Some("S".into()),
+            path: root.join("traffic.har"), main_frame: "F".into(), seen: cdp.events().len(), paused: false, generation: 0, entries: Vec::new(), walls: Vec::new(),
+            pending: BTreeMap::new(), failed: BTreeMap::new(), held: Vec::new(), denied: BTreeSet::new(), persisted: 0, announced: false, embed, withheld: false, minimal: false, credentials: false, filter: None,
+        }
+    }
+
+    fn exchange(id: &str) -> Vec<Value> {
+        let url = format!("https://example.test/api/{id}");
+        vec![
+            json!({"method":"Network.requestWillBeSent","sessionId":"S","params":{"requestId":id,"loaderId":"L","frameId":"F","documentURL":"https://example.test/","type":"XHR","timestamp":1.0,"wallTime":1.0,"request":{"url":url,"method":"GET","headers":{}}}}),
+            json!({"method":"Network.responseReceived","sessionId":"S","params":{"requestId":id,"loaderId":"L","frameId":"F","type":"XHR","timestamp":1.5,"response":{"url":url,"status":200,"headers":{},"mimeType":"text/plain"}}}),
+            json!({"method":"Network.loadingFinished","sessionId":"S","params":{"requestId":id,"timestamp":2.0,"encodedDataLength":13}}),
+        ]
+    }
+
+    fn queue(peer: &Rc<RefCell<Peer>>, events: &[Value]) {
+        peer.borrow_mut().out.extend(events.iter().flat_map(served));
+    }
+
+    fn listener() -> (std::net::TcpListener, String) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(!(9222..=9229).contains(&port));
+        listener.set_nonblocking(true).unwrap();
+        (listener, format!("ws://127.0.0.1:{port}/devtools/browser/fixture"))
+    }
+
+    fn undialed(listener: &std::net::TcpListener) {
+        match listener.accept() {
+            Err(err) => assert_eq!(err.kind(), io::ErrorKind::WouldBlock),
+            Ok((_, peer)) => panic!("a latched recording dialed {peer}"),
+        }
+    }
+
+    const RECEIVE_CHILD: &str = "SLICC_HAR_RECEIVE_CHILD";
+
+    fn in_child(name: &str, body: impl FnOnce() -> Value) -> Option<(Value, String)> {
+        if std::env::var_os(RECEIVE_CHILD).is_some() {
+            println!("{CONCLUDE_PAYLOAD}{}", body());
+            return None;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("har::tests::{name}"), "--nocapture", "--test-threads=1"])
+            .env(RECEIVE_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr).to_string();
+        assert!(child.status.success(), "{stdout}{stderr}");
+        assert!(stdout.contains("test result: ok. 1 passed;"), "{stdout}");
+        let payload = serde_json::from_str(stdout.lines().find_map(|line| line.split_once(CONCLUDE_PAYLOAD).map(|(_, rest)| rest)).unwrap()).unwrap();
+        Some((payload, stderr))
+    }
+
+    fn size_warning() -> String {
+        receive_limit_warning(&crate::net::ReceiveLimit { dimension: crate::net::Dimension::MessageSize, observed: crate::net::RECEIVE_MESSAGE_LIMIT + 1, limit: crate::net::RECEIVE_MESSAGE_LIMIT })
+    }
+
+    fn published(holder: &mut Holder, cdp: &Cdp, reason: &str, captured: Result<(), String>) -> Value {
+        let saved = holder.checkpoint(cdp);
+        concluded(holder.status("stopped"), reason, holder.persisted, captured.and(saved).err().as_deref())
+    }
+
+    #[test]
+    fn a_stop_marker_loses_to_a_latch_in_the_conclude_catch_up_which_records_the_queued_entry_without_its_body() {
+        let Some((payload, stderr)) = in_child("a_stop_marker_loses_to_a_latch_in_the_conclude_catch_up_which_records_the_queued_entry_without_its_body", || {
+            let root = scratch("stop-latch");
+            let (mut cdp, peer) = capped_client(Vec::new());
+            let mut holder = holding(&root.0, &cdp, true);
+            queue(&peer, &exchange("NEXT"));
+            peer.borrow_mut().out.extend(oversized());
+            let (reason, captured) = holder.conclude(&mut cdp, Ok("stop".into()));
+            assert_eq!((reason.as_str(), &captured), ("receive-limit", &Ok(())));
+            assert_eq!(peer.borrow().shutdowns, 1);
+            assert_eq!(peer.borrow().reads_after_shutdown, 0);
+            assert!(!peer.borrow().methods.iter().any(|method| method == "Network.getResponseBody"));
+            assert_eq!(holder.entries.len(), 1);
+            assert_eq!(holder.entries[0]["request"]["url"], "https://example.test/api/NEXT");
+            assert!(holder.entries[0]["response"]["content"].get("text").is_none());
+            published(&mut holder, &cdp, &reason, captured)
+        }) else { return };
+        assert_eq!(stderr, size_warning());
+        assert_eq!((&payload["reason"], &payload["entries"]), (&json!("receive-limit"), &json!(1)));
+        assert!(payload.get("error").is_none(), "{payload}");
+    }
+
+    #[test]
+    fn a_destruction_read_before_a_latch_that_refuses_the_body_read_keeps_reason_receive_limit_one_warning_and_a_metadata_only_entry() {
+        let Some((payload, stderr)) = in_child("a_destruction_read_before_a_latch_that_refuses_the_body_read_keeps_reason_receive_limit_one_warning_and_a_metadata_only_entry", || {
+            let root = scratch("destruction-latch");
+            let mut answer = served(&json!({"method":"Target.targetDestroyed","params":{"targetId":"fixture-page"}}));
+            answer.extend(oversized());
+            let (mut cdp, peer) = capped_client(vec![("Network.getResponseBody", answer)]);
+            let mut holder = holding(&root.0, &cdp, true);
+            queue(&peer, &exchange("LAST"));
+            let (reason, captured) = holder.conclude(&mut cdp, Ok("stop".into()));
+            assert_eq!((reason.as_str(), &captured), ("receive-limit", &Ok(())));
+            assert!(cdp.events().iter().any(|event| destroyed(&event)));
+            assert_eq!(peer.borrow().methods.iter().filter(|method| *method == "Network.getResponseBody").count(), 1);
+            assert_eq!(peer.borrow().methods_at_shutdown, peer.borrow().methods.len());
+            assert_eq!(peer.borrow().reads_after_shutdown, 0);
+            assert_eq!(holder.entries.len(), 1);
+            assert_eq!(holder.entries[0]["response"]["status"], 200);
+            assert!(holder.entries[0]["response"]["content"].get("text").is_none());
+            published(&mut holder, &cdp, &reason, captured)
+        }) else { return };
+        assert_eq!(stderr, size_warning());
+        assert_eq!((&payload["reason"], &payload["entries"]), (&json!("receive-limit"), &json!(1)));
+        assert!(payload.get("error").is_none(), "{payload}");
+    }
+
+    #[test]
+    fn a_peer_error_reply_that_carries_the_receive_limit_sentence_stays_a_capture_error_after_a_real_latch() {
+        for message in [crate::net::RECEIVE_LIMITED.trim_end().to_string(), format!("upstream said {}", crate::net::RECEIVE_LIMITED.trim_end())] {
+            let root = scratch("peer-sentence");
+            let reply = served(&json!({"id":0,"error":{"code":-32000,"message":message}}));
+            let (mut cdp, peer) = capped_client(vec![("Page.navigate", reply)]);
+            let mut holder = holding(&root.0, &cdp, false);
+            let observed = cdp.call("Page.navigate", json!({"url":"https://example.test/"}), Some("S")).map(|_| String::new());
+            let error = observed.clone().unwrap_err();
+            assert!(error.contains(crate::net::RECEIVE_LIMITED.trim_end()), "{error}");
+            peer.borrow_mut().out.extend(oversized());
+            drain(&mut cdp);
+            assert!(cdp.receive_limit().is_some());
+            assert!(!cdp.closed_by_receive_limit(&error));
+            let (reason, captured) = holder.conclude(&mut cdp, observed);
+            assert_eq!(reason, "receive-limit");
+            assert_eq!(captured, Err(error.clone()));
+            let stopped = published(&mut holder, &cdp, &reason, captured);
+            assert_eq!(stopped["error"], json!(error.trim_end()));
+            assert_eq!(acknowledged(&stopped).code, 1);
+        }
+    }
+
+    #[test]
+    fn the_exact_status_string_is_recognised_by_every_client_sharing_a_latched_budget_and_a_method_prefixed_copy_or_an_unlatched_budget_is_not() {
+        let root = scratch("transport-status");
+        let (mut cdp, peer) = capped_client(Vec::new());
+        let restored = crate::document_client::client_with(Box::new(crate::net::capped_over(Box::new(PeerWire(Rc::new(RefCell::new(Peer::default())))), cdp.receive_budget().unwrap()).unwrap()), "S", cdp.receive_budget().unwrap());
+        let mut holder = holding(&root.0, &cdp, false);
+        assert!(!cdp.closed_by_receive_limit(crate::net::RECEIVE_LIMITED));
+        peer.borrow_mut().out.extend(oversized());
+        let observed = cdp.call("Page.navigate", json!({"url":"https://example.test/"}), Some("S")).map(|_| String::new());
+        assert_eq!(observed, Err(crate::net::RECEIVE_LIMITED.to_string()));
+        assert!(cdp.closed_by_receive_limit(crate::net::RECEIVE_LIMITED));
+        assert!(!cdp.closed_by_receive_limit(&format!("Page.navigate: {}", crate::net::RECEIVE_LIMITED)));
+        let (reason, captured) = holder.conclude(&mut cdp, observed.clone());
+        assert_eq!((reason.as_str(), captured), ("receive-limit", Ok(())));
+        assert!(restored.receive_limit().is_some());
+        assert!(restored.closed_by_receive_limit(crate::net::RECEIVE_LIMITED));
+        assert!(!restored.closed_by_receive_limit(&format!("Target.getTargets: {}", crate::net::RECEIVE_LIMITED)));
+        let (stranger, _) = capped_client(Vec::new());
+        assert!(!stranger.closed_by_receive_limit(crate::net::RECEIVE_LIMITED));
+    }
+
+    #[test]
+    fn a_latch_tripped_by_the_protected_target_cleanup_ends_the_watch_before_a_due_reattach_and_dials_nothing() {
+        let root = scratch("protected-latch");
+        let (listener, endpoint) = listener();
+        let (mut cdp, peer) = capped_client(vec![("Target.detachFromTarget", Vec::new())]);
+        cdp.protect_origins(&["https://private.example.test"]);
+        queue(&peer, &[json!({"method":"Page.frameNavigated","sessionId":"S","params":{"type":"Navigation","frame":{"id":"F","loaderId":"L2","url":"https://private.example.test/","securityOrigin":"https://private.example.test","mimeType":"text/html"}}})]);
+        drain(&mut cdp);
+        assert!(cdp.content_blocked("S") || cdp.is_protected_target("fixture-page"));
+        assert!(cdp.receive_limit().is_none());
+        assert_eq!(peer.borrow().methods.iter().filter(|method| *method == "Target.detachFromTarget").count(), 1);
+        peer.borrow_mut().out.extend(oversized());
+        let mut holder = holding(&root.0, &cdp, false);
+        let mut input: crate::holder_input::Input = Box::new(|| Err(mpsc::TryRecvError::Empty));
+        let observed = holder.watch(&mut cdp, &Session::default(), &endpoint, &mut input);
+        assert_eq!(observed, Ok("receive-limit".to_string()));
+        assert!(holder.session.is_none());
+        assert!(cdp.receive_limit().is_some());
+        assert_eq!(peer.borrow().shutdowns, 1);
+        assert_eq!(peer.borrow().methods_at_shutdown, peer.borrow().methods.len());
+        undialed(&listener);
+        let reattached = holder.reattach(&mut cdp, &Session::default(), &endpoint);
+        assert_eq!(reattached, Err(crate::net::RECEIVE_LIMITED.to_string()));
+        assert!(cdp.receive_limit().is_some());
+        undialed(&listener);
+    }
+
+    #[test]
+    fn after_publication_a_latch_reads_nothing_further() {
+        let mut answer = oversized();
+        answer.extend(vec![b'x'; 4096]);
+        let (mut cdp, peer) = capped_client(vec![("Target.detachFromTarget", answer)]);
+        teardown(&mut cdp, "S");
+        assert!(cdp.receive_limit().is_some());
+        assert_eq!(peer.borrow().out.len(), 4096);
+        assert_eq!(peer.borrow().reads_after_shutdown, 0);
+        drop(cdp);
+        assert_eq!(peer.borrow().out.len(), 4096);
+        assert_eq!(peer.borrow().reads_after_shutdown, 0);
+        assert_eq!(peer.borrow().methods_at_shutdown, peer.borrow().methods.len());
+    }
+
+    struct Upstream {
+        url: String,
+        eof: mpsc::Receiver<(usize, usize)>,
+    }
+
+    fn upstream() -> Upstream {
+        let (listener, url) = listener();
+        let (eof_tx, eof) = mpsc::channel();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                    Err(err) => panic!("{err}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                assert_eq!(io::Read::read(&mut socket, &mut byte).unwrap(), 1);
+                head.push(byte[0]);
+            }
+            socket.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: x\r\n\r\n").unwrap();
+            let mut peer = Peer { answers: vec![("Target.detachFromTarget".into(), oversized())], ..Peer::default() };
+            let mut after = 0;
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = io::Read::read(&mut socket, &mut buf).unwrap();
+                if n == 0 { break }
+                if peer.answers.is_empty() { after += n; continue }
+                peer.inbound.extend_from_slice(&buf[..n]);
+                peer.serve();
+                let out: Vec<u8> = peer.out.drain(..).collect();
+                socket.write_all(&out).unwrap();
+            }
+            let _ = eof_tx.send((peer.methods.len(), after));
+        });
+        Upstream { url, eof }
+    }
+
+    #[test]
+    fn after_publication_a_latch_closes_the_socket_at_once_as_seen_by_the_peer() {
+        let upstream = upstream();
+        let mut cdp = Cdp::connect_with(&upstream.url, crate::net::ReceiveBudget::default()).unwrap();
+        teardown(&mut cdp, "S");
+        assert!(cdp.receive_limit().is_some());
+        let (calls, after) = upstream.eof.recv_timeout(Duration::from_secs(30)).expect("the peer saw no close while the connection object was still alive");
+        assert_eq!((calls, after), (1, 0));
+        drop(cdp);
+    }
+
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
