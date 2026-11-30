@@ -152,11 +152,7 @@ fn admitted(guard: &Protected, result: Value, expected: Option<&str>) -> Result<
 }
 
 fn refusal(guard: &Protected, origin: &str) -> String {
-    if guard.credential_url(origin) {
-        format!("{}\n", guard.credential_refusal())
-    } else {
-        format!("{}\n", guard.refusal_for_url(origin))
-    }
+    format!("{}\n", guard.refusal_for_url(origin))
 }
 
 fn web_origin(guard: &Protected, text: &str) -> Option<String> {
@@ -467,9 +463,6 @@ fn cookie_params(guard: &Protected, cookie: &Value, at: &str) -> Result<Value, S
     }
     if let Some(site) = partition {
         params["partitionKey"] = json!({ "topLevelSite": site, "hasCrossSiteAncestor": ancestor.unwrap_or(true) });
-    }
-    if shield::credential_cookie_refused(guard, "Network.setCookie", &params) {
-        return Err(format!("{}\n", guard.credential_refusal()));
     }
     if shield::cookie_protected(guard, &params) {
         return Err(cdp::COOKIES.to_string());

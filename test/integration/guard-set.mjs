@@ -470,7 +470,6 @@ export async function runPartition(t, id) {
         fixture,
         targets,
         catalog,
-        credentialOrigins: catalog.credentialOrigins,
         capabilities: runCapabilities,
         variant: Object.keys(set.variants),
         parallel,

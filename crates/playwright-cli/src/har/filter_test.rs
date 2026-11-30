@@ -254,7 +254,7 @@ fn redirects_skip_only_the_excluded_middle_hop() {
 }
 
 #[test]
-fn checkpoint_removes_named_headers_after_credential_checks() {
+fn checkpoint_removes_named_headers_on_sign_in_hosts_too() {
     let root = scratch("filter-headers");
     let (mut cdp, peer) = capped_client(Vec::new());
     let mut holder = holding(&root.0, &cdp, false);
@@ -267,14 +267,77 @@ fn checkpoint_removes_named_headers_after_credential_checks() {
         feed(&mut holder, &mut cdp, &peer, &events);
     }
     holder.checkpoint(&cdp).unwrap();
-    assert_eq!(holder.persisted, 1);
-    let entry = &read(&holder.path).unwrap()["log"]["entries"][0];
+    assert_eq!(holder.persisted, 2);
+    for entry in read(&holder.path).unwrap()["log"]["entries"].as_array().unwrap() {
+        assert_eq!(
+            entry["request"]["headers"],
+            json!([{"name":"x-keep","value":"2"}])
+        );
+        assert_eq!(
+            entry["response"]["headers"],
+            json!([{"name":"X-Keep","value":"5"}])
+        );
+    }
+}
+
+#[test]
+fn sign_in_hops_and_requests_are_recorded_like_any_host() {
+    let root = scratch("sign-in-entries");
+    let (mut cdp, peer) = capped_client(Vec::new());
+    let mut holder = holding(&root.0, &cdp, true);
+    let idp = "https://ims-na1.adobelogin.com/ims/authorize?client_id=c&state=s";
+    let mut previous: Option<Value> = None;
+    for url in ["https://example.test/start", idp, "https://example.test/callback"] {
+        let mut events = exchange("chain");
+        events[0]["params"]["request"]["url"] = json!(url);
+        events[0]["params"]["request"]["headers"] = json!({"Cookie":"sid=1","X-Trace":"t"});
+        if let Some(mut redirect) = previous.take() {
+            redirect["headers"]["Location"] = json!(url);
+            events[0]["params"]["redirectResponse"] = redirect;
+        }
+        feed(&mut holder, &mut cdp, &peer, &events[..1]);
+        events[1]["params"]["response"]["url"] = json!(url);
+        if url.ends_with("callback") {
+            feed(&mut holder, &mut cdp, &peer, &events[1..]);
+        } else {
+            events[1]["params"]["response"]["status"] = json!(302);
+            previous = Some(events[1]["params"]["response"].take());
+        }
+    }
+    for (id, url) in [("idp", "https://idp.example.test/login?next=%2F"), ("vault", "https://vault.sliccy.ai/x")] {
+        let mut events = exchange(id);
+        events[0]["params"]["request"]["url"] = json!(url);
+        events[1]["params"]["response"]["url"] = json!(url);
+        feed(&mut holder, &mut cdp, &peer, &events);
+    }
+    holder.checkpoint(&cdp).unwrap();
+    let archive = read(&holder.path).unwrap();
+    let entries = archive["log"]["entries"].as_array().unwrap();
     assert_eq!(
-        entry["request"]["headers"],
-        json!([{"name":"x-keep","value":"2"}])
+        entries.iter().map(|e| text(&e["request"], "url")).collect::<Vec<_>>(),
+        ["https://example.test/start", idp, "https://example.test/callback", "https://idp.example.test/login?next=%2F"]
     );
+    assert_eq!(entries[0]["response"]["redirectURL"], idp);
+    assert_eq!(entries[0]["response"]["headers"], json!([{"name":"Location","value":idp}]));
     assert_eq!(
-        entry["response"]["headers"],
-        json!([{"name":"X-Keep","value":"5"}])
+        entries[1]["request"]["queryString"],
+        json!([{"name":"client_id","value":"c"},{"name":"state","value":"s"}])
     );
+    assert_eq!(entries[3]["request"]["queryString"], json!([{"name":"next","value":"/"}]));
+    assert_eq!(entries[0]["request"]["queryString"], json!([]));
+    assert_eq!(entries[1]["request"]["headers"], json!([{"name":"X-Trace","value":"t"}]));
+    assert_eq!(entries[1]["response"]["redirectURL"], "https://example.test/callback");
+}
+
+#[test]
+fn query_string_lists_decoded_pairs_up_to_the_cap() {
+    assert_eq!(
+        query_string("https://ims-na1.adobelogin.com/p?client_id=c&next=%2Fx&flag"),
+        json!([{"name":"client_id","value":"c"},{"name":"next","value":"/x"},{"name":"flag","value":""}])
+    );
+    assert_eq!(query_string("https://example.test/p"), json!([]));
+    assert_eq!(query_string("not a url"), json!([]));
+    let capped = format!("https://example.test/p?{}", "a&".repeat(512));
+    assert_eq!(query_string(&capped).as_array().unwrap().len(), 512);
+    assert_eq!(query_string(&format!("{capped}b")), json!([]));
 }

@@ -14,7 +14,6 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-mod credential;
 mod filter;
 mod setup;
 
@@ -147,23 +146,10 @@ fn clear(files: &Files, id: &str) {
     if fs::read_to_string(&files.stop).is_ok_and(|owner| owner == id) { let _ = fs::remove_file(&files.stop); }
 }
 
-pub(super) fn clean_error(message: &str) -> String {
-    if credential::blanks(message) {
-        "HAR command failed\n".into()
-    } else {
-        message.into()
-    }
-}
-
-fn cleaned(mut value: Value) -> Value {
-    if value["error"].as_str().is_some_and(credential::blanks) { value["error"] = json!("HAR command failed"); }
-    value
-}
-
 fn ended(files: &Files, owner: &str) -> Output {
     if let Some(value) = completed(files, owner) {
         clear(files, owner);
-        return acknowledged(&cleaned(value));
+        return acknowledged(&value);
     }
     clear(files, owner);
     let _ = fs::remove_dir_all(files.record.with_extension("lock"));
@@ -171,9 +157,7 @@ fn ended(files: &Files, owner: &str) -> Output {
 }
 
 pub fn stop(invocation: &Invocation) -> Output {
-    let mut output = stop_inner(invocation);
-    if output.code != 0 && output.stdout.is_empty() { output.stderr = clean_error(&output.stderr); }
-    output
+    stop_inner(invocation)
 }
 
 fn stop_inner(invocation: &Invocation) -> Output {
@@ -185,7 +169,7 @@ fn stop_inner(invocation: &Invocation) -> Output {
     let owner = found["recordingId"].as_str().unwrap_or("");
     if let Some(stopped) = completed(&files, owner).or_else(|| (found["state"] == "stopped").then(|| found.clone())) {
         clear(&files, owner);
-        return acknowledged(&cleaned(stopped));
+        return acknowledged(&stopped);
     }
     if !live(&found) {
         let checked = inspect(&files.record);
@@ -203,7 +187,7 @@ fn stop_inner(invocation: &Invocation) -> Output {
         std::thread::sleep(Duration::from_millis(50));
         if let Some(value) = completed(&files, owner).or_else(|| read(&files.record).filter(|value| value["recordingId"] == owner && value["state"] == "stopped")) {
             clear(&files, owner);
-            return acknowledged(&cleaned(value));
+            return acknowledged(&value);
         }
         let checked = inspect(&files.record);
         if !checked.alive {
@@ -216,9 +200,7 @@ fn stop_inner(invocation: &Invocation) -> Output {
 }
 
 pub fn hold(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, endpoint: &str) -> Output {
-    let mut output = hold_inner(cdp, state, invocation, endpoint, Holder::stop_requested);
-    if output.code != 0 { output.stderr = clean_error(&output.stderr); }
-    output
+    hold_inner(cdp, state, invocation, endpoint, Holder::stop_requested)
 }
 
 fn latched<T>(result: Result<T, String>, cdp: &Cdp) -> Result<T, String> {
@@ -382,7 +364,7 @@ impl Holder {
     ) -> Result<(), String> {
         let (reason, captured, forced) = self.conclude(cdp, observed, deadline);
         let saved = self.checkpoint(cdp);
-        let failure = captured.clone().and(saved.clone()).err().map(|message| clean_error(&message));
+        let failure = captured.clone().and(saved.clone()).err();
         let mut stopped = concluded(self.status("stopped"), &reason, self.persisted, failure.as_deref());
         if forced { stopped["teardown"] = json!("forced"); }
         let stored = if reason == "stdin" { clear(&self.files, &self.id); Ok(()) } else { atomic_session(&completion(&self.files, &self.id), &stopped) };
@@ -457,7 +439,7 @@ impl Holder {
                 if self.recheck(cdp)? { return Ok("closed".into()) }
                 retry = Instant::now() + Duration::from_millis(250);
             }
-            for notice in cdp.take_notices() { eprint!("{}", clean_error(&notice)); }
+            for notice in cdp.take_notices() { eprint!("{notice}"); }
             cdp.pump(Instant::now() + Duration::from_millis(50))?;
         }
     }
@@ -703,6 +685,18 @@ impl Holder {
     }
 }
 
+const QUERY_PAIRS: usize = 512;
+
+fn query_string(text: &str) -> Value {
+    let Some(query) = url::Url::parse(text).ok().filter(|url| url.query().is_some()) else {
+        return json!([]);
+    };
+    if query.query().unwrap_or("").split('&').filter(|pair| !pair.is_empty()).nth(QUERY_PAIRS).is_some() {
+        return json!([]);
+    }
+    Value::Array(query.query_pairs().map(|(name, value)| json!({"name":name,"value":value})).collect())
+}
+
 fn save(
     path: &Path,
     entries: &[Value],
@@ -714,10 +708,12 @@ fn save(
         .filter(|entry| {
             ordinary(guard, text(&entry["request"], "url"))
                 && ordinary(guard, text(&entry["response"], "_url"))
-                && !credential::hop(entry)
         })
-        .map(credential::metadata)
-        .map(|entry| filter.remove_headers(entry))
+        .map(|entry| {
+            let mut entry = filter.remove_headers(entry.clone());
+            entry["request"]["queryString"] = query_string(text(&entry["request"], "url"));
+            entry
+        })
         .collect();
     atomic(path, &json!({"log":{"version":"1.2","creator":{"name":"SLICC playwright-cli","version":env!("PLAYWRIGHT_CLI_VERSION")},"entries":kept}}))?;
     Ok(kept.len())
@@ -1082,7 +1078,7 @@ mod tests {
     }
 
     #[test]
-    fn har_stop_after_a_dead_holder_cleans_the_stored_error_once() {
+    fn har_stop_after_a_dead_holder_reports_the_stored_error_once() {
         struct Scratch(PathBuf);
         impl Drop for Scratch { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
         let scratch = Scratch(std::env::temp_dir().join(format!("slicc-har-ended-error-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos())));
@@ -1091,7 +1087,7 @@ mod tests {
         let id = "rec-ended-error";
         let bounded = "a".repeat(262_144);
         let matching = "Could not complete https://ims-na1.adobelogin.com/p?code=SYNTH-ENDED\n";
-        for (stored, expected) in [("disk full  \n", "disk full  \n"), (bounded.as_str(), bounded.as_str()), (matching, "HAR command failed")] {
+        for (stored, expected) in [("disk full  \n", "disk full  \n"), (bounded.as_str(), bounded.as_str()), (matching, matching)] {
             atomic_session(&files.record, &json!({"state":"recording","recordingId":id,"beat":now_ms()})).unwrap();
             let result = json!({"state":"stopped","event":"stopped","recordingId":id,"reason":"error","entries":0,"error":stored});
             atomic_session(&completion(&files, id), &result).unwrap();

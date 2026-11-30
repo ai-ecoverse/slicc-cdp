@@ -477,7 +477,7 @@ fn held_network_extra_info_is_delivered_after_request_will_be_sent_in_arrival_or
             json!([]),
         ),
         (
-            "credential",
+            "sign-in",
             "sid=IDP_HELD_ORDER",
             json!([{
                 "blockedReasons": [],
