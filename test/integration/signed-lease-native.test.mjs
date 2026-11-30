@@ -229,9 +229,13 @@ test('invalid inputs, unsafe responses and ambiguous outcomes do not emit a comm
       'E_UNSUPPORTED'
     );
   }
-  for (const url of ['https://vault.sliccy.ai', 'https://ims-na1.adobelogin.com']) {
-    refused(await run(['lease', 'request', '--allow', url, '--for', '1h'], assert.fail), 'E_SCOPE');
-  }
+  refused(
+    await run(
+      ['lease', 'request', '--allow', 'https://vault.sliccy.ai', '--for', '1h'],
+      assert.fail
+    ),
+    'E_SCOPE'
+  );
   const { jkt } = fixture();
   const good = { request: 'R1', lease: 'L1', jkt };
   for (const patch of [
@@ -315,6 +319,29 @@ test('the origin initial request keeps the released wire bytes and output', {
     r.stdout,
     `Request: R1\nLease: L1\nPending owner review.\nCopy this line into the owner's terminal to review, not grant:\nslicc lease review --to jkt:${job.jkt} --allow https://billing.example --for 1h\n`
   );
+});
+
+test('a sign-in host is requested like any host', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const { run } = await sandbox(t);
+  const job = fixture();
+  for (const [url, kind] of [
+    ['https://ims-na1.adobelogin.com', 'origin'],
+    ['https://ims-na1.adobelogin.com/x', 'exact'],
+  ]) {
+    const sent = [];
+    const wires = [];
+    const r = await run(
+      ['lease', 'request', '--allow', url, '--for', '15m'],
+      counting(job, sent, wires)
+    );
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stderr, '');
+    assert.deepEqual(wires, [
+      `{"id":1,"method":"Slicc.leaseRequest","params":{"allow":[{"kind":"${kind}","url":${JSON.stringify(url)}}],"ttlSeconds":900}}\n`,
+    ]);
+  }
 });
 
 test('an initial exact URL sends one exact rule and prints the scope sentences before one single-quoted word', {
@@ -422,8 +449,6 @@ test('local refusals of an initial exact URL touch no adapter and keep their cod
     ['https://*.example', 'E_ARGUMENT'],
     ['https://vault.sliccy.ai/invoice', 'E_SCOPE'],
     ['https://vault.sliccy.ai', 'E_SCOPE'],
-    ['https://ims-na1.adobelogin.com/x', 'E_SCOPE'],
-    ['https://ims-na1.adobelogin.com', 'E_SCOPE'],
   ]) {
     let sent = 0;
     refused(

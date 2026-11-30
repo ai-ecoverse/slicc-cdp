@@ -894,35 +894,23 @@ test('HAR validates its SLICC options before any browser connection', async () =
       assert.equal(result.code, 0);
       assert.match(result.stdout, /HAR/);
       if (name === 'har-start' || name === 'record') {
-        assert.match(
-          result.stdout.replace(/\s+/g, ' '),
-          /HAR omits credential-origin hops and blanks matching metadata, including redirect destinations/
-        );
+        assert.doesNotMatch(result.stdout, /credential-origin|blanks matching metadata/);
       }
     }
   });
 });
 
-const credentialHosts = ['ims-na1.adobelogin.com', 'ims-na1-stg1.adobelogin.com'];
-const credentialMarkers = [
-  'client_id',
-  'state',
-  'code',
-  'SYNTH-CLIENT',
-  'SYNTH-STATE',
-  'SYNTH-CODE',
-  '/ims/',
-];
+const signInHosts = ['ims-na1.adobelogin.com', 'ims-na1-stg1.adobelogin.com', 'idp.example.test'];
 const relayURL = 'https://www.sliccy.ai/auth/callback?code=SYNTH-CODE&state=SYNTH-STATE';
-const credentialModes = [
+const harModes = [
   ['har-start', []],
   ['har-start', ['--content', 'embed']],
   ['record', []],
   ['record', ['--content', 'embed']],
 ];
 
-async function credentialFixture(mode, flags, body) {
-  const home = await mkdtemp(path.join(tmpdir(), 'slicc-har-credential-'));
+async function trafficFixture(mode, flags, body) {
+  const home = await mkdtemp(path.join(tmpdir(), 'slicc-har-traffic-'));
   const emitters = new Map();
   const backend = await fakeCdp({
     onCommand(message, emit) {
@@ -1034,8 +1022,6 @@ async function credentialFixture(mode, flags, body) {
       );
       assert.equal(JSON.parse(stopped.stdout).entries, JSON.parse(written).log.entries.length);
       return [checkpointed, written].map((text) => {
-        for (const marker of credentialMarkers)
-          assert.ok(!text.includes(marker), `${mode} ${flags.join(' ')} ${marker}`);
         const entries = assertHar12(text);
         const sentinel = entries.find((entry) => entry.request.url === control);
         assert.ok(sentinel);
@@ -1073,7 +1059,7 @@ test('both HAR commands apply URL and header filters to each checkpoint', async 
       '--filter-header=Authorization',
       '--include-credentials',
     ];
-    await credentialFixture(command, flags, async ({ request, response, settle }) => {
+    await trafficFixture(command, flags, async ({ request, response, settle }) => {
       for (const id of ['keep', 'drop', 'other']) {
         const url = `https://example.test/${id}`;
         request(id, url, { Authorization: 'private', Cookie: 'keep' });
@@ -1145,7 +1131,7 @@ function assertHar12(text) {
   return log.entries;
 }
 
-function credentialURL(host, carrier = 'URL') {
+function signInURL(host, carrier = 'URL') {
   return `https://${host}/ims/authorize/v1?client_id=SYNTH-CLIENT-${carrier}&state=SYNTH-STATE-${carrier}&code=SYNTH-CODE-${carrier}`;
 }
 
@@ -1155,144 +1141,127 @@ function locationOf(entry) {
     .map((header) => header.value);
 }
 
-test('HAR omits a source hop with a credential URL in its query', async () => {
-  for (const [mode, flags] of credentialModes) {
-    for (const host of credentialHosts) {
-      await credentialFixture(mode, flags, async ({ redirect, settle }) => {
-        const source = `https://example.test/start?next=${encodeURIComponent(credentialURL(host))}`;
-        redirect('SOURCE', source, 'https://seven.sliccy.ai/private');
-        for (const entries of await settle()) {
-          assert.deepEqual(entries, []);
-        }
-      });
-    }
-  }
-});
+function pairsOf(url) {
+  return [...new URL(url).searchParams].map(([name, value]) => ({ name, value }));
+}
 
 const controlRedirect = 'https://example.test/control-redirect';
 const controlTarget = 'https://ordinary.test/control-target';
 
-test('HAR blanks a redirect into a credential origin and omits its destination hop', async () => {
-  for (const [mode, flags] of credentialModes) {
-    for (const host of credentialHosts) {
-      await credentialFixture(mode, flags, async ({ redirect, settle }) => {
-        redirect('LOGIN', 'https://example.test/login', credentialURL(host));
-        redirect('CONTROL', controlRedirect, controlTarget);
+test('HAR records a source hop with a sign-in URL in its query like any hop', async () => {
+  for (const [mode, flags] of harModes) {
+    for (const host of signInHosts) {
+      await trafficFixture(mode, flags, async ({ redirect, settle }) => {
+        const source = `https://example.test/start?next=${encodeURIComponent(signInURL(host))}`;
+        redirect('SOURCE', source, controlTarget);
         for (const entries of await settle()) {
           assert.deepEqual(
             entries.map((entry) => entry.request.url),
-            ['https://example.test/login', controlRedirect, controlTarget],
-            JSON.stringify(entries)
+            [source, controlTarget]
           );
-          const [entry] = entries;
-          assert.deepEqual(entry.request.queryString, []);
-          assert.equal(entry.response._url, 'https://example.test/login');
-          assert.equal(entry.response.status, 302);
-          assert.deepEqual(locationOf(entry), ['']);
-          assert.equal(entry.response.redirectURL, '');
+          assert.deepEqual(entries[0].request.queryString, pairsOf(source));
+          assert.deepEqual(locationOf(entries[0]), [controlTarget]);
         }
       });
     }
   }
 });
 
-test('HAR blanks every spelling of a credential redirect target and omits the spelled hop', async () => {
-  for (const [mode, flags] of credentialModes) {
-    for (const host of credentialHosts) {
-      await credentialFixture(mode, flags, async ({ redirect, settle }) => {
-        const target = credentialURL(host, 'SPELLING');
-        const spelled = target.replace(
-          `https://${host}`,
-          `HTTPS://user:ordinary@${host.toUpperCase()}.:443`
-        );
-        const next = credentialURL(`${host}.:8443`, 'HOP');
-        redirect('SPELLED', 'https://example.test/spelled', spelled, next);
+test('HAR records a redirect into a sign-in origin with its Location and destination hop', async () => {
+  for (const [mode, flags] of harModes) {
+    for (const host of signInHosts) {
+      await trafficFixture(mode, flags, async ({ redirect, settle }) => {
+        const target = signInURL(host);
+        redirect('LOGIN', 'https://example.test/login', target);
         redirect('CONTROL', controlRedirect, controlTarget);
         for (const entries of await settle()) {
           assert.deepEqual(
             entries.map((entry) => entry.request.url),
-            ['https://example.test/spelled', controlRedirect, controlTarget],
+            ['https://example.test/login', target, controlRedirect, controlTarget],
             JSON.stringify(entries)
           );
-          assert.deepEqual(locationOf(entries[0]), ['']);
-          assert.equal(entries[0].response.redirectURL, '');
+          const [hop, landed] = entries;
+          assert.equal(hop.response.status, 302);
+          assert.deepEqual(locationOf(hop), [target]);
+          assert.equal(hop.response.redirectURL, target);
+          assert.deepEqual(landed.request.queryString, pairsOf(target));
+          assert.equal(landed.response._url, target);
         }
       });
     }
   }
 });
 
-test('HAR blanks a scheme-relative credential redirect target', async () => {
-  for (const [mode, flags] of credentialModes) {
-    for (const host of credentialHosts) {
-      for (const scheme of ['https', 'http']) {
-        await credentialFixture(mode, flags, async ({ redirect, settle }) => {
-          const path = '/authorize?client_id=SYNTH-CLIENT&state=SYNTH-STATE&code=SYNTH-CODE';
-          const source = `${scheme}://example.test/login`;
-          redirect('RELATIVE', source, `//${host}${path}`, `${scheme}://${host}${path}`);
-          const relativeTarget = controlTarget.replace('https:', '');
-          const resolvedTarget = `${scheme}:${relativeTarget}`;
-          redirect('CONTROL', controlRedirect, relativeTarget, resolvedTarget);
-          for (const entries of await settle()) {
-            assert.deepEqual(
-              entries.map((entry) => entry.request.url),
-              [source, controlRedirect, resolvedTarget],
-              JSON.stringify(entries)
-            );
-            assert.deepEqual(locationOf(entries[0]), ['']);
-            assert.equal(entries[0].response.redirectURL, '');
-          }
+test('HAR records documents and fetches on a sign-in origin with the usual header rules', async () => {
+  for (const [mode, flags] of harModes) {
+    for (const host of signInHosts) {
+      await trafficFixture(mode, flags, async ({ request, response, settle, attribute }) => {
+        await attribute(`Inspect ${signInURL(host, 'INTENT')}`);
+        const fetched = signInURL(host, 'FETCH');
+        const document = signInURL(host, 'DOCUMENT');
+        request('FETCHED', fetched, {
+          Cookie: 'idp-cookie',
+          Authorization: 'idp-authorization',
+          'X-Links': `https://example.test/first, ${signInURL(host, 'LIST')}`,
         });
-      }
-    }
-  }
-});
-
-test('HAR omits a hop with a percent-encoded scheme-relative credential URL in a query value', async () => {
-  for (const [mode, flags] of credentialModes) {
-    for (const host of credentialHosts) {
-      await credentialFixture(mode, flags, async ({ request, response, settle }) => {
-        const value = `//${host}/authorize?client_id=SYNTH-CLIENT&state=SYNTH-STATE&code=SYNTH-CODE`;
-        const source = `https://example.test/start?next=${encodeURIComponent(value)}&other=plain`;
-        request('QUERY', source);
-        response('QUERY', source);
-        for (const entries of await settle()) {
-          assert.deepEqual(entries, []);
-        }
-      });
-    }
-  }
-});
-
-test('HAR omits documents and fetches requested on a credential origin', async () => {
-  for (const [mode, flags] of credentialModes) {
-    for (const host of credentialHosts) {
-      await credentialFixture(mode, flags, async ({ request, response, settle }) => {
-        const fetched = credentialURL(host, 'FETCH');
-        const document = credentialURL(host, 'DOCUMENT');
-        request('FETCHED', fetched);
-        response('FETCHED', fetched);
+        response(
+          'FETCHED',
+          fetched,
+          { 'Set-Cookie': 'idp-set-cookie', Refresh: `0; url=${signInURL(host, 'REFRESH')}` },
+          { statusText: `See ${signInURL(host, 'STATUS')}` }
+        );
         request('DOCUMENT', document, {}, 'Document');
         response('DOCUMENT', document);
-        for (const type of ['Fetch', 'Document']) {
-          const control = `https://example.test/control-${type}`;
-          request(type, control, {}, type);
-          response(type, control);
-        }
         for (const entries of await settle()) {
           assert.deepEqual(
             entries.map((entry) => entry.request.url),
-            ['https://example.test/control-Fetch', 'https://example.test/control-Document']
+            [fetched, document]
           );
+          const [entry] = entries;
+          assert.deepEqual(entry.request.headers, [
+            { name: 'X-Links', value: `https://example.test/first, ${signInURL(host, 'LIST')}` },
+          ]);
+          assert.deepEqual(entry.response.headers, [
+            { name: 'Refresh', value: `0; url=${signInURL(host, 'REFRESH')}` },
+          ]);
+          assert.equal(entry.response.statusText, `See ${signInURL(host, 'STATUS')}`);
+          assert.deepEqual(entry.request.queryString, pairsOf(fetched));
+          assert.ok(!JSON.stringify(entries).includes('idp-cookie'));
+          assert.ok(!JSON.stringify(entries).includes('idp-set-cookie'));
+          assert.ok(!JSON.stringify(entries).includes('idp-authorization'));
         }
       });
     }
+  }
+});
+
+test('HAR records sign-in userinfo, network paths and encoded sign-in URLs like any URL', async () => {
+  for (const [mode, flags] of harModes) {
+    await trafficFixture(mode, flags, async ({ request, response, settle }) => {
+      const host = signInHosts[0];
+      const root = 'https://ordinary.test/login';
+      const sources = [
+        `https://${host}%2F@ordinary.test/p?keep=1`,
+        `https://ordinary.test/a//${host}/b`,
+        `${root}?next=https%3A%2F%2F${host}/p?code=SYNTH-PART&state=SYNTH-STATE#after`,
+        `${root}/https%3A%2F%2F${host}/p/SYNTH-PATH?code=SYNTH-PART`,
+        `${root}?keep=plain&next=${signInURL(host, 'RAW')}&last=ambiguous#fragment`,
+      ];
+      for (const [index, url] of sources.entries()) {
+        request(`URL-${index}`, url);
+        response(`URL-${index}`, url);
+      }
+      for (const entries of await settle()) {
+        assert.equal(entries.length, sources.length, JSON.stringify(entries));
+        for (const entry of entries) assert.ok(entry.request.url.includes(host), entry.request.url);
+      }
+    });
   }
 });
 
 test('HAR keeps its existing shapes for relay, nested protected and ordinary query URLs', async () => {
-  for (const [mode, flags] of credentialModes) {
-    await credentialFixture(mode, flags, async ({ request, response, redirect, settle }) => {
+  for (const [mode, flags] of harModes) {
+    await trafficFixture(mode, flags, async ({ request, response, redirect, settle }) => {
       const relaySource = `https://example.test/start?next=${encodeURIComponent(relayURL)}`;
       request('RELAY_QUERY', relaySource);
       response('RELAY_QUERY', relaySource);
@@ -1324,143 +1293,9 @@ test('HAR keeps its existing shapes for relay, nested protected and ordinary que
   }
 });
 
-test('HAR omits hops with ambiguous nested query URLs and fragments', async () => {
-  for (const [mode, flags] of credentialModes) {
-    await credentialFixture(mode, flags, async ({ request, response, settle }) => {
-      for (const [index, host] of credentialHosts.entries()) {
-        const outer = `https://example.test/raw-${index}?keep=plain`;
-        const source = `${outer}&next=${credentialURL(host, 'RAW')}&last=ambiguous#fragment`;
-        request(index.toString(), source);
-        response(index.toString(), source);
-      }
-      for (const entries of await settle()) {
-        assert.deepEqual(entries, []);
-      }
-    });
-  }
-});
-
-test('HAR omits hops with credential URLs containing URL whitespace at each encoding depth', async () => {
-  for (const [mode, flags] of credentialModes) {
-    await credentialFixture(mode, flags, async ({ request, response, settle }) => {
-      const host = credentialHosts[0];
-      for (const [index, whitespace] of ['\t', '\n', '\r'].entries()) {
-        for (const depth of [1, 2]) {
-          for (const [carrier, separator] of [
-            ['PATH', '/'],
-            ['QUERY', '?next='],
-            ['FRAGMENT', '#'],
-          ]) {
-            const id = `${carrier}-${index}-${depth}`;
-            let nested = credentialURL(host, id).replace('adobelogin', `adobe${whitespace}login`);
-            nested = nested.replace('authorize', `auth${whitespace}orize`);
-            for (let layer = 0; layer < depth; layer += 1) nested = encodeURIComponent(nested);
-            const prefix = `https://example.test/${id}${separator}`;
-            const url = prefix + nested;
-            request(id, url);
-            response(id, url);
-          }
-        }
-      }
-      for (const entries of await settle()) {
-        assert.deepEqual(entries, []);
-      }
-    });
-  }
-});
-
-const metadataFields = [
-  [
-    'request method',
-    (url) => ({ request: { method: encodeURIComponent(url) } }),
-    (entry) => entry.request.method,
-  ],
-  [
-    'response version',
-    (url) => ({ response: { protocol: `Version ${url}` } }),
-    (entry) => entry.response.httpVersion,
-  ],
-  [
-    'response status text',
-    (url) => ({ response: { statusText: `See ${url}` } }),
-    (entry) => entry.response.statusText,
-  ],
-  ['entry intent', (url) => ({ intent: `Review ${url}` }), (entry) => entry.comment],
-  [
-    'request header name',
-    (url) => ({ requestHeaders: { [encodeURIComponent(url)]: 'retained' } }),
-    (entry) => entry.request.headers.find((item) => item.value === 'retained')?.name,
-  ],
-  [
-    'response header name',
-    (url) => ({ responseHeaders: { [encodeURIComponent(url)]: 'retained' } }),
-    (entry) => entry.response.headers.find((item) => item.value === 'retained')?.name,
-  ],
-  [
-    'request media type',
-    (url) => ({
-      requestHeaders: { 'Content-Type': `text/plain; profile="${url}"` },
-      request: { method: 'POST', hasPostData: true, postData: 'tested-post' },
-    }),
-    (entry) => {
-      assert.equal(entry.request.postData?.text, 'tested-post');
-      return entry.request.postData.mimeType;
-    },
-  ],
-  [
-    'response media type',
-    (url) => ({
-      response: { mimeType: `text/plain; profile="${url}"` },
-    }),
-    (entry) => {
-      assert.equal(entry.response.content.text, 'ordinary-body');
-      return entry.response.content.mimeType;
-    },
-  ],
-];
-
-for (const [index, [name, fields, read]] of metadataFields.entries()) {
-  test(`HAR clears matching metadata in the ${name}`, async () => {
-    for (const [mode, flags] of credentialModes) {
-      if (name.endsWith('media type') && !flags.includes('embed')) continue;
-      await credentialFixture(mode, flags, async ({ request, response, settle, attribute }) => {
-        const host = credentialHosts[index % credentialHosts.length];
-        const row = fields(credentialURL(host, `FIELD-${index}`));
-        if (row.intent) await attribute(row.intent);
-        const url = 'https://example.test/field';
-        request('FIELD', url, row.requestHeaders, 'Fetch', row.request, 1700000001);
-        response('FIELD', url, row.responseHeaders, row.response);
-        for (const entries of await settle()) {
-          assert.equal(entries.length, 1);
-          assert.equal(read(entries[0]), name.endsWith('header name') ? undefined : '');
-        }
-      });
-    }
-  });
-}
-
-test('HAR omits matching userinfo and preserves ordinary userinfo on the same authority', async () => {
-  for (const [mode, flags] of credentialModes) {
-    await credentialFixture(mode, flags, async ({ request, response, settle }) => {
-      const url = `https://${credentialHosts[0]}%2F@ordinary.test/p?keep=1`;
-      request('ORDINARY', url);
-      response('ORDINARY', url);
-      const control = 'https://user%2F@ordinary.test/p?keep=1';
-      request('CONTROL', control);
-      response('CONTROL', control);
-      for (const entries of await settle()) {
-        assert.equal(entries.length, 1);
-        assert.equal(entries[0].request.url, control);
-        assert.equal(entries[0].response._url, control);
-        assert.deepEqual(entries[0].request.queryString, [{ name: 'keep', value: '1' }]);
-      }
-    });
-  }
-});
-
 test('HAR preserves a double slash in an ordinary path', async () => {
-  for (const [mode, flags] of credentialModes) {
-    await credentialFixture(mode, flags, async ({ request, response, settle }) => {
+  for (const [mode, flags] of harModes) {
+    await trafficFixture(mode, flags, async ({ request, response, settle }) => {
       const url = 'https://ordinary.test/a//x?keep=1#after';
       request('ORDINARY-PATH', url);
       response('ORDINARY-PATH', url);
@@ -1474,434 +1309,31 @@ test('HAR preserves a double slash in an ordinary path', async () => {
   }
 });
 
-test('HAR omits a hop with a credential network path', async () => {
-  for (const [mode, flags] of credentialModes) {
-    await credentialFixture(mode, flags, async ({ request, response, settle }) => {
-      const host = credentialHosts[0];
-      const url = `https://ordinary.test/a//${host}/b`;
-      request('NETWORK-PATH', url);
-      response('NETWORK-PATH', url);
-      for (const entries of await settle()) {
-        assert.deepEqual(entries, []);
+test('HAR keeps sign-in names in har-start protocol errors', async () => {
+  const full = signInURL(signInHosts[0], 'ERROR');
+  await harFixture(
+    async ({ home, backend, file }) => {
+      const holder = harHolder(backend.url, ['har-start', '--tab', 'TAB', file], home);
+      try {
+        const ended = await holder.ended;
+        assert.equal(ended.code, 1);
+        assert.ok(ended.stderr.includes(full), ended.stderr);
+      } finally {
+        await reap(holder);
       }
-    });
-  }
-});
-
-test('HAR blanks metadata and omits hops with normalized Unicode credential hosts', async () => {
-  for (const [mode, flags] of credentialModes) {
-    await credentialFixture(mode, flags, async ({ request, response, settle, attribute }) => {
-      const parts = [
-        ['PATH', '/before/', credentialURL('ｉms-na1.adobelogin.com', 'U-PATH')],
-        ['QUERY', '/before?next=', credentialURL('ims-na1.adobe%C2%ADlogin.com', 'U-QUERY')],
-        ['FRAGMENT', '/before#', credentialURL('imſ-na1.adobelogin.com', 'U-FRAGMENT')],
-      ];
-      for (const [id, prefix, nested] of parts) {
-        const url = `https://ordinary.test${prefix}${nested}`;
-        request(id, url);
-        response(id, url);
-      }
-      const nested = credentialURL('ims-na1%E3%80%82adobelogin.com', 'U-HEADERS');
-      const name = encodeURIComponent(credentialURL('ims-na1.adobelogin.com｡', 'U-NAME'));
-      const ordinary = 'https://ordinary.test/fields';
-      await attribute(`Inspect ${credentialURL('ims-na1.adobelogin．com', 'U-INTENT')}`);
-      request(
-        'FIELDS',
-        ordinary,
-        {
-          [name]: 'ordinary-name',
-          Referer: nested,
-          Origin: nested,
-          'Content-Location': nested,
-        },
-        'Fetch',
-        {},
-        1700000001
-      );
-      response(
-        'FIELDS',
-        ordinary,
-        {
-          Location: nested,
-          Refresh: `0; url='${nested}'`,
-          Link: `<${nested}>`,
-          'Content-Security-Policy': `connect-src 'self' ${nested} https://ordinary.test`,
-        },
-        { statusText: `See ${credentialURL('\u200Bims-na1.adobelogin.com', 'U-STATUS')}` }
-      );
-      for (const entries of await settle()) {
-        assert.equal(entries.length, 1);
-        const entry = entries[0];
-        assert.equal(entry.request.url, ordinary);
-        assert.equal(entry.comment, '');
-        assert.equal(entry.response.statusText, '');
-        const req = new Map(
-          entry.request.headers.map(({ name, value }) => [name.toLowerCase(), value])
-        );
-        const res = new Map(
-          entry.response.headers.map(({ name, value }) => [name.toLowerCase(), value])
-        );
-        assert.ok(![...req.values()].includes('ordinary-name'));
-        for (const header of ['referer', 'origin', 'content-location'])
-          assert.equal(req.get(header), '');
-        assert.equal(res.get('location'), '');
-        assert.equal(res.get('refresh'), '');
-        assert.equal(res.get('link'), '');
-        assert.equal(res.get('content-security-policy'), '');
-      }
-    });
-  }
-});
-
-test('HAR blanks matching Unicode fields and keeps an ordinary look-alike', async () => {
-  for (const [mode, flags] of credentialModes) {
-    await credentialFixture(mode, flags, async ({ request, response, settle, attribute }) => {
-      const [host, staging] = credentialHosts;
-      const tail = '/p?client_id=SYNTH-CLIENT&state=SYNTH-STATE';
-      const lookAlike = `https://${staging.replace(/\.com$/, '.org')}/p?keep=1`;
-      const rows = [
-        ['path', `https://ordinary.test/path/before!\u00A0${host}${tail}`],
-        ['query', `https://ordinary.test/?next=Before!%EF%BC%8F${staging}${tail}`],
-        ['fragment', `https://ordinary.test/#before!${host}\u200D${tail}`],
-        ['fields', 'https://ordinary.test/fields'],
-        ['other', lookAlike],
-        ['suffix', `https://${staging}é/p?keep=1`],
-      ];
-      await attribute(`Before!%E2%80%AF${host}${tail}`);
-      for (const [index, [id, url]] of rows.entries()) {
-        request(id, url, {}, 'Fetch', {}, id === 'fields' ? 1700000001 : 1700000002 + index);
-        if (id === 'fields') {
-          response(
-            id,
-            url,
-            {
-              Location: `https://ordinary.test/?next=Before!%C2%A0${host}%EF%B9%92${tail}`,
-              Refresh: `0; url=Before!%E2%80%8B${staging}${tail}`,
-              'X-Ordinary-List': `${lookAlike}, https://ordinary.test/other`,
-            },
-            { statusText: `Before!${staging}\u3000${tail}` }
-          );
-        } else {
-          response(id, url);
-        }
-      }
-      for (const entries of await settle()) {
-        const expected = ['https://ordinary.test/fields', lookAlike];
-        assert.deepEqual(
-          entries.map((entry) => entry.request.url),
-          expected
-        );
-        assert.deepEqual(
-          entries.map((entry) => entry.response._url),
-          expected
-        );
-        assert.equal(entries[0].comment, '');
-        const fields = entries[0].response;
-        const headers = new Map(
-          fields.headers.map(({ name, value }) => [name.toLowerCase(), value])
-        );
-        assert.equal(headers.get('location'), '');
-        assert.equal(headers.get('refresh'), '');
-        assert.equal(headers.get('x-ordinary-list'), `${lookAlike}, https://ordinary.test/other`);
-        assert.equal(fields.statusText, '');
-      }
-    });
-  }
-});
-
-test('HAR keeps ordinary Unicode text and blanks matching URL continuations', async () => {
-  for (const [mode, flags] of credentialModes) {
-    await credentialFixture(mode, flags, async ({ request, response, settle, attribute }) => {
-      const host = credentialHosts[0];
-      const tail = '/p?client_id=SYNTH-CLIENT&state=SYNTH-STATE&x=1';
-      const cjk = '日'.repeat(400);
-      const ordinary = `https://ordinary.test/wiki/${encodeURIComponent(cjk)}?keep=1`;
-      const outer = 'https://ordinary.test/?next=';
-      const nested = `${outer}https%3A%2F%2F${host}`;
-      await attribute(`Ordinary ${cjk.slice(0, 24)}`);
-      request('ordinary', ordinary, {}, 'Fetch', {}, 1700000001);
-      response('ordinary', ordinary, { 'X-Continuation': `${nested}\t${tail}` });
-      request('query', `${nested}%09${tail}`, {}, 'Fetch', {}, 1700000002);
-      response(
-        'query',
-        `${nested}%09${tail}`,
-        { Location: `${host} ${tail}` },
-        { statusText: `See ${host} ${tail}` }
-      );
-      for (const entries of await settle()) {
-        assert.equal(entries.length, 1);
-        assert.equal(entries[0].comment, `Ordinary ${cjk.slice(0, 24)}`);
-        assert.equal(entries[0].request.url, ordinary);
-        assert.equal(
-          entries[0].response.headers.find(({ name }) => name.toLowerCase() === 'x-continuation')
-            ?.value,
-          ''
-        );
-      }
-    });
-  }
-});
-
-test('HAR blanks Refresh tails and bare credential host mentions', async () => {
-  for (const [mode, flags] of credentialModes) {
-    await credentialFixture(mode, flags, async ({ request, response, settle }) => {
-      const host = credentialHosts[0];
-      const url = 'https://ordinary.test/refresh';
-      for (const quote of ["'", '"']) {
-        request(quote, url);
-        response(
-          quote,
-          url,
-          {
-            Refresh: `0; url=${quote}/ok${quote} ${credentialURL(host, 'TAIL')}`,
-          },
-          { statusText: `See ${host} and continue` }
-        );
-      }
-      for (const entries of await settle()) {
-        assert.equal(entries.length, 2);
-        for (const entry of entries) {
-          assert.equal(entry.response.statusText, '');
-          assert.equal(entry.response.headers.find(({ name }) => name === 'Refresh')?.value, '');
-        }
-      }
-    });
-  }
-});
-
-test('HAR omits partly encoded URLs and bounds ordinary recorded query pairs', async () => {
-  for (const [mode, flags] of credentialModes) {
-    await credentialFixture(mode, flags, async ({ request, response, settle }) => {
-      const host = credentialHosts[0];
-      const root = 'https://ordinary.test/login';
-      const pairs = 'a&'.repeat(512);
-      const sources = [
-        `${root}?next=https%3A%2F%2F${host}/p?code=SYNTH-PART&state=SYNTH-STATE#after`,
-        `${root}/https%3A%2F%2F${host}/p/SYNTH-PATH?code=SYNTH-PART`,
-        `${root}?keep=1&https%3A%2F%2F${host}%2Fp%3Fcode%3DSYNTH-NAME&next=https%3A%2F%2F${host}%2Fp%3Fcode%3DSYNTH-VALUE`,
-        `${root}?${pairs}next=${encodeURIComponent(credentialURL(host, 'CAP'))}`,
-        `${root}?${pairs}`,
-        `${root}?${pairs}next=plain`,
-      ];
-      for (const [index, url] of sources.entries()) {
-        request(`PAIR-${index}`, url);
-        response(`PAIR-${index}`, url);
-      }
-      for (const entries of await settle()) {
-        assert.deepEqual(
-          entries.map((entry) => entry.request.url),
-          sources.slice(-2)
-        );
-        assert.deepEqual(
-          entries.map((entry) => entry.response._url),
-          sources.slice(-2)
-        );
-        assert.deepEqual(
-          entries[0].request.queryString,
-          Array.from({ length: 512 }, () => ({ name: 'a', value: '' }))
-        );
-        assert.deepEqual(entries[1].request.queryString, []);
-      }
-    });
-  }
-});
-
-test('HAR blanks a header list containing a credential URL', async () => {
-  for (const [mode, flags] of credentialModes) {
-    await credentialFixture(mode, flags, async ({ request, response, settle }) => {
-      const host = credentialHosts[0];
-      const url = 'https://example.test/list';
-      const first = 'https://example.test/first, ';
-      request('LIST', url, {
-        'X-Links': `${first}${credentialURL(host, 'LIST')}, https://example.test/last`,
-      });
-      response('LIST', url);
-      for (const entries of await settle()) {
-        assert.equal(entries.length, 1);
-        assert.equal(entries[0].request.headers.find((item) => item.name === 'X-Links')?.value, '');
-      }
-    });
-  }
-});
-
-test('HAR omits credential mentions in raw and encoded URL components', async () => {
-  for (const [mode, flags] of credentialModes) {
-    await credentialFixture(mode, flags, async ({ request, response, settle }) => {
-      const host = credentialHosts[0];
-      const base = 'https://example.test';
-      for (const [field, prefix, value, suffix] of [
-        ['path', '/path/ordinary;', `//${host}/ims/p?code=SYNTH-PATH`, '#drop'],
-        [
-          'encoded-path',
-          '/path/ordinary%3B',
-          encodeURIComponent(`//${host}/ims/p?`) + '`code%3DSYNTH-ENCODED-PATH',
-          '/sibling?keep=1#after',
-        ],
-        [
-          'query',
-          "/raw?keep=1&next=ordinary'",
-          `//${host}/ims/p?code=SYNTH-QUERY&state=SYNTH-STATE`,
-          '#drop',
-        ],
-        [
-          'encoded-query',
-          '/raw?keep=1&',
-          encodeURIComponent(`//${host}/ims/p?a=1`) + ',%20code%3DSYNTH-ENCODED-QUERY',
-          '&after=1#after',
-        ],
-        [
-          'fragment',
-          '/raw?keep=1#ordinary;',
-          encodeURIComponent(`//${host}/ims/p?a=1`) + '%60code%3DSYNTH-FRAGMENT',
-          '',
-        ],
-      ]) {
-        const source = base + prefix + value + suffix;
-        request(field, source);
-        response(field, source);
-      }
-      for (const entries of await settle()) {
-        assert.deepEqual(entries, []);
-      }
-    });
-  }
-});
-
-test('HAR blanks Location, Refresh and free text with ordinary prefixes', async () => {
-  for (const [mode, flags] of credentialModes) {
-    await credentialFixture(mode, flags, async ({ request, response, settle }) => {
-      const host = credentialHosts[1];
-      const source = 'https://example.test/token-fields';
-      request('TOKEN', source);
-      response(
-        'TOKEN',
-        source,
-        {
-          Location: `https://user name@${host}/ims/p?scope=before after&code=SYNTH-LOCATION`,
-          Refresh: `0; url='//${host}/ims/p?code=SYNTH-REFRESH'`,
-        },
-        { statusText: `ordinary; ${host}/ims/p?scope=before, after&code=SYNTH-TEXT` }
-      );
-      for (const entries of await settle()) {
-        assert.equal(entries.length, 1);
-        const [entry] = entries;
-        assert.deepEqual(locationOf(entry), ['']);
-        assert.equal(entry.response.redirectURL, '');
-        assert.equal(
-          entry.response.headers.find((item) => item.name.toLowerCase() === 'refresh')?.value,
-          ''
-        );
-        assert.equal(entry.response.statusText, '');
-      }
-    });
-  }
-});
-
-test('HAR removes the last matching header and blanks a combining-mark redirect', async () => {
-  for (const [mode, flags] of credentialModes) {
-    await credentialFixture(mode, flags, async ({ request, response, settle }) => {
-      const url = 'https://ordinary.test/last-header';
-      const full = credentialURL(`\u0301${credentialHosts[0]}`, 'MARK');
-      request('LAST-HEADER', url, { 'adobe-login.com': 'synthetic-value' });
-      response('LAST-HEADER', url, {
-        Location: `${url}?next=${encodeURIComponent(full.slice(8))}`,
-      });
-      for (const entries of await settle()) {
-        assert.equal(entries.length, 1);
-        const [entry] = entries;
-        assert.deepEqual(entry.request.headers, []);
-        assert.deepEqual(locationOf(entry), ['']);
-        assert.equal(entry.response.redirectURL, '');
-      }
-    });
-  }
-});
-
-test('HAR omits recorded hops with a credential response URL or authority header', async () => {
-  for (const [mode, flags] of credentialModes) {
-    await credentialFixture(mode, flags, async ({ request, response, settle }) => {
-      const rows = [];
-      for (const [index, host] of credentialHosts.entries()) {
-        rows.push(
-          [`request-host-${index}`, { Host: `${host}:14443` }, {}, undefined],
-          [`request-authority-${index}`, { ':authority': `${host}:8443` }, {}, undefined],
-          [`response-host-${index}`, {}, { Host: `${host}:443` }, undefined],
-          [`response-authority-${index}`, {}, { ':authority': `${host}:80` }, undefined],
-          [`response-url-${index}`, {}, {}, credentialURL(host, 'RESPONSE')]
-        );
-      }
-      const controls = (headers) =>
-        Object.fromEntries(
-          Object.entries(headers).map(([name, value]) => [
-            name,
-            value.replace(/ims-na1(?:-stg1)?\.adobelogin\.com/, 'ordinary.test'),
-          ])
-        );
-      for (const [id, requestHeaders, responseHeaders, responseURL] of rows) {
-        const ordinary = `https://example.test/${id}-control`;
-        request(id, `https://example.test/${id}`, requestHeaders);
-        response(id, responseURL ?? `https://example.test/${id}`, responseHeaders);
-        request(`${id}-control`, ordinary, controls(requestHeaders));
-        response(
-          `${id}-control`,
-          responseURL ? `${ordinary}-response` : ordinary,
-          controls(responseHeaders)
-        );
-      }
-      for (const entries of await settle()) {
-        assert.deepEqual(
-          entries.map((entry) => entry.request.url),
-          rows.map(([id]) => `https://example.test/${id}-control`)
-        );
-      }
-    });
-  }
-});
-
-function assertStoppedError(output) {
-  const lines = output.stdout.split('\n').filter(Boolean);
-  assert.equal(lines.length, 1, output.stdout);
-  const stopped = JSON.parse(lines[0]);
-  assert.equal(stopped.state, 'stopped');
-  assert.equal(stopped.error, 'HAR command failed');
-  return stopped;
-}
-
-function assertCredentialError(output) {
-  assert.equal(output.code, 1);
-  assert.equal(output.stderr.trim(), 'HAR command failed');
-  const stdout = output.stdout.replaceAll('"state":"stopped"', '');
-  for (const marker of credentialMarkers) {
-    assert.ok(!stdout.includes(marker) && !output.stderr.includes(marker), marker);
-  }
-}
-
-test('HAR blanks matching metadata in har-start protocol errors', async () => {
-  const host = credentialHosts[0];
-  const full = credentialURL(host, 'ERROR');
-  for (const value of [full, full.slice(6), encodeURIComponent(full)]) {
-    await harFixture(
-      async ({ home, backend, file }) => {
-        const holder = harHolder(backend.url, ['har-start', '--tab', 'TAB', file], home);
-        try {
-          assertCredentialError(await holder.ended);
-        } finally {
-          await reap(holder);
-        }
+    },
+    {
+      intercept(message, send) {
+        if (message.method !== 'Target.attachToTarget') return false;
+        send({
+          id: message.id,
+          sessionId: message.sessionId,
+          error: { code: -32000, message: `Could not complete ${full}` },
+        });
+        return true;
       },
-      {
-        intercept(message, send) {
-          if (message.method !== 'Target.attachToTarget') return false;
-          send({
-            id: message.id,
-            sessionId: message.sessionId,
-            error: { code: -32000, message: `Could not complete ${value}` },
-          });
-          return true;
-        },
-      }
-    );
-  }
+    }
+  );
 });
 
 async function reap(...holders) {
@@ -1937,24 +1369,6 @@ async function seeded(home, file) {
   };
 }
 
-test('HAR blanks matching error text read from an existing stopped control record', async () => {
-  await harFixture(async ({ home, backend, file }) => {
-    const { control, record } = await seeded(home, file);
-    await writeFile(
-      control,
-      JSON.stringify({
-        ...record,
-        state: 'stopped',
-        error: `Could not complete ${credentialURL(credentialHosts[0], 'COMPLETION')}\n`,
-      })
-    );
-    const result = await harCommand(backend.url, ['har-stop'], home);
-    assertCredentialError(result);
-    assertStoppedError(result);
-    await assert.rejects(stat(control));
-  });
-});
-
 const storedErrors = [
   ['trailing whitespace and a newline', 'disk full  \n', 'disk full  \n'],
   [
@@ -1964,9 +1378,9 @@ const storedErrors = [
   ],
   ['an exact 262,144-byte ordinary error', 'e'.repeat(262144), 'e'.repeat(262144)],
   [
-    'a matching error',
-    `Could not complete ${credentialURL(credentialHosts[0], 'STORED')}\n`,
-    'HAR command failed',
+    'an error naming a sign-in origin',
+    `Could not complete ${signInURL(signInHosts[0], 'STORED')}\n`,
+    `Could not complete ${signInURL(signInHosts[0], 'STORED')}\n`,
   ],
 ];
 
@@ -1984,10 +1398,6 @@ function assertStopReply(output, expected) {
     `stderr ${JSON.stringify(output.stderr.slice(0, 80))}`
   );
   assert.equal(output.code, 1);
-  if (expected === 'HAR command failed') {
-    assertStoppedError(output);
-    assertCredentialError(output);
-  }
 }
 
 function stoppedResult(record, stored) {

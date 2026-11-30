@@ -465,8 +465,6 @@ fn protected_surfaces_are_scope_errors_on_both_routes() {
     for url in [
         "https://vault.sliccy.ai/invoice",
         "https://vault.sliccy.ai",
-        "https://ims-na1.adobelogin.com/x",
-        "https://ims-na1.adobelogin.com",
         "https://vault.sliccy.ai/invoice?q=1",
     ] {
         let err = initial(url, "15m")
@@ -474,6 +472,19 @@ fn protected_surfaces_are_scope_errors_on_both_routes() {
             .unwrap_or_else(|| panic!("{url} accepted"));
         assert!(matches!(err, Error::Protected), "{url}: {err:?}");
         assert_eq!(reason(err), "E_SCOPE");
+    }
+}
+
+#[test]
+fn sign_in_hosts_are_requested_like_any_host() {
+    for (url, kind) in [
+        ("https://ims-na1.adobelogin.com/x", "exact"),
+        ("https://ims-na1.adobelogin.com", "origin"),
+        ("https://idp.example.test/login", "exact"),
+        ("https://idp.example.test", "origin"),
+    ] {
+        let call = initial(url, "15m").unwrap_or_else(|err| panic!("{url}: {err:?}"));
+        assert_eq!(call.params["allow"], json!([{"kind": kind, "url": url}]), "{url}");
     }
 }
 

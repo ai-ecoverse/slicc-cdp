@@ -870,11 +870,7 @@ fn issued_on(url: &str, id: &str) -> Cdp {
 }
 
 fn assert_array_refused(method: &str, url: &str, name: &str, value: &str) {
-    assert_array_refused_as(method, url, name, value, false);
-}
-
-fn assert_array_refused_as(method: &str, url: &str, name: &str, value: &str, credential: bool) {
-    let mut cdp = if url.starts_with("https://shop.example.test") || url.starts_with("https://ims-") {
+    let mut cdp = if url.starts_with("https://shop.example.test") {
         response_paused(url, "R")
     } else {
         issued_on(url, "R")
@@ -886,17 +882,10 @@ fn assert_array_refused_as(method: &str, url: &str, name: &str, value: &str, cre
             Some("S"),
         )
         .unwrap_err();
-    if credential {
-        assert!(
-            err.contains("sign-in credentials"),
-            "{method} {url} {name:?} {value:?}: want credential refusal, got {err}"
-        );
-    } else {
-        assert!(
-            err == super::COOKIES || err.contains("cookies on seven"),
-            "{method} {url} {name:?} {value:?}: {err}"
-        );
-    }
+    assert!(
+        err == super::COOKIES || err.contains("cookies on seven"),
+        "{method} {url} {name:?} {value:?}: {err}"
+    );
 }
 
 fn assert_array_forwarded(method: &str, url: &str, name: &str, value: &str) {
@@ -957,28 +946,25 @@ fn response_side_array_set_cookie_padded_name_on_protected_scope_is_refused() {
 }
 
 #[test]
-fn response_side_array_set_cookie_ctl_and_padded_on_credential_scope_is_refused() {
+fn response_side_array_set_cookie_ctl_and_padded_on_sign_in_scope_is_forwarded() {
     let fulfill = "Fetch.fulfillRequest";
     let cont = "Fetch.continueResponse";
-    let ims = "https://ims-na1.adobelogin.com/ims";
     for method in [fulfill, cont] {
-        for value in [
-            "sid=PLANTED\nother=1",
-            "sid=PLANTED\rother=1",
-            "sid=PLANTED\0other=1",
-            "sid=PLANTED\nother=1; Domain=.adobelogin.com",
-        ] {
-            assert_array_refused_as(method, ims, "Set-Cookie", value, true);
+        for url in ["https://ims-na1.adobelogin.com/ims", "https://idp.example.test/login"] {
+            for value in [
+                "sid=PLANTED\nother=1",
+                "sid=PLANTED\rother=1",
+                "sid=PLANTED\0other=1",
+                "sid=PLANTED\nother=1; Domain=.adobelogin.com",
+            ] {
+                assert_array_forwarded(method, url, "Set-Cookie", value);
+            }
+            for name in ["Set-Cookie\t", " Set-Cookie"] {
+                assert_array_forwarded(method, url, name, "sid=ok; Path=/");
+            }
         }
         for name in ["Set-Cookie\t", " Set-Cookie"] {
-            assert_array_refused_as(method, ims, name, "sid=ok; Path=/", true);
-            assert_array_refused_as(
-                method,
-                "https://shop.example.test/api",
-                name,
-                "sid=ok; Domain=.adobelogin.com",
-                true,
-            );
+            assert_array_forwarded(method, "https://shop.example.test/api", name, "sid=ok; Domain=.adobelogin.com");
         }
     }
 }

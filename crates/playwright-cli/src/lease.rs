@@ -153,7 +153,7 @@ fn screened(raw: &str, extra: &[u8]) -> Result<Url, Error> {
         return Err(Error::Arguments);
     }
     let hard = cdp_client::protected::Protected::default();
-    if hard.url(raw) || hard.credential_url(raw) {
+    if hard.url(raw) {
         return Err(Error::Protected);
     }
     Ok(url)

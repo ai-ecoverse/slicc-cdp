@@ -312,3 +312,15 @@ fn candidate_rows_outside_the_single_initial_exact_shape() {
         json!({"lease":"L1","allow":[{"kind":"exact","url":parent}]})
     );
 }
+
+#[test]
+fn candidate_invalid_rules_hold_one_sign_in_origin_that_is_now_ordinary() {
+    let corpus = corpus();
+    let rules = corpus["invalidRules"].as_array().unwrap();
+    let urls: Vec<&str> = rules.iter().map(|rule| rule["url"].as_str().unwrap()).collect();
+    let sign_in: Vec<&str> = urls.iter().copied().filter(|url| url.contains("adobelogin")).collect();
+    assert_eq!(sign_in, ["https://ims-na1.adobelogin.com"], "the only candidate row the sign-in list used to refuse");
+    let protected: Vec<&str> = urls.iter().copied().filter(|url| matches!(initial(url), Err(Error::Protected))).collect();
+    assert_eq!(protected, ["https://vault.sliccy.ai"], "invalidRules the client refuses as protected");
+    assert_eq!(variant(&initial("https://ims-na1.adobelogin.com")), variant(&initial("https://billing.example")));
+}

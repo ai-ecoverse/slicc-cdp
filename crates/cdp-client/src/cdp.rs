@@ -2104,19 +2104,11 @@ impl Cdp {
                 }
             }
         }
-        if shield::cookie_method(method) && shield::credential_cookie_refused(&self.guard, method, params)
-            || shield::storage_domain(method) && shield::names_credential_storage(&self.guard, params)
-        {
-            return Err(format!("{}\n", self.guard.credential_refusal()));
-        }
         if shield::cookie_method(method) && shield::cookie_refused(&self.guard, params) {
             return Err(COOKIES.into());
         }
         if shield::response_cookie_writer(method) {
             let base = self.issued.request_url(session_id, &shield::request_key(params).unwrap_or_default());
-            if shield::credential_response_cookie_refused(&self.guard, method, params, &base) {
-                return Err(format!("{}\n", self.guard.credential_refusal()));
-            }
             if shield::response_cookie_refused(&self.guard, method, params, &base) {
                 return Err(COOKIES.into());
             }
@@ -6207,7 +6199,7 @@ impl Cdp {
         if value.get("sliccHide").and_then(Value::as_bool) == Some(true) {
             return;
         }
-        if shield::credential_storage_event(&self.guard, &value) || shield::audit_cookie_hidden(&self.guard, &value) {
+        if shield::audit_cookie_hidden(&self.guard, &value) {
             return;
         }
         let method = value.get("method").and_then(Value::as_str).unwrap_or("");
@@ -6300,21 +6292,17 @@ impl Cdp {
             }
         }
         let bases = self.event_urls(&value);
-        let credential_lists = shield::credential_associated(&self.guard, &value["params"]);
         if let Some(params) = value.get_mut("params") { shield::strip_cookie_lists(&self.guard, params, &bases); }
         if extra {
             if let Some(id) = id.clone() {
-                if credential_lists {
-                    shield::strip_credential_cookies(&self.guard, &mut value["params"], true);
-                }
                 if self.requests.get(&id) != Some(&false) {
                     self.held.entry(id).or_default().push(value);
                     return;
                 }
             }
         }
-        if self.credential_cookie_event(&value) {
-            shield::strip_credential_cookies(&self.guard, &mut value["params"], true);
+        if self.unattributed_cookie_event(&value) {
+            shield::strip_cookie_headers(&self.guard, &mut value["params"], true);
         }
         if !terminal { self.visible_network(&value); }
         self.events.push(value);
@@ -6327,10 +6315,10 @@ impl Cdp {
         }
     }
 
-    fn credential_cookie_event(&self, value: &Value) -> bool {
+    fn unattributed_cookie_event(&self, value: &Value) -> bool {
         let method = value.get("method").and_then(Value::as_str).unwrap_or("");
         if !method.starts_with("Network.") && !method.starts_with("Fetch.") { return false }
-        shield::credential_cookie_event(&self.guard, &value["params"], &self.event_urls(value))
+        self.event_urls(value).is_empty()
     }
 
     fn event_urls(&self, value: &Value) -> Vec<String> {
@@ -6799,7 +6787,7 @@ impl Cdp {
                 && self.ordinary_redirect_url(&paused.url)).then(|| paused.url.clone());
             shield::redact_strings(&self.guard, &mut value);
             if let Some(url) = ordinary_url { value["params"]["request"]["url"] = json!(url); }
-            if self.credential_cookie_event(&value) { shield::strip_credential_cookies(&self.guard, &mut value["params"], true); }
+            if self.unattributed_cookie_event(&value) { shield::strip_cookie_headers(&self.guard, &mut value["params"], true); }
             paused = Paused::from_event(&value).unwrap();
             self.requests.insert(paused.request_id.clone(), loaded_protected || initiated);
             if let Some(network) = &paused.network_id {
@@ -7555,7 +7543,7 @@ mod tests {
     include!("target_scale_test.rs");
     include!("nested_oopif_test.rs");
     include!("response_cookie_test.rs");
-    include!("credential_origins_test.rs");
+    include!("sign_in_origins_test.rs");
     include!("popup_error_attach_test.rs");
     include!("interim_lock_test.rs");
     include!("lagging_attach_test.rs");

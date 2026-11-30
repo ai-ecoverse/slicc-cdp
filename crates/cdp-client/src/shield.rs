@@ -580,8 +580,7 @@ pub fn cookie_protected(guard: &Protected, cookie: &Value) -> bool {
         }
     }
     if let Some(url) = cookie.get("url").and_then(|v| v.as_str()) {
-        if url_protected(guard, url) || host_of(url).is_some_and(|host| guard.cookie_domain(&host)) || guard.credential_url(url)
-        {
+        if url_protected(guard, url) || host_of(url).is_some_and(|host| guard.cookie_domain(&host)) {
             return true;
         }
     }
@@ -666,53 +665,8 @@ pub fn cookie_refused(guard: &Protected, params: &Value) -> bool {
     }
 }
 
-fn credential_cookie(guard: &Protected, cookie: &Value, url_under: bool) -> bool {
-    cookie.get("domain").and_then(Value::as_str).is_some_and(|domain| guard.credential_cookie_domain(domain))
-        || cookie.get("url").and_then(Value::as_str).is_some_and(|url| {
-            if url_under {
-                guard.credential_cookie_url(url)
-            } else {
-                guard.credential_url(url)
-            }
-        })
-        || match cookie.get("partitionKey") {
-            Some(Value::String(site)) => guard.credential_site(site),
-            Some(key) => key.get("topLevelSite").and_then(Value::as_str).is_some_and(|site| guard.credential_site(site)),
-            None => false,
-        }
-}
-
-pub fn credential_cookie_refused(guard: &Protected, method: &str, params: &Value) -> bool {
-    let url_under = matches!(method, "Network.deleteCookies" | "Page.deleteCookie");
-    match params.get("cookies").and_then(Value::as_array) {
-        Some(cookies) => cookies.iter().any(|cookie| credential_cookie(guard, cookie, url_under)),
-        None => credential_cookie(guard, params, url_under),
-    }
-}
-
 pub fn storage_domain(method: &str) -> bool {
     ["Storage.", "IndexedDB.", "CacheStorage.", "DOMStorage.", "FileSystem."].iter().any(|prefix| method.starts_with(prefix))
-}
-
-pub fn names_credential_storage(guard: &Protected, value: &Value) -> bool {
-    match value {
-        Value::Array(items) => items.iter().any(|item| names_credential_storage(guard, item)),
-        Value::Object(map) => map.iter().any(|(key, item)| {
-            if FREE_FORM.contains(&key.as_str()) {
-                return false;
-            }
-            match item.as_str() {
-                Some(text) => match key.as_str() {
-                    "storageKey" => guard.credential_storage_key(text),
-                    "cacheId" => guard.credential_storage_key(text.split('|').next().unwrap_or("")),
-                    "topLevelSite" => guard.credential_site(text),
-                    _ => ORIGIN_KEYS.contains(&key.as_str()) && (guard.credential_url(text) || guard.credential_url(&web_socket_as_http(text))),
-                },
-                None => names_credential_storage(guard, item),
-            }
-        }),
-        _ => false,
-    }
 }
 
 fn cookie_issue_hidden(guard: &Protected, details: &Value) -> bool {
@@ -743,11 +697,6 @@ pub fn audit_cookie_hidden(guard: &Protected, event: &Value) -> bool {
     })
 }
 
-pub fn credential_storage_event(guard: &Protected, event: &Value) -> bool {
-    event.get("method").and_then(Value::as_str).is_some_and(storage_domain)
-        && event.get("params").is_some_and(|params| names_credential_storage(guard, params))
-}
-
 fn cookie_header(name: &str) -> bool {
     name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("set-cookie")
 }
@@ -762,15 +711,6 @@ fn redact_cookie_lines(text: &str) -> String {
     }).collect()
 }
 
-pub fn credential_associated(guard: &Protected, params: &Value) -> bool {
-    params.get("associatedCookies").and_then(Value::as_array).into_iter().flatten()
-        .any(|item| item.get("cookie").is_some_and(|cookie| credential_cookie(guard, cookie, true)))
-        || params.pointer("/cookiePartitionKey/topLevelSite").and_then(Value::as_str).is_some_and(|site| guard.credential_site(site))
-}
-
-pub fn credential_cookie_event(guard: &Protected, params: &Value, urls: &[String]) -> bool {
-    urls.is_empty() || urls.iter().any(|url| guard.credential_cookie_url(&web_socket_as_http(url))) || credential_associated(guard, params)
-}
 
 fn strip_cookie_lines(text: &str) -> String {
     text.split_inclusive('\n')
@@ -781,12 +721,12 @@ fn strip_cookie_lines(text: &str) -> String {
         .collect()
 }
 
-pub fn strip_credential_cookies(guard: &Protected, value: &mut Value, remove: bool) {
+pub fn strip_cookie_headers(guard: &Protected, value: &mut Value, remove: bool) {
     match value {
         Value::Array(items) => {
             items.retain(|item| !item.get("name").and_then(Value::as_str).is_some_and(cookie_header));
             for item in items.iter_mut() {
-                strip_credential_cookies(guard, item, remove);
+                strip_cookie_headers(guard, item, remove);
             }
         }
         Value::Object(map) => {
@@ -804,7 +744,7 @@ pub fn strip_credential_cookies(guard: &Protected, value: &mut Value, remove: bo
                 } else if let Some(text) = item.as_str().filter(|_| matches!(key.as_str(), "headersText" | "requestHeadersText")) {
                     *item = Value::String(if remove { strip_cookie_lines(text) } else { redact_cookie_lines(text) });
                 } else if !FREE_FORM.contains(&key.as_str()) || key == "headers" {
-                    strip_credential_cookies(guard, item, remove);
+                    strip_cookie_headers(guard, item, remove);
                 }
             }
         }
@@ -853,16 +793,6 @@ fn line_scope_hidden(guard: &Protected, line: &str, base: &str) -> bool {
         host_of(&web_socket_as_http(base)).is_none_or(|host| guard.cookie_scope(&host))
     } else {
         domains.iter().any(|domain| guard.cookie_scope(domain))
-    }
-}
-
-fn credential_line_scope(guard: &Protected, line: &str, base: &str) -> bool {
-    let domains = domain_attributes(line);
-    if domains.is_empty() {
-        guard.credential_cookie_url(base)
-            || host_of(&web_socket_as_http(base)).is_none_or(|host| guard.credential_cookie_domain(&host))
-    } else {
-        domains.iter().any(|domain| guard.credential_cookie_domain(domain))
     }
 }
 
@@ -1096,13 +1026,6 @@ fn response_set_cookie_lines(method: &str, params: &Value) -> Option<Vec<String>
     }
 }
 
-pub fn credential_response_cookie_refused(guard: &Protected, method: &str, params: &Value, base: &str) -> bool {
-    response_set_cookie_lines(method, params)
-        .unwrap_or_default()
-        .iter()
-        .any(|line| cookie_line_parseable(line) && credential_line_scope(guard, line, base))
-}
-
 pub fn response_cookie_refused(guard: &Protected, method: &str, params: &Value, base: &str) -> bool {
     match response_set_cookie_lines(method, params) {
         None => true,
@@ -1292,8 +1215,9 @@ mod tests {
         for (bases, kept) in [
             (vec!["https://shop.example.test/api".to_string()], true),
             (vec!["wss://shop.example.test/socket".to_string()], true),
-            (vec!["https://ims-na1.adobelogin.com/ims".to_string()], false),
-            (vec!["https://shop.example.test/".to_string(), "https://ims-na1.adobelogin.com/".to_string()], false),
+            (vec!["https://ims-na1.adobelogin.com/ims".to_string()], true),
+            (vec!["https://shop.example.test/".to_string(), "https://ims-na1.adobelogin.com/".to_string()], true),
+            (vec!["https://shop.example.test/".to_string(), "https://seven.sliccy.ai/".to_string()], false),
             (vec!["https://seven.sliccy.ai/".to_string()], false),
             (vec!["not a url".to_string()], false),
             (vec![], false),
@@ -1305,10 +1229,10 @@ mod tests {
             }
             assert_eq!(params["other"].as_array().unwrap().len(), 1);
         }
-        let mut params = json!({"blockedCookies":"id=VALUE; Domain=.adobelogin.com"});
+        let mut params = json!({"blockedCookies":"id=VALUE; Domain=.sliccy.ai"});
         strip_cookie_lists(&guard, &mut params, &[]);
         assert_eq!(params["blockedCookies"], json!([]));
-        for (line, hidden) in [("a=b", false), ("a=b; Domain=.adobelogin.com", true), ("a", true), ("a=", true), ("=b", true), ("", true), ("a=b\nc", true)] {
+        for (line, hidden) in [("a=b", false), ("a=b; Domain=.adobelogin.com", false), ("a=b; Domain=.sliccy.ai", true), ("a", true), ("a=", true), ("=b", true), ("", true), ("a=b\nc", true)] {
             assert_eq!(cookie_line_hidden(&guard, line, "https://shop.example.test/"), hidden, "{line:?}");
         }
     }
