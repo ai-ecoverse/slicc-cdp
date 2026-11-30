@@ -47,13 +47,40 @@ const { fileURLToPath } = await import('node:url');
 const { after, default: test } = await import('node:test');
 const { fakeCdp } = await import('./fake-cdp.mjs');
 const { harCommand, harHolder } = await import('./har-support.mjs');
-const { MESSAGE_LIMIT, receiveProxy, textFrame } = await import('./receive-proxy.mjs');
+const { MESSAGE_LIMIT, limitsFor, receiveProxy, textFrame } = await import('./receive-proxy.mjs');
 await import('./watchdog.mjs');
 
 const RECEIVE = 'the recording ended because the browser connection reached its receive limit';
-const CAP = 'the recording ended because it reached the limit of 10,000 requests';
 const LIMITED = 'websocket closed: the browser connection reached its receive limit';
-const SUFFIX = { size: '(12 MiB per message)', messages: '(150,000 messages)', bytes: '(128 MiB)' };
+const SUFFIX = { size: '(12 MiB per message)' };
+const MIB = 1024 * 1024;
+const FLAG = '--receive-limit-mib';
+const RANGE = 'har-start: --receive-limit-mib must be a whole number of MiB from 1 to 1048576';
+const ONCE = 'har-start: --receive-limit-mib may be given at most once';
+const REFUSED = [
+  '0',
+  '00',
+  '01',
+  '0256',
+  '1048577',
+  '',
+  'abc',
+  '12.5',
+  '+256',
+  '-256',
+  '1e3',
+  ' 256',
+  '256 ',
+  '0x100',
+  '\u0662\u0665\u0666',
+  '18446744073709551616',
+];
+const TWICE = [
+  [FLAG, '256', FLAG, '256'],
+  [`${FLAG}=256`, `${FLAG}=512`],
+  [`${FLAG}=256`, FLAG, '256'],
+  [FLAG, '1', `${FLAG}=2`],
+];
 const embedded = process.platform !== 'win32';
 const lockable = { skip: process.platform === 'win32' || process.getuid?.() === 0 };
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -192,7 +219,9 @@ async function endedAtReceiveLimit(held, suffix, { code = 0 } = {}) {
   assert.equal(stopped.reason, 'receive-limit');
   assert.equal(held.events().filter((event) => event.event === 'stopped').length, 1);
   assert.deepEqual(lines(ended.stderr, RECEIVE), [`har-start: ${RECEIVE} ${suffix}`]);
-  assert.deepEqual(lines(ended.stderr, CAP), []);
+  assert.deepEqual(lines(ended.stderr, 'the recording ended because'), [
+    `har-start: ${RECEIVE} ${suffix}`,
+  ]);
   if (code === 0) assert.equal(stopped.error, undefined, JSON.stringify(stopped));
   return { ended, stopped };
 }
@@ -500,35 +529,6 @@ for (const stalled of [false, true]) {
 }
 
 row(
-  'a request cap latched first loses to a receive limit in its terminal path, which prints only the receive warning',
-  async () => {
-    await fixture(async ({ run, command, proxy, file, record, state }) => {
-      const held = run(['har-start', '--tab', 'TAB', file], { killMs: 180000 });
-      await held.event('ready');
-      const injected = proxy.injectOn(
-        (message) =>
-          message.method === 'Target.setAutoAttach' &&
-          message.sessionId === state.recording &&
-          message.params?.autoAttach === false
-      );
-      for (let index = 1; index <= 10000; index += 1) {
-        record('Network.requestWillBeSentExtraInfo', { requestId: `X${index}`, headers: {} });
-        record('Network.responseReceivedExtraInfo', {
-          requestId: `X${index}`,
-          statusCode: 200,
-          headers: {},
-        });
-      }
-      const found = await injected;
-      const { stopped } = await endedAtReceiveLimit(held, SUFFIX.size);
-      assert.equal(stopped.entries, 0);
-      quiet(found.connection);
-      await acknowledged(command, stopped, file);
-    });
-  }
-);
-
-row(
   'a checkpoint failure rides on a receive-limit ending as its error and har-stop fails with it',
   lockable,
   async () => {
@@ -557,17 +557,19 @@ row(
 );
 
 row(
-  'the replacement connection made by a reattach continues the recording message budget instead of starting a new one',
+  'with --receive-limit-mib 1 the replacement connection made by a reattach continues the one recording budget instead of starting a new one',
   async () => {
     await fixture(async ({ run, command, proxy, tab, file, finished, navigated, state }) => {
-      const held = run(['har-start', '--tab', 'TAB', file], { killMs: 300000 });
+      const { messages } = limitsFor(1);
+      assert.equal(messages, 1171);
+      const held = run(['har-start', FLAG, '1', '--tab', 'TAB', file], { killMs: 120000 });
       await held.event('ready');
       finished('R1');
       navigated();
       await held.event('checkpoint', (event) => event.entries === 1);
       const tick = textFrame(JSON.stringify({ method: 'Flood.tick', params: {} }));
       const [first] = proxy.connections;
-      assert.equal(await proxy.flood(first, tick, 100000), 100000);
+      assert.equal(await proxy.flood(first, tick, 700), 700);
       tab.url = 'https://seven.sliccy.ai/private';
       navigated(tab.url, 'P');
       await held.event('paused');
@@ -577,17 +579,185 @@ row(
       const [, second] = proxy.connections;
       assert.equal(state.recordings.length, 2);
       const before = second.toHolder.messages;
-      assert.ok(first.toHolder.messages + before < 150000);
-      assert.ok(before + 60000 < 150000);
-      const flooded = await proxy.flood(second, tick, 60000);
+      assert.ok(first.toHolder.messages + before < messages);
+      assert.ok(before + 600 < messages);
+      assert.ok(first.toHolder.messages + before + 600 > messages + 100);
+      const flooded = await proxy.flood(second, tick, 600);
       const destroyed = { method: 'Target.targetDestroyed', params: { targetId: 'TAB' } };
       await proxy.flood(second, textFrame(JSON.stringify(destroyed)), 1);
-      const { stopped } = await endedAtReceiveLimit(held, SUFFIX.messages);
+      const { stopped } = await endedAtReceiveLimit(held, '(1,171 messages)');
       await proxy.holderClosed(second);
       assert.ok(flooded > 0);
+      assert.ok(second.toHolder.messages < messages);
       assert.equal(stopped.entries, 1);
       assert.ok(second.closed);
       await acknowledged(command, stopped, file);
+    });
+  }
+);
+
+row(
+  'every --receive-limit-mib value outside 1 to 1048576, with a leading zero or not plain digits, and every second valid flag, is refused at parse on both commands and starts no connection, holder, lease or archive',
+  async () => {
+    await fixture(async ({ run, proxy, home, state }) => {
+      const before = (await readdir(home, { recursive: true })).sort();
+      for (const command of [['har-start', '--tab', 'TAB', 'refused.har'], ['record']])
+        for (const value of REFUSED)
+          for (const spelled of [[FLAG, value], [`${FLAG}=${value}`]]) {
+            const held = run([command[0], ...spelled, ...command.slice(1)]);
+            held.child.stdin.end();
+            const ended = await held.ended;
+            assert.equal(ended.code, 1, `${command[0]} ${JSON.stringify(spelled)}`);
+            assert.equal(ended.stdout, '');
+            assert.equal(ended.stderr, `${RANGE}\n`, JSON.stringify(spelled));
+          }
+      for (const command of [['har-start', '--tab', 'TAB', 'refused.har'], ['record']])
+        for (const spelled of TWICE) {
+          const held = run([command[0], ...spelled, ...command.slice(1)]);
+          held.child.stdin.end();
+          const ended = await held.ended;
+          assert.equal(ended.code, 1, `${command[0]} ${JSON.stringify(spelled)}`);
+          assert.equal(ended.stdout, '');
+          assert.equal(ended.stderr, `${ONCE}\n`, JSON.stringify(spelled));
+        }
+      assert.equal(proxy.connections.length, 0);
+      assert.equal(state.upgrades, 0);
+      assert.deepEqual((await readdir(home, { recursive: true })).sort(), before);
+    });
+  }
+);
+
+row(
+  'with --receive-limit-mib 2 a recording still checkpoints within 80 KiB of 2 MiB and ends past 2 MiB with the one warning naming 2 MiB',
+  async () => {
+    await fixture(async ({ run, command, proxy, file, finished, navigated }) => {
+      const { bytes, messages } = limitsFor(2);
+      assert.deepEqual({ bytes, messages }, { bytes: 2 * MIB, messages: 2343 });
+      const held = run(['har-start', FLAG, '2', '--tab', 'TAB', file], { killMs: 120000 });
+      await held.event('ready');
+      finished('R1');
+      navigated();
+      await held.event('checkpoint', (event) => event.entries === 1);
+      const [connection] = proxy.connections;
+      const empty = JSON.stringify({ method: 'Flood.tick', params: { pad: '' } });
+      const frame = textFrame(
+        JSON.stringify({
+          method: 'Flood.tick',
+          params: { pad: 'x'.repeat(4 * 1024 - empty.length) },
+        })
+      );
+      const count = Math.floor((bytes - 64 * 1024 - connection.toHolder.bytes) / frame.length);
+      assert.equal(await proxy.flood(connection, frame, count), count);
+      finished('R2');
+      navigated();
+      await held.event('checkpoint', (event) => event.entries === 2);
+      assert.ok(connection.toHolder.bytes > bytes - 80 * 1024, String(connection.toHolder.bytes));
+      assert.ok(connection.toHolder.bytes <= bytes, String(connection.toHolder.bytes));
+      assert.equal(held.child.exitCode, null);
+      await proxy.flood(connection, frame, 400);
+      const { stopped } = await endedAtReceiveLimit(held, '(2 MiB)');
+      await proxy.holderClosed(connection);
+      assert.ok(connection.toHolder.bytes > bytes);
+      assert.ok(connection.toHolder.messages < messages);
+      assert.equal(stopped.entries, 2);
+      await acknowledged(command, stopped, file);
+    });
+  }
+);
+
+row(
+  'with --receive-limit-mib=1 a recording still checkpoints within 40 messages of 1,171 and ends past 1,171 messages with the one warning naming them',
+  async () => {
+    await fixture(async ({ run, command, proxy, file, finished, navigated }) => {
+      const { bytes, messages } = limitsFor(1);
+      const held = run(['har-start', '--tab', 'TAB', `${FLAG}=1`, file], { killMs: 120000 });
+      await held.event('ready');
+      finished('R1');
+      navigated();
+      await held.event('checkpoint', (event) => event.entries === 1);
+      const [connection] = proxy.connections;
+      const tick = textFrame(JSON.stringify({ method: 'Flood.tick', params: {} }));
+      const count = messages - 40 - connection.toHolder.messages;
+      assert.equal(await proxy.flood(connection, tick, count), count);
+      finished('R2');
+      navigated();
+      await held.event('checkpoint', (event) => event.entries === 2);
+      assert.ok(connection.toHolder.messages > messages - 40);
+      assert.ok(connection.toHolder.messages <= messages);
+      assert.equal(held.child.exitCode, null);
+      await proxy.flood(connection, tick, 200);
+      const { stopped } = await endedAtReceiveLimit(held, '(1,171 messages)');
+      await proxy.holderClosed(connection);
+      assert.ok(connection.toHolder.messages > messages);
+      assert.ok(connection.toHolder.bytes < bytes);
+      assert.equal(stopped.entries, 2);
+      await acknowledged(command, stopped, file);
+    });
+  }
+);
+
+row(
+  'record with --receive-limit-mib 1048576 still ends at a frame header above 12 MiB with the per message warning',
+  async () => {
+    await fixture(async ({ run, proxy, home }) => {
+      const held = run(['record', FLAG, '1048576', 'https://example.test/page']);
+      await held.event('ready');
+      const [connection] = proxy.connections;
+      proxy.inject(connection);
+      const { stopped } = await endedAtReceiveLimit(held, SUFFIX.size);
+      await proxy.holderClosed(connection);
+      assert.ok(connection.closed);
+      assert.equal(proxy.connections.length, 1);
+      assert.equal(stopped.entries, 0);
+      assert.equal(globSync(`${home}/**/recordings/*/recording.har`).length, 1);
+    });
+  }
+);
+
+row(
+  'the receive limit comes only from the command flag: a limited recording before it in the same session and receive limit environment values leave the next recording without a limit past 1 MiB and 1,171 messages',
+  async () => {
+    await fixture(async ({ run, proxy, home, file, finished, navigated }) => {
+      const limits = limitsFor(1);
+      const first = run(['har-start', FLAG, '1', '--tab', 'TAB', path.join(home, 'first.har')]);
+      await first.event('ready');
+      first.child.stdin.end();
+      const done = await first.ended;
+      assert.equal(done.code, 0, done.stderr);
+      assert.equal(first.events().at(-1).reason, 'stdin');
+      const names = [
+        'SLICC_RECEIVE_LIMIT_MIB',
+        'SLICC_CDP_RECEIVE_LIMIT_MIB',
+        'SLICC_HAR_RECEIVE_LIMIT_MIB',
+        'PLAYWRIGHT_CLI_RECEIVE_LIMIT_MIB',
+        'RECEIVE_LIMIT_MIB',
+      ];
+      for (const name of names) process.env[name] = '1';
+      let held;
+      try {
+        held = run(['har-start', '--tab', 'TAB', file], { killMs: 120000 });
+      } finally {
+        for (const name of names) delete process.env[name];
+      }
+      await held.event('ready');
+      const connection = proxy.connections.at(-1);
+      assert.equal(proxy.connections.length, 2);
+      const empty = JSON.stringify({ method: 'Flood.tick', params: { pad: '' } });
+      const frame = textFrame(
+        JSON.stringify({ method: 'Flood.tick', params: { pad: 'x'.repeat(1024 - empty.length) } })
+      );
+      assert.equal(await proxy.flood(connection, frame, 3000), 3000);
+      finished('R1');
+      navigated();
+      await held.event('checkpoint', (event) => event.entries === 1);
+      assert.ok(connection.toHolder.messages > 2 * limits.messages);
+      assert.ok(connection.toHolder.bytes > 2 * limits.bytes);
+      held.child.stdin.end();
+      const ended = await held.ended;
+      assert.equal(ended.code, 0, ended.stderr);
+      assert.equal(held.events().at(-1).reason, 'stdin');
+      assert.equal(held.events().at(-1).entries, 1);
+      assert.deepEqual(lines(ended.stderr, RECEIVE), []);
     });
   }
 );
@@ -610,7 +780,7 @@ row(
       const text = (await readFile(file, 'utf8')).split('\n#[cfg(test)]\nmod tests {')[0];
       for (const [index, line] of text.split('\n').entries())
         if (
-          /\b(ws_connect_with|connect_with|open_dialed_with|capped_upgrade|capped_over|from_transport_with|Capped::new|ReceiveBudget::default)\b/.test(
+          /\b(ws_connect_with|connect_with|open_dialed_with|capped_upgrade|capped_over|from_transport_with|Capped::new|ReceiveBudget::default|ReceiveBudget::new)\b/.test(
             line
           )
         )
@@ -637,7 +807,7 @@ row(
         'crates/cdp-client/src/net.rs: Ok(Capped::new(stream, Vec::new(), budget))',
         'crates/cdp-client/src/net.rs: fn capped_upgrade(',
         'crates/cdp-client/src/net.rs: Ok(Capped::new(stream, early, budget))',
-        'crates/playwright-cli/src/commands.rs: let budget = matches!(command, "har-start" | "record").then(crate::net::ReceiveBudget::default);',
+        'crates/playwright-cli/src/commands.rs: Ok(limits) => limits.map(|limits| limits.map_or_else(crate::net::ReceiveBudget::default, crate::net::ReceiveBudget::new)),',
         'crates/playwright-cli/src/commands.rs: Some(budget) => cdp::open_dialed_with(start, runtime.as_deref(), budget.clone()),',
         'crates/playwright-cli/src/har.rs: let previous = Rc::new(RefCell::new(Some(std::mem::replace(cdp, Cdp::connect_with(endpoint, budget)?))));',
       ].sort()

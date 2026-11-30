@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 const MIB: u64 = 1024 * 1024;
+const OLD_MESSAGES: u64 = 150_000;
+const OLD_BYTES: u64 = 128 * MIB;
 
 #[derive(Default)]
 struct Log {
@@ -336,7 +338,9 @@ fn control_frames_charge_bytes_but_take_no_message_slot_and_pings_are_answered_i
         log.borrow().written,
         encode_client_frame(0xA, b"abc", mask_key(3))
     );
-    budget.0.borrow_mut().messages = RECEIVE_MESSAGES_LIMIT - 1;
+    let budget = raised(128);
+    budget.0.borrow_mut().bytes = 4 + 5 + 2 + 5;
+    budget.0.borrow_mut().messages = OLD_MESSAGES - 1;
     let (mut ws, _) = capped(
         vec![
             Step::Bytes(frame(true, 0x9, b"")),
@@ -347,7 +351,7 @@ fn control_frames_charge_bytes_but_take_no_message_slot_and_pings_are_answered_i
     );
     assert_eq!(ws.recv_text(later()).unwrap().as_deref(), Some("last"));
     assert_eq!(budget.limited(), None);
-    assert_eq!(charged(&budget), (16 + 2 + 3 + 6, RECEIVE_MESSAGES_LIMIT));
+    assert_eq!(charged(&budget), (16 + 2 + 3 + 6, OLD_MESSAGES));
 }
 
 #[test]
@@ -380,8 +384,8 @@ fn exactly_twelve_mebibytes_is_accepted_and_one_byte_more_is_refused() {
 
 #[test]
 fn the_150000th_message_is_accepted_and_the_150001st_is_refused_before_its_payload() {
-    let budget = ReceiveBudget::default();
-    let count = RECEIVE_MESSAGES_LIMIT as usize;
+    let budget = raised(128);
+    let count = OLD_MESSAGES as usize;
     let mut bytes = Vec::with_capacity((count + 1) * 4);
     for _ in 0..=count {
         bytes.extend_from_slice(&text("{}"));
@@ -392,7 +396,7 @@ fn the_150000th_message_is_accepted_and_the_150001st_is_refused_before_its_paylo
     }
     assert_eq!(
         charged(&budget),
-        (4 * RECEIVE_MESSAGES_LIMIT, RECEIVE_MESSAGES_LIMIT)
+        (4 * OLD_MESSAGES, OLD_MESSAGES)
     );
     assert_eq!(budget.limited(), None);
     assert_eq!(ws.recv_text(later()), Err(RECEIVE_LIMITED.to_string()));
@@ -401,8 +405,8 @@ fn the_150000th_message_is_accepted_and_the_150001st_is_refused_before_its_paylo
         budget.limited(),
         limited(
             Dimension::Messages,
-            RECEIVE_MESSAGES_LIMIT + 1,
-            RECEIVE_MESSAGES_LIMIT
+            OLD_MESSAGES + 1,
+            OLD_MESSAGES
         )
     );
 }
@@ -410,7 +414,7 @@ fn the_150000th_message_is_accepted_and_the_150001st_is_refused_before_its_paylo
 #[test]
 fn the_frame_that_would_cross_128_mebibytes_is_refused_before_its_payload_is_read() {
     let size = RECEIVE_MESSAGE_LIMIT as usize;
-    let budget = ReceiveBudget::default();
+    let budget = raised(128);
     let mut steps = Vec::new();
     for _ in 0..11 {
         steps.push(Step::Bytes(header(true, 0x1, size as u64)));
@@ -430,25 +434,25 @@ fn the_frame_that_would_cross_128_mebibytes_is_refused_before_its_payload_is_rea
         limited(
             Dimension::Bytes,
             11 * (10 + size as u64),
-            RECEIVE_BYTES_LIMIT
+            OLD_BYTES
         )
     );
-    let budget = ReceiveBudget::default();
-    budget.0.borrow_mut().bytes = RECEIVE_BYTES_LIMIT - 10;
+    let budget = raised(128);
+    budget.0.borrow_mut().bytes = OLD_BYTES - 10;
     let (mut ws, log) = capped(
         vec![Step::Bytes(text("12345678")), Step::Bytes(text("x"))],
         &budget,
     );
     assert_eq!(ws.recv_text(later()).unwrap().as_deref(), Some("12345678"));
-    assert_eq!(charged(&budget).0, RECEIVE_BYTES_LIMIT);
+    assert_eq!(charged(&budget).0, OLD_BYTES);
     assert_eq!(ws.recv_text(later()), Err(RECEIVE_LIMITED.to_string()));
     assert_eq!(log.borrow().served, 10 + 2);
     assert_eq!(
         budget.limited(),
         limited(
             Dimension::Bytes,
-            RECEIVE_BYTES_LIMIT + 3,
-            RECEIVE_BYTES_LIMIT
+            OLD_BYTES + 3,
+            OLD_BYTES
         )
     );
 }
@@ -553,8 +557,8 @@ fn a_latch_on_one_connection_closes_every_connection_of_the_recording_without_re
 
 #[test]
 fn a_replacement_connection_continues_the_recording_budget() {
-    let budget = ReceiveBudget::default();
-    budget.0.borrow_mut().messages = RECEIVE_MESSAGES_LIMIT - 2;
+    let budget = raised(128);
+    budget.0.borrow_mut().messages = OLD_MESSAGES - 2;
     let (mut first, _) = capped(vec![Step::Bytes(text("a"))], &budget);
     assert_eq!(first.recv_text(later()).unwrap().as_deref(), Some("a"));
     drop(first);
@@ -563,15 +567,15 @@ fn a_replacement_connection_continues_the_recording_budget() {
         &budget,
     );
     assert_eq!(second.recv_text(later()).unwrap().as_deref(), Some("b"));
-    assert_eq!(charged(&budget).1, RECEIVE_MESSAGES_LIMIT);
+    assert_eq!(charged(&budget).1, OLD_MESSAGES);
     assert_eq!(second.recv_text(later()), Err(RECEIVE_LIMITED.to_string()));
     assert_eq!(log.borrow().served, 3 + 2);
     assert_eq!(
         budget.limited(),
         limited(
             Dimension::Messages,
-            RECEIVE_MESSAGES_LIMIT + 1,
-            RECEIVE_MESSAGES_LIMIT
+            OLD_MESSAGES + 1,
+            OLD_MESSAGES
         )
     );
 }
@@ -956,4 +960,245 @@ fn identical_transcripts_read_the_same_through_the_default_and_the_capped_constr
         assert_eq!(capped_log.borrow().shutdowns, 0);
         assert_eq!(budget.limited(), None);
     }
+}
+
+fn raised(mib: u64) -> ReceiveBudget {
+    ReceiveBudget::new(ReceiveLimits::from_mib(mib).unwrap())
+}
+
+#[test]
+fn the_message_count_scales_with_the_byte_limit_rounding_down() {
+    assert_eq!(ReceiveBudget::default().limits(), None);
+    assert_eq!(
+        ReceiveLimits::from_mib(128),
+        Some(ReceiveLimits {
+            messages: OLD_MESSAGES,
+            bytes: OLD_BYTES
+        })
+    );
+    for (mib, messages) in [
+        (1, 1_171),
+        (2, 2_343),
+        (3, 3_515),
+        (127, 148_828),
+        (129, 151_171),
+        (256, 300_000),
+        (1024, 1_200_000),
+        (RECEIVE_LIMIT_MAX_MIB, 1_228_800_000),
+    ] {
+        assert_eq!(
+            ReceiveLimits::from_mib(mib),
+            Some(ReceiveLimits {
+                messages,
+                bytes: mib * MIB
+            }),
+            "{mib}"
+        );
+        assert_eq!(raised(mib).limits().map(|limits| limits.messages), Some(messages));
+    }
+    assert_eq!(RECEIVE_LIMIT_MAX_MIB, 1_048_576);
+    assert_eq!(ReceiveLimits::from_mib(u64::MAX), None);
+    assert_eq!(ReceiveLimits::from_mib(u64::MAX / 150_000 + 1), None);
+    assert_eq!(ReceiveLimits::from_mib(u64::MAX / MIB + 1), None);
+}
+
+#[test]
+fn the_default_budget_passes_150000_messages_and_128_mebibytes_without_a_limit() {
+    let budget = ReceiveBudget::default();
+    let count = OLD_MESSAGES as usize + 1_000;
+    let mut bytes = Vec::with_capacity(count * 4);
+    for _ in 0..count {
+        bytes.extend_from_slice(&text("{}"));
+    }
+    let (mut ws, _) = capped(vec![Step::Bytes(bytes)], &budget);
+    for index in 0..count {
+        assert_eq!(
+            ws.recv_text(later()).unwrap().as_deref(),
+            Some("{}"),
+            "{index}"
+        );
+    }
+    assert_eq!(charged(&budget), (4 * count as u64, count as u64));
+    assert_eq!(budget.limited(), None);
+    let size = RECEIVE_MESSAGE_LIMIT as usize;
+    let mut steps = Vec::new();
+    for _ in 0..12 {
+        steps.push(Step::Bytes(header(true, 0x1, size as u64)));
+        steps.push(Step::Fill(size, b'x'));
+    }
+    steps.push(Step::Bytes(text("after")));
+    let (mut ws, log) = capped(steps, &budget);
+    for _ in 0..12 {
+        assert_eq!(
+            ws.recv_text(later()).unwrap().map(|text| text.len()),
+            Some(size)
+        );
+    }
+    assert_eq!(ws.recv_text(later()).unwrap().as_deref(), Some("after"));
+    assert!(charged(&budget).0 > OLD_BYTES + 16 * MIB);
+    assert_eq!(charged(&budget).1, count as u64 + 13);
+    assert_eq!(budget.limited(), None);
+    assert_eq!(log.borrow().shutdowns, 0);
+    let budget = ReceiveBudget::default();
+    budget.0.borrow_mut().bytes = u64::MAX - 4;
+    budget.0.borrow_mut().messages = u64::MAX - 1;
+    let (mut ws, _) = capped(vec![Step::Bytes(text("one")), Step::Bytes(text("two"))], &budget);
+    assert_eq!(ws.recv_text(later()).unwrap().as_deref(), Some("one"));
+    assert_eq!(ws.recv_text(later()).unwrap().as_deref(), Some("two"));
+    assert_eq!(charged(&budget), (u64::MAX, u64::MAX));
+    assert_eq!(budget.limited(), None);
+}
+
+#[test]
+fn a_256_mebibyte_budget_passes_128_mebibytes_and_refuses_only_the_frame_that_crosses_256() {
+    let size = RECEIVE_MESSAGE_LIMIT as usize;
+    let budget = raised(256);
+    let mut steps = Vec::new();
+    for _ in 0..22 {
+        steps.push(Step::Bytes(header(true, 0x1, size as u64)));
+        steps.push(Step::Fill(size, b'x'));
+    }
+    let (mut ws, log) = capped(steps, &budget);
+    for _ in 0..21 {
+        assert_eq!(
+            ws.recv_text(later()).unwrap().map(|text| text.len()),
+            Some(size)
+        );
+    }
+    assert!(charged(&budget).0 > OLD_BYTES);
+    assert_eq!(budget.limited(), None);
+    assert_eq!(ws.recv_text(later()), Err(RECEIVE_LIMITED.to_string()));
+    assert_eq!(log.borrow().served, 21 * (10 + size) + 10);
+    assert_eq!(
+        budget.limited(),
+        limited(Dimension::Bytes, 22 * (10 + size as u64), 256 * MIB)
+    );
+    let budget = raised(256);
+    budget.0.borrow_mut().bytes = 256 * MIB - 10;
+    let (mut ws, log) = capped(
+        vec![Step::Bytes(text("12345678")), Step::Bytes(text("x"))],
+        &budget,
+    );
+    assert_eq!(ws.recv_text(later()).unwrap().as_deref(), Some("12345678"));
+    assert_eq!(charged(&budget).0, 256 * MIB);
+    assert_eq!(budget.limited(), None);
+    assert_eq!(ws.recv_text(later()), Err(RECEIVE_LIMITED.to_string()));
+    assert_eq!(log.borrow().served, 10 + 2);
+    assert_eq!(
+        budget.limited(),
+        limited(Dimension::Bytes, 256 * MIB + 3, 256 * MIB)
+    );
+}
+
+#[test]
+fn a_256_mebibyte_budget_accepts_the_300000th_message_and_refuses_the_300001st() {
+    let budget = raised(256);
+    let count = 300_000usize;
+    let mut bytes = Vec::with_capacity((count + 1) * 4);
+    for _ in 0..=count {
+        bytes.extend_from_slice(&text("{}"));
+    }
+    let (mut ws, log) = capped(vec![Step::Bytes(bytes)], &budget);
+    for index in 0..count {
+        assert_eq!(
+            ws.recv_text(later()).unwrap().as_deref(),
+            Some("{}"),
+            "{index}"
+        );
+    }
+    assert_eq!(charged(&budget), (4 * 300_000, 300_000));
+    assert_eq!(budget.limited(), None);
+    assert_eq!(ws.recv_text(later()), Err(RECEIVE_LIMITED.to_string()));
+    assert_eq!(log.borrow().served, count * 4 + 2);
+    assert_eq!(
+        budget.limited(),
+        limited(Dimension::Messages, 300_001, 300_000)
+    );
+    let budget = raised(1);
+    budget.0.borrow_mut().messages = 1_170;
+    let (mut ws, log) = capped(
+        vec![Step::Bytes(text("a")), Step::Bytes(text("b"))],
+        &budget,
+    );
+    assert_eq!(ws.recv_text(later()).unwrap().as_deref(), Some("a"));
+    assert_eq!(charged(&budget).1, 1_171);
+    assert_eq!(budget.limited(), None);
+    assert_eq!(ws.recv_text(later()), Err(RECEIVE_LIMITED.to_string()));
+    assert_eq!(log.borrow().served, 3 + 2);
+    assert_eq!(
+        budget.limited(),
+        limited(Dimension::Messages, 1_172, 1_171)
+    );
+}
+
+#[test]
+fn every_budget_keeps_the_twelve_mebibyte_message_ceiling() {
+    let exact = RECEIVE_MESSAGE_LIMIT as usize;
+    for mib in [None, Some(13), Some(256), Some(RECEIVE_LIMIT_MAX_MIB)] {
+        let budget = mib.map_or_else(ReceiveBudget::default, raised);
+        let (mut ws, _) = capped(
+            vec![
+                Step::Bytes(header(true, 0x1, exact as u64)),
+                Step::Fill(exact, b'x'),
+            ],
+            &budget,
+        );
+        assert_eq!(
+            ws.recv_text(later()).unwrap().map(|text| text.len()),
+            Some(exact)
+        );
+        let (mut ws, log) = capped(
+            vec![
+                Step::Bytes(header(true, 0x1, exact as u64 + 1)),
+                Step::Fill(exact + 1, b'x'),
+            ],
+            &budget,
+        );
+        assert_eq!(ws.recv_text(later()), Err(RECEIVE_LIMITED.to_string()));
+        assert_eq!(log.borrow().served, 10);
+        assert_eq!(
+            budget.limited(),
+            limited(
+                Dimension::MessageSize,
+                RECEIVE_MESSAGE_LIMIT + 1,
+                RECEIVE_MESSAGE_LIMIT
+            )
+        );
+    }
+}
+
+#[test]
+fn an_old_and_a_fresh_socket_share_one_budget() {
+    let budget = raised(256);
+    budget.0.borrow_mut().bytes = 256 * MIB - 20;
+    budget.0.borrow_mut().messages = 299_997;
+    let (mut old, old_log) = capped(
+        vec![Step::Bytes(text("12345678")), Step::Bytes(text("x"))],
+        &budget,
+    );
+    let (mut fresh, fresh_log) = capped(
+        vec![Step::Bytes(text("12345678")), Step::Bytes(text("unread"))],
+        &budget,
+    );
+    assert_eq!(old.budget.limits(), fresh.budget.limits());
+    assert_eq!(old.recv_text(later()).unwrap().as_deref(), Some("12345678"));
+    assert_eq!(fresh.recv_text(later()).unwrap().as_deref(), Some("12345678"));
+    assert_eq!(charged(&budget), (256 * MIB, 299_999));
+    assert_eq!(budget.limited(), None);
+    assert_eq!(old.recv_text(later()), Err(RECEIVE_LIMITED.to_string()));
+    assert_eq!(old_log.borrow().served, 10 + 2);
+    assert_eq!(
+        budget.limited(),
+        limited(Dimension::Bytes, 256 * MIB + 3, 256 * MIB)
+    );
+    assert_eq!(fresh.recv_text(later()), Err(RECEIVE_LIMITED.to_string()));
+    assert_eq!(fresh_log.borrow().served, 10);
+    assert_eq!(fresh_log.borrow().shutdowns, 1);
+    let budget = ReceiveBudget::default();
+    let (mut old, _) = capped(vec![Step::Bytes(text("a"))], &budget);
+    let (mut fresh, _) = capped(vec![Step::Bytes(text("bc"))], &budget);
+    assert_eq!(old.recv_text(later()).unwrap().as_deref(), Some("a"));
+    assert_eq!(fresh.recv_text(later()).unwrap().as_deref(), Some("bc"));
+    assert_eq!(charged(&budget), (3 + 4, 2));
+    assert_eq!((old.budget.limits(), fresh.budget.limits()), (None, None));
 }

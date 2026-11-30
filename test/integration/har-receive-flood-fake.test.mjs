@@ -44,7 +44,7 @@ const path = (await import('node:path')).default;
 const { after, default: test } = await import('node:test');
 const { fakeCdp } = await import('./fake-cdp.mjs');
 const { harHolder } = await import('./har-support.mjs');
-const { BYTES_LIMIT, MESSAGES_LIMIT, receiveProxy, textFrame } = await import(
+const { OLD_BYTES_LIMIT, OLD_MESSAGES_LIMIT, receiveProxy, textFrame } = await import(
   './receive-proxy.mjs'
 );
 await import('./watchdog.mjs');
@@ -95,13 +95,25 @@ function sampler(pid) {
   };
 }
 
-async function flood(name, size, suffix) {
+async function flood(name, phases) {
   const home = await mkdtemp(path.join(tmpdir(), 'slicc-har-flood-'));
-  const backend = await fakeCdp();
+  const state = { recording: undefined };
+  const backend = await fakeCdp({
+    onCommand(message, emit) {
+      if (
+        message.method === 'Target.setAutoAttach' &&
+        message.params?.autoAttach &&
+        message.params?.filter?.some((item) => item.type === 'worker') &&
+        message.sessionId
+      )
+        state.recording = emit;
+    },
+  });
   assert.ok(backend.port < 9222 || backend.port > 9229, String(backend.port));
   allowed.add(backend.port);
   const proxy = await receiveProxy(backend.url);
-  backend.targets.push({ targetId: 'TAB', url: 'https://example.test/', loaderId: 'L' });
+  const tab = { targetId: 'TAB', url: 'https://example.test/', loaderId: 'L' };
+  backend.targets.push(tab);
   const file = path.join(home, 'flood.har');
   const held = harHolder(proxy.url, ['har-start', '--tab', 'TAB', file], home, { killMs: 540000 });
   const rss = sampler(held.child.pid);
@@ -109,29 +121,58 @@ async function flood(name, size, suffix) {
     await held.event('ready');
     const [connection] = proxy.connections;
     const setup = { bytes: connection.toHolder.bytes, messages: connection.toHolder.messages };
-    const frame = tick(size);
     const started = Date.now();
-    const sent = await proxy.flood(connection, frame, 400000);
-    await proxy.until(() => connection.closed || connection.holderEnded);
-    const latchedMs = Date.now() - started;
+    const sent = [];
+    for (const { size, count } of phases)
+      sent.push(await proxy.flood(connection, tick(size), count));
+    const url = 'https://example.test/api/after-flood';
+    state.recording('Network.requestWillBeSent', {
+      requestId: 'AFTER',
+      loaderId: 'L',
+      documentURL: tab.url,
+      type: 'Fetch',
+      timestamp: 1,
+      wallTime: 1700000000,
+      request: { url, method: 'GET', headers: {} },
+    });
+    state.recording('Network.responseReceived', {
+      requestId: 'AFTER',
+      timestamp: 1.1,
+      response: { url, status: 200, headers: {}, mimeType: 'text/plain' },
+    });
+    state.recording('Network.loadingFinished', {
+      requestId: 'AFTER',
+      timestamp: 1.2,
+      encodedDataLength: 13,
+    });
+    state.recording('Page.frameNavigated', {
+      frame: {
+        id: tab.targetId,
+        loaderId: tab.loaderId,
+        url: tab.url,
+        securityOrigin: 'https://example.test',
+      },
+    });
+    await held.event('checkpoint', (event) => event.entries === 1);
+    const checkpointMs = Date.now() - started;
     await rss.sample();
+    assert.equal(held.child.exitCode, null);
+    assert.ok(!connection.closed && !connection.holderEnded);
+    held.child.stdin.end();
     const ended = await held.ended;
-    const exitMs = Date.now() - started - latchedMs;
     rss.stop();
     const stopped = held.events().at(-1);
     console.log(
       [
         'HAR-RECEIVE-FLOOD',
         `case=${name}`,
-        `frameBytes=${frame.length}`,
-        `payloadBytes=${size}`,
+        `phases=${phases.map(({ size, count }) => `${count}x${size}`).join('+')}`,
         `setupBytes=${setup.bytes}`,
         `setupMessages=${setup.messages}`,
-        `floodFramesWritten=${sent}`,
+        `floodFramesWritten=${sent.join('+')}`,
         `forwardedBytes=${connection.toHolder.bytes}`,
         `forwardedMessages=${connection.toHolder.messages}`,
-        `elapsedToCloseMs=${latchedMs}`,
-        `closeToExitMs=${exitMs}`,
+        `elapsedToCheckpointMs=${checkpointMs}`,
         `holderRssPeakKiB=${rss.peak()}`,
         `rssMethod=${rss.method}`,
         `platform=${process.platform}`,
@@ -139,18 +180,27 @@ async function flood(name, size, suffix) {
         `exit=${ended.code}`,
       ].join(' ')
     );
+    assert.deepEqual(
+      sent,
+      phases.map(({ count }) => count)
+    );
     assert.equal(ended.code, 0, ended.stderr);
-    assert.equal(stopped.reason, 'receive-limit');
+    assert.equal(stopped.event, 'stopped');
+    assert.equal(stopped.reason, 'stdin');
+    assert.equal(stopped.entries, 1);
     assert.equal(stopped.error, undefined);
     assert.deepEqual(
       ended.stderr.split('\n').filter((line) => line.includes('receive limit')),
-      [
-        `har-start: the recording ended because the browser connection reached its receive limit ${suffix}`,
-      ]
+      []
+    );
+    const har = JSON.parse(await readFile(file, 'utf8'));
+    assert.deepEqual(
+      har.log.entries.map((entry) => entry.request.url),
+      [url]
     );
     assert.ok(rss.peak() > 0, 'the holder RSS was sampled');
     assert.ok(rss.peak() < CEILING_KIB, `holder RSS peak ${rss.peak()} KiB is above 2 GiB`);
-    return { connection, setup, frame };
+    return { connection, setup };
   } finally {
     rss.stop();
     held.child.kill('SIGKILL');
@@ -161,20 +211,13 @@ async function flood(name, size, suffix) {
   }
 }
 
-test('a flood of 1 KiB ID-less events ends the recording when the 128 MiB receive budget binds', {
+test('without --receive-limit-mib a recording passes the old 150,000 message and 128 MiB limits, still checkpoints and ends on stdin without a receive warning', {
   timeout: 600000,
 }, async () => {
-  const { connection, frame } = await flood('bytes-1KiB', 1024, '(128 MiB)');
-  assert.ok(connection.toHolder.bytes > BYTES_LIMIT);
-  assert.ok(connection.toHolder.messages < MESSAGES_LIMIT);
-  assert.equal(frame.length, 1028);
-});
-
-test('a flood of 399 B ID-less events ends the recording when the 150,000 message budget binds', {
-  timeout: 600000,
-}, async () => {
-  const { connection, frame } = await flood('messages-399B', 399, '(150,000 messages)');
-  assert.ok(connection.toHolder.messages > MESSAGES_LIMIT);
-  assert.ok(connection.toHolder.bytes < BYTES_LIMIT);
-  assert.equal(frame.length, 403);
+  const { connection } = await flood('no-limit', [
+    { size: 64, count: OLD_MESSAGES_LIMIT + 10000 },
+    { size: 4 * 1024 * 1024, count: 34 },
+  ]);
+  assert.ok(connection.toHolder.messages > OLD_MESSAGES_LIMIT + 10000);
+  assert.ok(connection.toHolder.bytes > OLD_BYTES_LIMIT + 8 * 1024 * 1024);
 });

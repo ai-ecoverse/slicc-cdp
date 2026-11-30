@@ -103,21 +103,19 @@ fn teardown_watch_transport_errors_remain_errors_in_the_completion() {
 }
 
 #[test]
-fn teardown_buffered_finishes_reach_disk_and_a_cap_in_catch_up_wins() {
+fn teardown_buffered_finishes_reach_disk_and_keep_the_stop_reason() {
     let root = scratch("buffered");
     let (mut cdp, peer) = capped_client(Vec::new());
     let mut holder = holding(&root.0, &cdp, false);
-    cdp.limit_requests(2);
     queue(&peer, &exchange("FINISHED"));
-    queue(&peer, &exchange("CAP")[..1]);
-    assert!(!cdp.request_limit_reached());
+    queue(&peer, &exchange("STARTED")[..1]);
     holder
         .end_until(
             &mut cdp,
             Ok("stop".into()),
             teardown_deadline(),
             |stopped| {
-                assert_eq!(stopped["reason"], "limit");
+                assert_eq!(stopped["reason"], "stop");
                 assert_eq!(stopped["entries"], 1);
                 assert!(stopped.get("teardown").is_none());
                 Ok(())
@@ -220,24 +218,19 @@ fn teardown_destruction_during_protected_detach_precedes_retry_and_refuses_a_new
 }
 
 #[test]
-fn teardown_starts_in_conclude_after_a_nested_read_observes_the_cap_or_target_destruction() {
-    for reason in ["limit", "closed"] {
+fn teardown_starts_in_conclude_after_a_nested_read_observes_target_destruction() {
+    {
+        let reason = "closed";
         let root = scratch(reason);
         let (mut cdp, peer) = capped_client(Vec::new());
         let mut holder = holding(&root.0, &cdp, false);
-        cdp.limit_requests(1);
-        let event = if reason == "closed" {
-            json!({"method":"Target.targetDestroyed","params":{"targetId":holder.target}})
-        } else {
-            exchange("CAP").remove(0)
-        };
+        let event = json!({"method":"Target.targetDestroyed","params":{"targetId":holder.target}});
         let mut reply = served(&event);
         reply.extend(served(&json!({"id":0,"result":{}})));
         peer.borrow_mut()
             .answers
             .push(("Target.setAutoAttach".into(), reply));
         cdp.har_auto_attach("S").unwrap();
-        assert_eq!(cdp.request_limit_reached(), reason == "limit");
         assert!(cdp
             .events()
             .iter()

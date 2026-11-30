@@ -13,8 +13,6 @@ mod document_verification;
 mod eval_early;
 #[path = "har_guard.rs"]
 mod har_guard;
-#[path = "request_limit.rs"]
-mod request_limit;
 #[path = "page_scope.rs"]
 mod page_scope;
 #[path = "document_order.rs"]
@@ -226,7 +224,6 @@ pub struct Cdp {
     route_attested: bool,
     eval_early: eval_early::Early,
     har: har_guard::Har,
-    request_limit: Option<std::rc::Rc<std::cell::RefCell<request_limit::RequestLimit>>>,
     receive_budget: Option<crate::net::ReceiveBudget>,
     waiting_calls: BTreeSet<i64>,
     call_replies: BTreeMap<i64, Value>,
@@ -467,7 +464,6 @@ impl Cdp {
             route_attested: false,
             eval_early: eval_early::Early::default(),
             har: har_guard::Har::default(),
-            request_limit: None,
             receive_budget: None,
             waiting_calls: BTreeSet::new(),
             call_replies: BTreeMap::new(),
@@ -6726,7 +6722,6 @@ impl Cdp {
             }
             return;
         }
-        self.observe_request_limit(&value);
         self.observe_renderer_crash(&value);
         if self.away_event(&value) { return }
         self.observe_dialog(&value);

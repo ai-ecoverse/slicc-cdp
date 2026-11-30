@@ -144,7 +144,10 @@ fn run_picked(invocation: &Invocation, env_url: Option<&str>, picked: &mut Picke
         }
         None => return Output::err(resolve::not_found("playwright-cli", &resolved.trail)),
     };
-    let budget = matches!(command, "har-start" | "record").then(crate::net::ReceiveBudget::default);
+    let budget = match matches!(command, "har-start" | "record").then(|| crate::har::receive_limits(invocation)).transpose() {
+        Ok(limits) => limits.map(|limits| limits.map_or_else(crate::net::ReceiveBudget::default, crate::net::ReceiveBudget::new)),
+        Err(message) => return Output::err(message),
+    };
     let open = |start: connect::Start| match &budget {
         Some(budget) => cdp::open_dialed_with(start, runtime.as_deref(), budget.clone()),
         None => cdp::open_dialed(start, runtime.as_deref()),
