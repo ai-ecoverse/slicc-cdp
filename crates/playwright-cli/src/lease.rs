@@ -1,3 +1,7 @@
+#[cfg(test)]
+mod corpus_test;
+#[cfg(test)]
+mod pilot_test;
 mod transport;
 
 use crate::args::Output;
@@ -5,7 +9,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use url::Url;
 
-pub(super) const HELP: &str = "playwright-cli lease request --allow <https-origin> --for <duration> [--reason <text>]\nplaywright-cli lease request --from <lease> --add <exact-https-url> [--reason <text>]\nplaywright-cli --lease <handle> goto <https-url> | snapshot | click <ref> | fill <ref> <value>\nRequires a job-scoped lease adapter. No CDP discovery or automatic retry.\n";
+pub(super) const HELP: &str = "playwright-cli lease request --allow <https-origin|exact-https-url> --for <duration> [--reason <text>]\nplaywright-cli lease request --from <lease> --add <exact-https-url> [--reason <text>]\nplaywright-cli --lease <handle> goto <https-url> | snapshot | click <ref> | fill <ref> <value>\nAn initial exact URL has a lowercase multi-label DNS host, a path of unreserved characters, / and %20, no query or fragment, and at most 2048 bytes.\nRequires a job-scoped lease adapter. No CDP discovery or automatic retry.\n";
 
 pub(super) fn dispatch(argv: &[String]) -> Option<Output> {
     let marked = argv
@@ -47,7 +51,7 @@ pub(super) fn unsupported() -> Output {
 enum Error {
     Arguments,
     Unsupported,
-    InitialScope,
+    Pilot,
     Unavailable,
     UnknownOutcome,
     InvalidReply,
@@ -66,7 +70,7 @@ impl Error {
         let (reason, message) = match self {
             Self::Arguments => ("E_ARGUMENT", "Invalid lease arguments. Run playwright-cli lease --help for usage."),
             Self::Unsupported => ("E_UNSUPPORTED", "This command or option is unavailable on a lease. No browser fallback."),
-            Self::InitialScope => ("E_UNSUPPORTED", "Initial requests support one bare HTTPS origin without a slash. Exact URLs and path prefixes cannot be widened to an origin."),
+            Self::Pilot => ("E_UNSUPPORTED", "URL not supported in this pilot. An initial exact URL needs a lowercase multi-label DNS host of at most 253 bytes without a trailing dot, wildcard, IP address or localhost, an optional non-default port, a path of unreserved characters, / and %20 only, without empty interior, . or .. segments (the root and a terminal slash work), no query or fragment, and at most 2048 bytes. It is never widened to an origin."),
             Self::Unavailable => ("E_UNAVAILABLE", "No job-scoped lease adapter is available."),
             Self::UnknownOutcome => ("E_OUTCOME_UNKNOWN", "No valid acknowledgement. The action may have taken effect; do not automatically retry."),
             Self::InvalidReply => ("E_PROTOCOL", "Invalid response from the job lease adapter."),
@@ -119,6 +123,10 @@ fn identifier(value: &str) -> bool {
 }
 
 fn https_url(raw: &str) -> Result<Url, Error> {
+    screened(raw, b"")
+}
+
+fn screened(raw: &str, extra: &[u8]) -> Result<Url, Error> {
     if raw.len() > 4096
         || !raw.is_ascii()
         || raw.match_indices('%').any(|(i, _)| {
@@ -139,7 +147,7 @@ fn https_url(raw: &str) -> Result<Url, Error> {
         || url.password().is_some()
         || !host
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'[' | b']' | b':'))
+            .all(|b| b.is_ascii_alphanumeric() || b".-[]:".contains(&b) || extra.contains(&b))
         || (raw != url.as_str() && raw != url.origin().ascii_serialization())
     {
         return Err(Error::Arguments);
@@ -149,6 +157,69 @@ fn https_url(raw: &str) -> Result<Url, Error> {
         return Err(Error::Protected);
     }
     Ok(url)
+}
+
+fn label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    if !(1..=63).contains(&bytes.len())
+        || bytes[0] == b'-'
+        || bytes[bytes.len() - 1] == b'-'
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    {
+        return false;
+    }
+    if !label.starts_with("xn--") {
+        return true;
+    }
+    let unicode = url::quirks::domain_to_unicode(label);
+    !unicode.is_ascii()
+        && !unicode.contains('\u{fffd}')
+        && url::quirks::domain_to_ascii(&unicode) == label
+}
+
+fn pilot(raw: &str, url: &Url) -> Result<(), Error> {
+    let rest = raw.strip_prefix("https://").ok_or(Error::Pilot)?;
+    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let path = &tail[..tail.find(['?', '#']).unwrap_or(tail.len())];
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    let name = host.strip_suffix('.').unwrap_or(host);
+    let labels: Vec<&str> = name.split('.').collect();
+    let segments: Vec<&str> = path
+        .strip_prefix('/')
+        .ok_or(Error::Pilot)?
+        .split('/')
+        .collect();
+    if raw.len() > 2048
+        || raw.contains(['?', '#'])
+        || authority.contains(['@', '['])
+        || !matches!(url.host(), Some(url::Host::Domain(_)))
+        || host.len() > 253
+        || name != host
+        || labels.len() < 2
+        || !labels.iter().all(|l| label(l))
+        || labels[labels.len() - 1] == "localhost"
+        || port.is_some_and(|p| {
+            p == "443" || (p.len() > 1 && p.starts_with('0')) || p.parse::<u16>().is_err()
+        })
+        || segments[..segments.len() - 1].iter().any(|s| s.is_empty())
+        || segments.iter().any(|s| *s == "." || *s == "..")
+        || !path.split("%20").all(|part| {
+            part.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~/".contains(&b))
+        })
+    {
+        return Err(Error::Pilot);
+    }
+    Ok(())
+}
+
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 fn duration(raw: &str) -> Option<u32> {
@@ -266,15 +337,26 @@ impl Call {
             json!({"lease":id,"allow":[{"kind":"exact","url":url.as_str()}]})
         } else {
             let raw = fields.remove("--allow").ok_or(Error::Arguments)?;
-            let origin = https_url(raw)?.origin().ascii_serialization();
-            if raw != origin {
-                return Err(Error::InitialScope);
-            }
+            let url = match https_url(raw) {
+                Err(Error::Arguments)
+                    if screened(raw, b"*").is_ok_and(|url| raw == url.as_str()) =>
+                {
+                    return Err(Error::Pilot)
+                }
+                url => url?,
+            };
+            let origin = url.origin().ascii_serialization();
+            let rule = if raw == origin {
+                json!({"kind":"origin","url":origin})
+            } else {
+                pilot(raw, &url)?;
+                json!({"kind":"exact","url":url.as_str()})
+            };
             let ttl = fields
                 .remove("--for")
                 .and_then(duration)
                 .ok_or(Error::Arguments)?;
-            json!({"allow":[{"kind":"origin","url":origin}],"ttlSeconds":ttl})
+            json!({"allow":[rule],"ttlSeconds":ttl})
         };
         if let Some(reason) = fields.remove("--reason") {
             if reason.is_empty() || reason.len() > 512 || reason.chars().any(char::is_control) {
@@ -295,14 +377,24 @@ impl Call {
         matches!(self.params["op"].as_str(), Some("click" | "fill" | "goto"))
     }
 
+    fn wire(&self) -> String {
+        json!({"id":1,"method":self.method,"params":self.params}).to_string()
+    }
+
     fn run(&self) -> Result<Output, Error> {
+        self.run_with(&mut transport::exchange)
+    }
+
+    fn run_with(
+        &self,
+        exchange: &mut dyn FnMut(&str, Error) -> Result<Vec<u8>, Error>,
+    ) -> Result<Output, Error> {
         let uncertain = if self.mutating() {
             Error::UnknownOutcome
         } else {
             Error::InvalidReply
         };
-        let wire = json!({"id":1,"method":self.method,"params":self.params}).to_string();
-        let reply = transport::exchange(&wire, uncertain)?;
+        let reply = exchange(&self.wire(), uncertain)?;
         let reply: Value = serde_json::from_slice(&reply).map_err(|_| uncertain)?;
         if reply["id"].as_u64() != Some(1)
             || reply.get("sessionId").is_some()
@@ -332,6 +424,10 @@ impl Call {
             }
             return Ok(Output::ok("OK\n"));
         }
+        self.pending(result).map(Output::ok)
+    }
+
+    fn pending(&self, result: &Value) -> Result<String, Error> {
         let id = |key: &str| {
             result[key]
                 .as_str()
@@ -350,9 +446,8 @@ impl Call {
                         && b"AEIMQUYcgkosw048".contains(&jkt.as_bytes()[42])
                 })
                 .ok_or(Error::InvalidReply)?;
-            let origin = self.params["allow"][0]["url"]
-                .as_str()
-                .ok_or(Error::Arguments)?;
+            let rule = &self.params["allow"][0];
+            let scope = rule["url"].as_str().ok_or(Error::Arguments)?;
             let seconds = self.params["ttlSeconds"].as_u64().ok_or(Error::Arguments)?;
             let ttl = if seconds % 3600 == 0 {
                 format!("{}h", seconds / 3600)
@@ -361,13 +456,17 @@ impl Call {
             } else {
                 format!("{seconds}s")
             };
-            let scope = if origin.contains('[') {
-                format!("'{origin}'")
-            } else {
-                origin.to_string()
+            let scope = match rule["kind"].as_str() {
+                Some("exact") => {
+                    text.push_str(&format!("Scope: exact document, {scope}\nThis client does not verify which document is read.\n"));
+                    quoted(scope)
+                }
+                Some("origin") if scope.contains('[') => format!("'{scope}'"),
+                Some("origin") => scope.to_string(),
+                _ => return Err(Error::Arguments),
             };
             text.push_str(&format!("Copy this line into the owner's terminal to review, not grant:\nslicc lease review --to jkt:{jkt} --allow {scope} --for {ttl}\n"));
         }
-        Ok(Output::ok(text))
+        Ok(text)
     }
 }
