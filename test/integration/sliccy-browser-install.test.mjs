@@ -29,11 +29,12 @@ after(() => rm(scratch, { recursive: true, force: true }));
 async function pack(spec, name) {
   const dir = path.join(scratch, name);
   await mkdir(dir);
-  const [{ filename }] = JSON.parse(
+  const packed = JSON.parse(
     execFileSync('npm', ['pack', spec, '--pack-destination', dir, '--json', '--silent'], {
       encoding: 'utf8',
     })
   );
+  const [{ filename }] = Array.isArray(packed) ? packed : Object.values(packed).flat();
   const tarball = path.join(dir, filename);
   execFileSync('tar', ['xzf', tarball, '-C', dir]);
   return { tarball, dir };
