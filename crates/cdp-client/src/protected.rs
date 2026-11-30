@@ -17,6 +17,7 @@ pub struct Protected {
     extra_hosts: Vec<String>,
     kept: Vec<String>,
     credential: Vec<String>,
+    credential_unopened: Vec<String>,
     credential_refusal: String,
 }
 
@@ -95,11 +96,29 @@ impl Protected {
             extra,
             extra_hosts,
             kept: Vec::new(),
-            credential: credential_hosts(&credential.origins),
+            credential: Vec::new(),
+            credential_unopened: Vec::new(),
             credential_refusal: credential.refusal.clone(),
         };
+        guard.set_credential(credential_hosts(&credential.origins));
         guard.kept = kept.into_iter().filter(|origin| guard.url(origin)).collect();
         guard
+    }
+
+    fn set_credential(&mut self, hosts: Vec<String>) {
+        self.credential_unopened = hosts.iter().filter(|host| !self.opening_host(host)).cloned().collect();
+        self.credential = hosts;
+    }
+
+    fn opening_host(&self, host: &str) -> bool {
+        canonical_cookie_domain(host).as_deref() == Some(host) && !self.protected_overlap(host)
+    }
+
+    fn protected_overlap(&self, host: &str) -> bool {
+        self.url(&format!("https://{host}/"))
+            || self.url(&format!("http://{host}/"))
+            || self.protected_cookie_domain(host)
+            || self.rules.domains.iter().chain(self.rules.hosts.iter()).chain(self.extra_hosts.iter()).any(|name| under(host, name) || under(name, host))
     }
 
     pub fn kept_origin(&self, text: &str) -> bool {
@@ -116,7 +135,7 @@ impl Protected {
     }
 
     pub fn with_credential_origins(mut self, origins: &[&str], refusal: &str) -> Self {
-        self.credential = credential_hosts(&origins.iter().map(|origin| origin.to_string()).collect::<Vec<_>>());
+        self.set_credential(credential_hosts(&origins.iter().map(|origin| origin.to_string()).collect::<Vec<_>>()));
         self.credential_refusal = refusal.to_string();
         self
     }
@@ -129,28 +148,46 @@ impl Protected {
         self.unwrap(parse(text)).is_some_and(|url| matches!(url.scheme(), "http" | "https") && self.credential.contains(&credential_host_of(&url)))
     }
 
+    pub fn credential_read_url(&self, text: &str) -> bool {
+        self.unwrap(parse(text)).is_some_and(|url| matches!(url.scheme(), "http" | "https") && self.credential_unopened.contains(&credential_host_of(&url)))
+    }
+
     fn covers_credential(&self, domain: &str) -> bool {
-        !domain.is_empty() && self.credential.iter().any(|host| under(host, domain))
+        covers(&self.credential, domain)
     }
 
     pub fn credential_cookie_domain(&self, domain: &str) -> bool {
-        let domain = domain.to_ascii_lowercase();
-        let domain = domain.strip_prefix('.').unwrap_or(&domain);
-        self.covers_credential(domain.trim_end_matches('.'))
+        covers(&self.credential, &bare_cookie_domain(domain))
+    }
+
+    pub fn credential_read_cookie_domain(&self, domain: &str) -> bool {
+        covers(&self.credential_unopened, &bare_cookie_domain(domain))
     }
 
     pub fn credential_site(&self, text: &str) -> bool {
         parse(text).is_some_and(|url| self.covers_credential(&credential_host_of(&url)))
     }
 
+    pub fn credential_read_site(&self, text: &str) -> bool {
+        parse(text).is_some_and(|url| covers(&self.credential_unopened, &credential_host_of(&url)))
+    }
+
     pub fn credential_cookie_url(&self, text: &str) -> bool {
+        self.cookie_url_covered(text, &self.credential)
+    }
+
+    pub fn credential_read_cookie_url(&self, text: &str) -> bool {
+        self.cookie_url_covered(text, &self.credential_unopened)
+    }
+
+    fn cookie_url_covered(&self, text: &str, hosts: &[String]) -> bool {
         let Some(url) = self.unwrap(parse(text)) else { return false };
         let host = credential_host_of(&url);
         if !matches!(url.host(), Some(url::Host::Domain(_))) {
             return false;
         }
         let labels: Vec<&str> = host.split('.').collect();
-        (0..labels.len().saturating_sub(1)).any(|at| self.covers_credential(&labels[at..].join(".")))
+        (0..labels.len().saturating_sub(1)).any(|at| covers(hosts, &labels[at..].join(".")))
     }
 
     pub fn credential_storage_key(&self, key: &str) -> bool {
@@ -317,11 +354,15 @@ impl Protected {
         self.target(text, previous, opener)
     }
 
-    pub fn cookie_domain(&self, domain: &str) -> bool {
+    pub fn cookie_write_domain(&self, domain: &str) -> bool {
         self.protected_cookie_domain(domain) || self.credential_cookie_domain(domain)
     }
 
-    fn protected_cookie_domain(&self, domain: &str) -> bool {
+    pub fn cookie_read_domain(&self, domain: &str) -> bool {
+        self.protected_cookie_domain(domain) || self.credential_read_cookie_domain(domain)
+    }
+
+    pub fn protected_cookie_domain(&self, domain: &str) -> bool {
         let mut domain = domain.to_ascii_lowercase();
         if let Some(rest) = domain.strip_prefix('.') {
             domain = rest.to_string();
@@ -343,11 +384,23 @@ impl Protected {
             .any(|host| under(host, &domain))
     }
 
-    pub fn cookie_scope(&self, domain: &str) -> bool {
-        canonical_cookie_domain(domain).is_none_or(|host| self.cookie_domain(&host))
+    pub fn cookie_write_scope(&self, domain: &str) -> bool {
+        canonical_cookie_domain(domain).is_none_or(|host| self.cookie_write_domain(&host))
     }
 
-    pub fn cookie_url(&self, text: &str) -> bool {
+    pub fn cookie_read_scope(&self, domain: &str) -> bool {
+        canonical_cookie_domain(domain).is_none_or(|host| self.cookie_read_domain(&host))
+    }
+
+    pub fn cookie_write_url(&self, text: &str) -> bool {
+        self.cookie_url_guarded(text, &self.credential)
+    }
+
+    pub fn cookie_read_url(&self, text: &str) -> bool {
+        self.cookie_url_guarded(text, &self.credential_unopened)
+    }
+
+    fn cookie_url_guarded(&self, text: &str, credential: &[String]) -> bool {
         let Some(url) = self.unwrap(parse(text)) else {
             return true;
         };
@@ -356,13 +409,13 @@ impl Protected {
             return true;
         }
         if !matches!(url.host(), Some(url::Host::Domain(_))) {
-            return self.cookie_domain(&host);
+            return self.protected_cookie_domain(&host) || covers(credential, &bare_cookie_domain(&host));
         }
         let labels: Vec<&str> = host.split('.').collect();
         (0..labels.len()).any(|at| {
             let suffix = labels[at..].join(".");
             canonical_cookie_domain(&suffix).is_none_or(|name| self.protected_cookie_domain(&name))
-                || at + 1 < labels.len() && self.credential_cookie_domain(&suffix)
+                || at + 1 < labels.len() && covers(credential, &bare_cookie_domain(&suffix))
         })
     }
 
@@ -597,6 +650,15 @@ fn origin_of(url: &Url) -> Option<String> {
 
 fn under(host: &str, domain: &str) -> bool {
     host == domain || host.ends_with(&format!(".{domain}"))
+}
+
+fn bare_cookie_domain(domain: &str) -> String {
+    let domain = domain.to_ascii_lowercase();
+    domain.strip_prefix('.').unwrap_or(&domain).trim_end_matches('.').to_string()
+}
+
+fn covers(hosts: &[String], domain: &str) -> bool {
+    !domain.is_empty() && hosts.iter().any(|host| under(host, domain))
 }
 
 #[cfg(test)]
@@ -835,11 +897,9 @@ mod tests {
         let guard = guard();
         let all = vectors();
         for vector in all.cookie_domains {
-            assert_eq!(
-                guard.cookie_domain(&vector.domain),
-                vector.protected,
-                "{vector:?}"
-            );
+            assert_eq!(guard.protected_cookie_domain(&vector.domain), vector.protected, "{vector:?}");
+            assert_eq!(guard.cookie_read_domain(&vector.domain), vector.protected, "{vector:?}");
+            assert_eq!(guard.cookie_write_domain(&vector.domain), vector.protected, "{vector:?}");
         }
         for vector in all.storage_keys {
             assert_eq!(
@@ -977,11 +1037,12 @@ mod tests {
         assert!(!guard.storage_key("https://example.test/^0https://adobe.com"));
         for domain in [".adobelogin.com", "adobelogin.com", "ims-na1.adobelogin.com", ".ims-na1.adobelogin.com", "IMS-NA1-STG1.ADOBELOGIN.COM."] {
             assert!(guard.credential_cookie_domain(domain), "{domain}");
-            assert!(guard.cookie_domain(domain) && guard.cookie_scope(domain), "{domain}");
+            assert!(guard.cookie_write_domain(domain) && guard.cookie_write_scope(domain), "{domain}");
+            assert!(!guard.credential_read_cookie_domain(domain) && !guard.cookie_read_domain(domain) && !guard.cookie_read_scope(domain), "{domain}");
         }
         for domain in ["x.ims-na1.adobelogin.com", "evil-adobelogin.com", "adobelogin.com.evil.test", "example.test", ".adobe.com", "adobe.com", "auth.services.adobe.com", ".adobeid-na1.services.adobe.com", "www.adobe.com", "notadobe.com", "", "."] {
             assert!(!guard.credential_cookie_domain(domain), "{domain}");
-            assert!(!guard.cookie_domain(domain), "{domain}");
+            assert!(!guard.cookie_write_domain(domain) && !guard.cookie_read_domain(domain), "{domain}");
         }
         assert!(guard.credential_site("https://adobelogin.com"));
         assert!(guard.credential_site("https://ims-na1.adobelogin.com"));
@@ -989,14 +1050,16 @@ mod tests {
         assert!(!guard.credential_site("https://example.test"));
         assert!(!guard.credential_site("https://evil-adobelogin.com"));
         for url in ["https://auth.adobelogin.com/", "https://x.ims-na1.adobelogin.com/", "https://ims-na1.adobelogin.com/", "https://adobelogin.com/"] {
-            assert!(guard.credential_cookie_url(url) && guard.cookie_url(url), "{url}");
+            assert!(guard.credential_cookie_url(url) && guard.cookie_write_url(url), "{url}");
+            assert!(!guard.credential_read_cookie_url(url) && !guard.cookie_read_url(url), "{url}");
         }
         for url in ["https://example.com/", "https://shop.example.test/", "https://evil-adobelogin.com/", "https://adobelogin.com.evil.test/", "https://www.adobe.com/", "https://auth.services.adobe.com/", "https://127.0.0.1/"] {
             assert!(!guard.credential_cookie_url(url), "{url}");
-            assert!(!guard.cookie_url(url), "{url}");
+            assert!(!guard.cookie_write_url(url) && !guard.cookie_read_url(url), "{url}");
         }
-        assert!(guard.cookie_scope("com"));
-        assert!(!guard.cookie_url("https://www.example.com/"));
+        assert!(guard.cookie_write_scope("com") && !guard.cookie_read_scope("com"));
+        assert!(guard.cookie_write_scope("ai") && guard.cookie_read_scope("ai"));
+        assert!(!guard.cookie_write_url("https://www.example.com/") && !guard.cookie_read_url("https://www.example.com/"));
         for url in ["https://ims-na1.adobelogin.com/ims/authorize", "https://ims-na1-stg1.adobelogin.com/", "https://auth.services.adobe.com/", "https://adobeid-na1.services.adobe.com/"] {
             assert!(!guard.url(url) && !guard.url_read_only(url) && !guard.unparseable(url), "{url}");
             assert!(!guard.target(url, false, Opener::None), "{url}");
@@ -1007,6 +1070,37 @@ mod tests {
         assert_eq!(custom.credential_refusal(), "custom refusal");
         assert!(custom.credential_url("https://idp.example.test/"));
         assert!(!custom.credential_url("https://ims-na1.adobelogin.com/"));
+    }
+
+    #[test]
+    fn opening_set_is_the_signin_list_minus_protected_overlap_and_unparseable_hosts() {
+        let listing = [
+            "https://ims-na1.adobelogin.com", "https://ims-na1-stg1.adobelogin.com", "https://seven.sliccy.ai", "https://vault.sliccy.ai",
+            "https://bios.sliccy.ai", "https://x.seven.sliccy.ai", "https://sliccy.ai", "https://ai", "https://localhost", "https://127.0.0.1",
+            "https://bad_host.unlisted.test", "not a url",
+        ];
+        for guard in [Protected::new(&["https://localhost"]).with_credential_origins(&listing, "r"), Protected::with_rules(slicc_browsers::catalog().protected_origins, &["https://localhost"]).with_credential_origins(&listing, "r")] {
+            let opened: Vec<&String> = guard.credential.iter().filter(|host| !guard.credential_unopened.contains(host)).collect();
+            assert_eq!(opened, ["ims-na1.adobelogin.com", "ims-na1-stg1.adobelogin.com", "127.0.0.1"]);
+            assert_eq!(guard.credential.len(), 11);
+            for host in &guard.credential {
+                assert!(guard.credential_url(&format!("https://{host}/")), "{host}");
+            }
+            for host in ["seven.sliccy.ai", "vault.sliccy.ai", "bios.sliccy.ai", "x.seven.sliccy.ai", "sliccy.ai", "ai", "localhost", "bad_host.unlisted.test"] {
+                assert!(guard.credential_unopened.iter().any(|item| item == host), "{host}");
+                assert!(guard.credential_read_url(&format!("https://{host}/")), "{host}");
+                assert!(guard.cookie_read_scope(host) && guard.cookie_write_scope(host), "{host}");
+            }
+            assert!(guard.cookie_read_scope("unlisted.test") && guard.cookie_read_scope(".unlisted.test"));
+            assert!(!guard.cookie_read_scope("other.unlisted.test"));
+            for domain in [".adobelogin.com", "ims-na1.adobelogin.com", "ims-na1-stg1.adobelogin.com"] {
+                assert!(!guard.cookie_read_scope(domain) && guard.cookie_write_scope(domain), "{domain}");
+            }
+        }
+        let catalog = Protected::default();
+        let opened: Vec<&String> = catalog.credential.iter().filter(|host| !catalog.credential_unopened.contains(host)).collect();
+        assert_eq!(opened, catalog.credential.iter().collect::<Vec<_>>());
+        assert!(!catalog.credential.is_empty());
     }
 
     #[test]

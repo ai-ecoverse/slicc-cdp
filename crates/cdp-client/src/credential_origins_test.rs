@@ -46,7 +46,7 @@ fn jar_backend() -> Cdp {
 }
 
 #[test]
-fn credential_cookie_readers_drop_idp_cookies_on_every_route_and_keep_ordinary_ones() {
+fn credential_cookie_readers_return_idp_cookies_on_every_route_like_ordinary_ones() {
     for (method, params) in [
         ("Network.getAllCookies", json!({})),
         ("Network.getCookies", json!({})),
@@ -57,10 +57,8 @@ fn credential_cookie_readers_drop_idp_cookies_on_every_route_and_keep_ordinary_o
         let mut cdp = jar_backend();
         let result = cdp.call(method, params.clone(), Some("S")).unwrap();
         let text = result.to_string();
-        for secret in ["IDP_HOST_SECRET", "IDP_DOTTED_SECRET", "IDP_PARENT_SECRET", "IDP_STAGE_SECRET", "IDP_PARTITION_SECRET"] {
-            assert!(!text.contains(secret), "{method} {params} leaked {secret}: {text}");
-        }
-        for kept in ["SUBHOST_KEPT", "LOOKALIKE_KEPT", "SUFFIX_KEPT", "ORDINARY_KEPT", "PARTITION_KEPT", "ADOBE_AUTH_KEPT", "ADOBE_ID_KEPT", "ADOBE_PARENT_KEPT"] {
+        assert_eq!(result["cookies"], credential_jar(), "{method} {params}");
+        for kept in ["IDP_HOST_SECRET", "IDP_DOTTED_SECRET", "IDP_PARENT_SECRET", "IDP_STAGE_SECRET", "IDP_PARTITION_SECRET", "SUBHOST_KEPT", "LOOKALIKE_KEPT", "SUFFIX_KEPT", "ORDINARY_KEPT", "PARTITION_KEPT", "ADOBE_AUTH_KEPT", "ADOBE_ID_KEPT", "ADOBE_PARENT_KEPT"] {
             assert!(text.contains(kept), "{method} {params} dropped {kept}: {text}");
         }
     }
@@ -130,10 +128,7 @@ fn page_get_cookies_forwards_unchanged_and_preserves_unsupported_method_errors()
         .call("Page.getCookies", params.clone(), Some("S"))
         .unwrap();
     let text = result.to_string();
-    for secret in ["IDP_HOST_SECRET", "IDP_DOTTED_SECRET", "IDP_PARENT_SECRET", "IDP_STAGE_SECRET", "IDP_PARTITION_SECRET"] {
-        assert!(!text.contains(secret), "supported Page.getCookies leaked {secret}: {text}");
-    }
-    for kept in ["ORDINARY_KEPT", "ADOBE_PARENT_KEPT"] {
+    for kept in ["IDP_HOST_SECRET", "IDP_DOTTED_SECRET", "IDP_PARENT_SECRET", "IDP_STAGE_SECRET", "IDP_PARTITION_SECRET", "ORDINARY_KEPT", "ADOBE_PARENT_KEPT"] {
         assert!(text.contains(kept), "supported Page.getCookies dropped {kept}: {text}");
     }
     let wire = sent.borrow().clone();
@@ -187,7 +182,7 @@ fn idp_request(id: &str, url: &str) -> Value {
 }
 
 #[test]
-fn credential_request_and_response_cookie_headers_are_stripped_from_events() {
+fn credential_request_and_response_cookie_headers_are_delivered_in_events() {
     for url in [format!("{IDP}/ims/check"), "http://ims-na1-stg1.adobelogin.com:8080/x".to_string(), "https://auth.adobelogin.com/x".to_string(), "https://x.ims-na1.adobelogin.com/x".to_string(), "wss://ims-na1.adobelogin.com/socket".to_string()] {
         let mut cdp = Cdp::from_transport(Box::new(OrdinaryReviewTransport { inbox: VecDeque::new() }));
         cdp.absorb(idp_request("R", &url));
@@ -204,8 +199,11 @@ fn credential_request_and_response_cookie_headers_are_stripped_from_events() {
         cdp.absorb(json!({"method":"Network.webSocketWillSendHandshakeRequest","sessionId":"S","params":{"requestId":"R","request":{"headers":{"Cookie":"sid=IDP_SOCKET_SECRET"}}}}));
         cdp.absorb(json!({"method":"Network.loadingFinished","sessionId":"S","params":{"requestId":"R","timestamp":1.0}}));
         let text = serde_json::to_string(cdp.events()).unwrap();
-        assert!(!text.contains("_SECRET"), "{url}: {text}");
-        for method in ["Network.requestWillBeSent", "Network.requestWillBeSentExtraInfo", "Network.responseReceived", "Network.responseReceivedExtraInfo", "Network.loadingFinished"] {
+        for value in ["IDP_REQUEST_SECRET", "IDP_EXTRA_SECRET", "IDP_ASSOCIATED_SECRET", "IDP_RESPONSE_SECRET", "IDP_TEXT_SECRET", "IDP_REQUEST_HEADERS_SECRET", "IDP_REQUEST_TEXT_SECRET", "IDP_EXTRA_RESPONSE_SECRET", "IDP_EXTRA_TEXT_SECRET", "IDP_BLOCKED_SECRET", "IDP_EXEMPT_SECRET", "IDP_SOCKET_SECRET"] {
+            assert!(text.contains(value), "{url} {value}: {text}");
+        }
+        assert!(!text.contains("[redacted]"), "{url}: {text}");
+        for method in ["Network.requestWillBeSent", "Network.requestWillBeSentExtraInfo", "Network.responseReceived", "Network.responseReceivedExtraInfo", "Network.webSocketWillSendHandshakeRequest", "Network.loadingFinished"] {
             assert_eq!(cdp.events().iter().filter(|event| event["method"] == method).count(), 1, "{url} {method}: {text}");
         }
         assert!(text.contains("\"X-Control\":\"kept\""), "{text}");
@@ -214,7 +212,7 @@ fn credential_request_and_response_cookie_headers_are_stripped_from_events() {
 }
 
 #[test]
-fn credential_redirect_hops_and_fetch_pauses_lose_their_cookie_headers() {
+fn credential_redirect_hops_and_fetch_pauses_keep_their_cookie_headers() {
     let mut cdp = Cdp::from_transport(Box::new(OrdinaryReviewTransport { inbox: VecDeque::new() }));
     cdp.absorb(json!({"method":"Network.requestWillBeSent","sessionId":"S","params":{"requestId":"R","type":"Document","documentURL":"https://example.test/callback",
         "request":{"url":"https://example.test/callback","method":"GET","headers":{}},
@@ -222,11 +220,11 @@ fn credential_redirect_hops_and_fetch_pauses_lose_their_cookie_headers() {
     cdp.absorb(json!({"method":"Fetch.requestPaused","sessionId":"S","params":{"requestId":"P","resourceType":"XHR","request":{"url":format!("{IDP}/ims/check"),"method":"GET","headers":{"Cookie":"sid=IDP_PAUSED_SECRET","Accept":"*/*"}},
         "responseStatusCode":200,"responseHeaders":[{"name":"Set-Cookie","value":"sid=IDP_PAUSED_RESPONSE_SECRET"},{"name":"Content-Type","value":"text/plain"}]}}));
     let text = serde_json::to_string(cdp.events()).unwrap();
-    assert!(!text.contains("_SECRET") && text.contains("Location"), "{text}");
+    assert!(text.contains("IDP_REDIRECT_SECRET") && text.contains("Location"), "{text}");
     let paused = cdp.next_paused(Some("S"), Duration::ZERO).unwrap().expect("the IdP request stays drivable");
     assert_eq!(paused.url, format!("{IDP}/ims/check"));
-    assert_eq!(paused.headers, vec![("Accept".to_string(), "*/*".to_string())]);
-    assert_eq!(paused.response_headers, Some(vec![("Content-Type".to_string(), "text/plain".to_string())]));
+    assert_eq!(paused.headers, vec![("Accept".to_string(), "*/*".to_string()), ("Cookie".to_string(), "sid=IDP_PAUSED_SECRET".to_string())]);
+    assert_eq!(paused.response_headers, Some(vec![("Set-Cookie".to_string(), "sid=IDP_PAUSED_RESPONSE_SECRET".to_string()), ("Content-Type".to_string(), "text/plain".to_string())]));
     cdp.absorb(json!({"method":"Fetch.requestPaused","sessionId":"S","params":{"requestId":"Q","resourceType":"XHR","request":{"url":"https://shop.example.test/api","method":"GET","headers":{"Accept":"*/*"}},
         "responseStatusCode":200,"responseHeaders":[{"name":"Set-Cookie","value":"sid=ORDINARY_PAUSED_KEPT"}]}}));
     let paused = cdp.next_paused(Some("S"), Duration::ZERO).unwrap().unwrap();
@@ -251,14 +249,15 @@ fn credential_redirect_hops_and_fetch_pauses_lose_their_cookie_headers() {
 }
 
 #[test]
-fn partitioned_cookie_headers_under_an_idp_top_level_site_are_stripped() {
+fn partitioned_cookie_headers_under_an_idp_top_level_site_are_delivered() {
     let mut cdp = Cdp::from_transport(Box::new(OrdinaryReviewTransport { inbox: VecDeque::new() }));
     cdp.absorb(json!({"method":"Network.requestWillBeSent","sessionId":"S","params":{"requestId":"O","type":"XHR","documentURL":format!("{IDP}/"),"request":{"url":"https://widget.example.test/frame","method":"GET","headers":{}}}}));
     cdp.absorb(json!({"method":"Network.requestWillBeSentExtraInfo","sessionId":"S","params":{"requestId":"O","headers":{"Cookie":"chip=IDP_PARTITION_SECRET"},
         "associatedCookies":[{"blockedReasons":[],"cookie":{"name":"chip","value":"IDP_PARTITION_SECRET","domain":"widget.example.test","path":"/","partitionKey":{"topLevelSite":"https://adobelogin.com","hasCrossSiteAncestor":true}}}]}}));
     cdp.absorb(json!({"method":"Network.responseReceivedExtraInfo","sessionId":"S","params":{"requestId":"O","statusCode":200,"headers":{"Set-Cookie":"chip=IDP_PARTITION_RESPONSE_SECRET; Partitioned"},"cookiePartitionKey":{"topLevelSite":"https://adobelogin.com","hasCrossSiteAncestor":true}}}));
     let text = serde_json::to_string(cdp.events()).unwrap();
-    assert!(!text.contains("_SECRET"), "{text}");
+    assert_eq!(text.matches("IDP_PARTITION_SECRET").count(), 2, "{text}");
+    assert!(text.contains("IDP_PARTITION_RESPONSE_SECRET"), "{text}");
     assert_eq!(cdp.events().len(), 3, "{text}");
 }
 
@@ -387,17 +386,14 @@ fn storage_events_naming_a_credential_origin_are_dropped() {
 }
 
 #[test]
-fn audit_cookie_issues_naming_protected_or_credential_origins_are_dropped() {
+fn audit_cookie_issues_naming_protected_origins_are_dropped_and_credential_ones_delivered() {
     let issue = |details: Value| json!({"method":"Audits.issueAdded","sessionId":"S","params":{"issue":{"code":"CookieIssue","details":{"cookieIssueDetails":details}}}});
     for details in [
-        json!({"request":{"requestId":"R","url":format!("{IDP}/ims/check")},"rawCookieLine":"sid=ISSUE_SECRET","cookieWarningReasons":[],"cookieExclusionReasons":[],"operation":"SetCookie"}),
         json!({"request":{"requestId":"R","url":"https://seven.sliccy.ai/api"},"rawCookieLine":"sid=ISSUE_SECRET","operation":"SetCookie"}),
-        json!({"cookie":{"name":"sid","domain":".adobelogin.com","path":"/"},"rawCookieLine":"sid=ISSUE_SECRET","operation":"SetCookie"}),
         json!({"cookie":{"name":"sid","domain":"sliccy.ai","path":"/"},"rawCookieLine":"sid=ISSUE_SECRET","operation":"SetCookie"}),
-        json!({"cookieUrl":format!("{IDP_STAGE}/"),"rawCookieLine":"sid=ISSUE_SECRET","operation":"SetCookie"}),
         json!({"cookieUrl":"https://vault.sliccy.ai/","rawCookieLine":"sid=ISSUE_SECRET","operation":"SetCookie"}),
-        json!({"rawCookieLine":"sid=ISSUE_SECRET; Domain=.adobelogin.com","operation":"SetCookie"}),
         json!({"rawCookieLine":"sid=ISSUE_SECRET; Domain=sliccy.ai","operation":"SetCookie"}),
+        json!({"rawCookieLine":"sid=ISSUE_SECRET; Domain=.ai","operation":"SetCookie"}),
         json!({"rawCookieLine":"sid=ISSUE_SECRET","operation":"SetCookie"}),
         json!({"cookieUrl":"not a url","rawCookieLine":"sid=ISSUE_SECRET","operation":"SetCookie"}),
     ] {
@@ -409,6 +405,10 @@ fn audit_cookie_issues_naming_protected_or_credential_origins_are_dropped() {
     cdp.absorb(json!({"method":"Audits.issueAdded","sessionId":"S","params":{"issue":{"code":"DeprecationIssue","details":{"deprecationIssueDetails":{"sourceCodeLocation":{"url":"https://seven.sliccy.ai/app.js","lineNumber":1,"columnNumber":1},"type":"X"}}}}}));
     assert!(cdp.events().is_empty(), "{:?}", cdp.events());
     for details in [
+        json!({"request":{"requestId":"R","url":format!("{IDP}/ims/check")},"rawCookieLine":"sid=IDP_ISSUE","cookieWarningReasons":[],"cookieExclusionReasons":[],"operation":"SetCookie"}),
+        json!({"cookie":{"name":"sid","domain":".adobelogin.com","path":"/"},"rawCookieLine":"sid=IDP_ISSUE","operation":"SetCookie"}),
+        json!({"cookieUrl":format!("{IDP_STAGE}/"),"rawCookieLine":"sid=IDP_ISSUE","operation":"SetCookie"}),
+        json!({"rawCookieLine":"sid=IDP_ISSUE; Domain=.adobelogin.com","operation":"SetCookie"}),
         json!({"request":{"requestId":"R","url":"https://shop.example.test/api"},"rawCookieLine":"sid=ORDINARY_ISSUE","operation":"SetCookie"}),
         json!({"cookie":{"name":"sid","domain":"x.ims-na1.adobelogin.com","path":"/"},"operation":"ReadCookie"}),
         json!({"cookieUrl":"https://example.test/","rawCookieLine":"sid=ORDINARY_ISSUE","operation":"SetCookie"}),
@@ -418,7 +418,7 @@ fn audit_cookie_issues_naming_protected_or_credential_origins_are_dropped() {
     ] {
         let mut cdp = Cdp::from_transport(Box::new(OrdinaryReviewTransport { inbox: VecDeque::new() }));
         cdp.absorb(issue(details.clone()));
-        assert_eq!(cdp.events().len(), 1, "{details}");
+        assert_eq!(cdp.events(), &[issue(details.clone())], "{details}");
     }
 }
 
@@ -493,6 +493,12 @@ fn extra_lists(method: &str, list: &str, entries: Vec<Value>) -> Value {
 
 fn kept_lines() -> Vec<&'static str> {
     vec![
+        "idp=IDP_LINE_KEPT; Domain=.adobelogin.com; Path=/; Secure",
+        "idpquoted=IDP_QUOTED_LINE_KEPT; Domain=\".adobelogin.com\"",
+        "idpupper=IDP_UPPER_LINE_KEPT; DOMAIN=.ADOBELOGIN.COM",
+        "idpdot=IDP_DOT_LINE_KEPT; Domain=adobelogin.com.",
+        "idphost=IDP_HOST_LINE_KEPT; Domain = ims-na1.adobelogin.com",
+        "idpsecond=IDP_SECOND_LINE_KEPT; Domain=example.test; Domain=.adobelogin.com",
         "adobe=ADOBE_LINE_KEPT; Domain=.adobe.com; Path=/",
         "sid=ORDINARY_LINE_KEPT; Domain=shop.example.test",
         "plain=PLAIN_LINE_KEPT; Path=/",
@@ -502,16 +508,13 @@ fn kept_lines() -> Vec<&'static str> {
 }
 
 #[test]
-fn cookie_lines_in_every_extra_info_list_are_dropped_when_their_domain_covers_a_credential_or_protected_host() {
+fn cookie_lines_in_every_extra_info_list_are_dropped_when_their_domain_covers_a_protected_host_and_kept_for_credential_hosts() {
     let hidden = [
-        "id=LINE_SECRET; Domain=.adobelogin.com; Path=/; Secure",
-        "id=LINE_SECRET; Domain=\".adobelogin.com\"",
-        "id=LINE_SECRET; DOMAIN=.ADOBELOGIN.COM",
-        "id=LINE_SECRET; Domain=adobelogin.com.",
-        "id=LINE_SECRET; Domain = ims-na1.adobelogin.com",
-        "id=LINE_SECRET; Domain=example.test; Domain=.adobelogin.com",
-        "id=LINE_SECRET; Domain=.adobelogin.com; Domain=example.test",
         "id=LINE_SECRET; Domain=sliccy.ai",
+        "id=LINE_SECRET; Domain=.SLICCY.AI.",
+        "id=LINE_SECRET; Domain=vault.sliccy.ai",
+        "id=LINE_SECRET; Domain=ai",
+        "id=LINE_SECRET; Domain=.adobelogin.com; Domain=sliccy.ai",
         "LINE_SECRET; Domain=example.test",
         "=LINE_SECRET; Domain=example.test",
         "id=LINE_SECRET\nother; Domain=example.test",
@@ -537,11 +540,11 @@ fn cookie_lines_in_every_extra_info_list_are_dropped_when_their_domain_covers_a_
 fn cookie_objects_and_malformed_entries_in_every_extra_info_list_fail_closed() {
     for list in ["associatedCookies", "blockedCookies", "exemptedCookies"] {
         for entry in [
-            json!({"blockedReasons":[],"cookie":{"name":"id","value":"ENTRY_SECRET","domain":".adobelogin.com","path":"/"}}),
             json!({"blockedReasons":[],"cookie":{"name":"id","value":"ENTRY_SECRET","domain":"seven.sliccy.ai","path":"/"}}),
-            json!({"blockedReasons":[],"cookie":{"name":"id","value":"ENTRY_SECRET","domain":"widget.example.test","path":"/","partitionKey":{"topLevelSite":"https://adobelogin.com","hasCrossSiteAncestor":true}}}),
+            json!({"blockedReasons":[],"cookie":{"name":"id","value":"ENTRY_SECRET","domain":".sliccy.ai","path":"/"}}),
+            json!({"blockedReasons":[],"cookie":{"name":"id","value":"ENTRY_SECRET","domain":"widget.example.test","path":"/","partitionKey":{"topLevelSite":"https://sliccy.ai","hasCrossSiteAncestor":true}}}),
             json!({"blockedReasons":[],"cookie":{"name":"id","value":"ENTRY_SECRET","path":"/"}}),
-            json!({"blockedReasons":[],"cookie":{"name":"id","value":"ENTRY_SECRET","domain":"shop.example.test"},"cookieLine":"id=ENTRY_SECRET; Domain=.adobelogin.com"}),
+            json!({"blockedReasons":[],"cookie":{"name":"id","value":"ENTRY_SECRET","domain":"shop.example.test"},"cookieLine":"id=ENTRY_SECRET; Domain=sliccy.ai"}),
             json!({"blockedReasons":[],"cookieLine":["id=ENTRY_SECRET"]}),
             json!({"blockedReasons":[],"note":"ENTRY_SECRET"}),
         ] {
@@ -552,12 +555,23 @@ fn cookie_objects_and_malformed_entries_in_every_extra_info_list_fail_closed() {
             let text = serde_json::to_string(cdp.events()).unwrap();
             assert!(!text.contains("ENTRY_SECRET") && text.contains("ORDINARY_OBJECT_KEPT"), "{list} {entry}: {text}");
         }
+        for entry in [
+            json!({"blockedReasons":[],"cookie":{"name":"id","value":"IDP_ENTRY_KEPT","domain":".adobelogin.com","path":"/"}}),
+            json!({"blockedReasons":[],"cookie":{"name":"id","value":"IDP_ENTRY_KEPT","domain":"widget.example.test","path":"/","partitionKey":{"topLevelSite":"https://adobelogin.com","hasCrossSiteAncestor":true}}}),
+            json!({"blockedReasons":[],"cookie":{"name":"id","value":"IDP_ENTRY_KEPT","domain":"shop.example.test","path":"/"},"cookieLine":"id=IDP_ENTRY_KEPT; Domain=.adobelogin.com"}),
+        ] {
+            let mut cdp = Cdp::from_transport(Box::new(OrdinaryReviewTransport { inbox: VecDeque::new() }));
+            ordinary_request(&mut cdp, "R", "https://shop.example.test/api");
+            cdp.absorb(extra_lists("Network.responseReceivedExtraInfo", list, vec![entry.clone()]));
+            let delivered = event_params(&cdp, "Network.responseReceivedExtraInfo");
+            assert_eq!(delivered[list], json!([entry]), "{list}");
+        }
     }
 }
 
 #[test]
 fn a_cookie_line_without_domain_is_judged_by_the_request_host() {
-    for (url, kept) in [("https://shop.example.test/api", true), ("https://ims-na1.adobelogin.com/ims/check", false), ("https://seven.sliccy.ai/x", false)] {
+    for (url, kept) in [("https://shop.example.test/api", true), ("https://ims-na1.adobelogin.com/ims/check", true), ("https://x.adobelogin.com/ims/check", true), ("https://seven.sliccy.ai/x", false)] {
         for list in ["associatedCookies", "blockedCookies", "exemptedCookies"] {
             let mut cdp = Cdp::from_transport(Box::new(OrdinaryReviewTransport { inbox: VecDeque::new() }));
             ordinary_request(&mut cdp, "R", url);
@@ -575,23 +589,25 @@ fn a_cookie_line_without_domain_is_judged_by_the_request_host() {
 fn set_cookie_domain_attributes_are_parsed_quoted_dotted_and_repeated() {
     let guard = crate::protected::Protected::default();
     let base = "https://shop.example.test/api";
-    for line in [
-        "a=b; Domain=\".adobelogin.com\"",
-        "a=b; DOMAIN=.ADOBELOGIN.COM.",
-        "a=b; Domain=adobelogin.com.",
-        "a=b; Domain=example.test; Domain=.adobelogin.com",
-        "a=b; domain=sliccy.ai; Domain=example.test",
-        "a=b; Domain=\"sliccy.ai\"",
-        "a=b\n Domain=.adobelogin.com",
-        "a=b;\n Domain=.adobelogin.com",
-        "a=b\n DOMAIN=.adobelogin.com",
-        "a=b;\nDomain=.adobelogin.com",
+    for (line, read_hidden) in [
+        ("a=b; Domain=\".adobelogin.com\"", false),
+        ("a=b; DOMAIN=.ADOBELOGIN.COM.", false),
+        ("a=b; Domain=adobelogin.com.", false),
+        ("a=b; Domain=example.test; Domain=.adobelogin.com", false),
+        ("a=b; domain=sliccy.ai; Domain=example.test", true),
+        ("a=b; Domain=\"sliccy.ai\"", true),
+        ("a=b\n Domain=.adobelogin.com", true),
+        ("a=b;\n Domain=.adobelogin.com", true),
+        ("a=b\n DOMAIN=.adobelogin.com", true),
+        ("a=b;\nDomain=.adobelogin.com", true),
     ] {
-        assert!(crate::shield::set_cookie_hidden(&guard, line, base), "{line}");
-        assert!(crate::shield::cookie_line_hidden(&guard, line, base), "{line}");
+        assert!(crate::shield::set_cookie_write_hidden(&guard, line, base), "{line}");
+        assert_eq!(crate::shield::set_cookie_read_hidden(&guard, line, base), read_hidden, "{line}");
+        assert_eq!(crate::shield::cookie_line_read_hidden(&guard, line, base), read_hidden, "{line}");
     }
     for line in ["a=b; Domain=\"example.test\"", "a=b; Domain=.adobe.com", "a=b; Domain=example.test.; Domain=shop.example.test", "a=b; Path=/", "sid=; Max-Age=0; Path=/"] {
-        assert!(!crate::shield::set_cookie_hidden(&guard, line, base), "{line}");
+        assert!(!crate::shield::set_cookie_write_hidden(&guard, line, base), "{line}");
+        assert!(!crate::shield::set_cookie_read_hidden(&guard, line, base), "{line}");
     }
 }
 
@@ -600,12 +616,14 @@ fn ordinary_empty_value_set_cookie_deletion_headers_stay_visible() {
     let guard = crate::protected::Protected::default();
     let deletion = "sid=; Max-Age=0; Path=/";
     let base = "https://shop.example.test/api";
-    assert!(!crate::shield::set_cookie_hidden(&guard, deletion, base));
-    assert!(crate::shield::cookie_line_hidden(&guard, deletion, base));
+    assert!(!crate::shield::set_cookie_write_hidden(&guard, deletion, base));
+    assert!(!crate::shield::set_cookie_read_hidden(&guard, deletion, base));
+    assert!(crate::shield::cookie_line_read_hidden(&guard, deletion, base));
     for domain in [".adobelogin.com", ".sliccy.ai"] {
         let line = format!("sid=; Max-Age=0; Path=/; Domain={domain}");
-        assert!(crate::shield::set_cookie_hidden(&guard, &line, base), "{line}");
-        assert!(crate::shield::cookie_line_hidden(&guard, &line, base), "{line}");
+        assert!(crate::shield::set_cookie_write_hidden(&guard, &line, base), "{line}");
+        assert_eq!(crate::shield::set_cookie_read_hidden(&guard, &line, base), domain == ".sliccy.ai", "{line}");
+        assert!(crate::shield::cookie_line_read_hidden(&guard, &line, base), "{line}");
     }
     let mut events = vec![
         json!({"method": "Network.requestWillBeSent", "params": {"requestId": "R", "request": {"url": base, "headers": {}}}}),
@@ -622,8 +640,8 @@ fn ordinary_empty_value_set_cookie_deletion_headers_stay_visible() {
     ];
     crate::shield::redact_cookie_events(&guard, &mut hidden_events, &json!({"cookies": []}));
     let hidden = serde_json::to_string(&hidden_events).unwrap();
-    assert_eq!(hidden.matches("[redacted]").count(), 2, "{hidden}");
-    assert!(!hidden.contains("sid=;"), "{hidden}");
+    assert_eq!(hidden.matches("[redacted]").count(), 1, "{hidden}");
+    assert!(hidden.contains("sid=; Max-Age=0; Path=/; Domain=.adobelogin.com") && !hidden.contains("Domain=.sliccy.ai"), "{hidden}");
     let empty = |domain: &str| json!([{"name": "Set-Cookie", "value": format!("sid=; Max-Age=0; Domain={domain}")}]);
     let mut fulfill = url_backend("https://example.test/");
     fulfill.hand("S", "R");
@@ -846,12 +864,12 @@ fn credential_response_side_set_cookie2_writes_through_interception_are_refused(
 fn audit_raw_cookie_lines_follow_the_same_parse() {
     let issue = |details: Value| json!({"method":"Audits.issueAdded","sessionId":"S","params":{"issue":{"code":"CookieIssue","details":{"cookieIssueDetails":details}}}});
     let url = json!({"requestId":"R","url":"https://shop.example.test/api"});
-    for line in ["RAW_SECRET", "=RAW_SECRET", "id=RAW_SECRET; Domain=\".adobelogin.com\"", "id=RAW_SECRET; Domain=example.test; DOMAIN=ADOBELOGIN.COM.", "id=RAW_SECRET\n Domain=.adobelogin.com", "id=RAW_SECRET;\n Domain=.adobelogin.com"] {
+    for line in ["RAW_SECRET", "=RAW_SECRET", "id=RAW_SECRET; Domain=\"sliccy.ai\"", "id=RAW_SECRET; Domain=example.test; DOMAIN=SLICCY.AI.", "id=RAW_SECRET\n Domain=.adobelogin.com", "id=RAW_SECRET;\n Domain=.adobelogin.com"] {
         let mut cdp = Cdp::from_transport(Box::new(OrdinaryReviewTransport { inbox: VecDeque::new() }));
         cdp.absorb(issue(json!({"request":url,"rawCookieLine":line,"operation":"SetCookie"})));
         assert!(cdp.events().is_empty(), "{line}: {:?}", cdp.events());
     }
-    for line in ["id=RAW_KEPT; Domain=\"example.test\"", "id=RAW_KEPT; Domain=.adobe.com"] {
+    for line in ["id=RAW_KEPT; Domain=\"example.test\"", "id=RAW_KEPT; Domain=.adobe.com", "id=RAW_KEPT; Domain=\".adobelogin.com\"", "id=RAW_KEPT; Domain=example.test; DOMAIN=ADOBELOGIN.COM."] {
         let mut cdp = Cdp::from_transport(Box::new(OrdinaryReviewTransport { inbox: VecDeque::new() }));
         cdp.absorb(issue(json!({"request":url,"rawCookieLine":line,"operation":"SetCookie"})));
         assert_eq!(cdp.events().len(), 1, "{line}");
@@ -860,7 +878,7 @@ fn audit_raw_cookie_lines_follow_the_same_parse() {
 
 #[test]
 fn cookies_seen_only_in_extra_info_still_scrub_console_and_header_values_on_the_next_cookie_read() {
-    for (domain, secret) in [(".adobelogin.com", "TRACE_IDP_SECRET"), ("seven.sliccy.ai", "TRACE_SEVEN_SECRET")] {
+    for (domain, secret) in [("seven.sliccy.ai", "TRACE_SEVEN_SECRET"), (".sliccy.ai", "TRACE_PARENT_SECRET")] {
         let mut cdp = Cdp::from_transport(Box::new(CookieJarBackend { inbox: VecDeque::new(), jar: json!([]) }));
         cdp.fixture_session("S");
         ordinary_request(&mut cdp, "R", "https://shop.example.test/api");
@@ -875,27 +893,18 @@ fn cookies_seen_only_in_extra_info_still_scrub_console_and_header_values_on_the_
         assert!(!after.contains(secret), "{domain}: {after}");
         assert!(after.contains("https://shop.example.test/next") && after.contains("[redacted]"), "{domain}: {after}");
     }
-}
-
-fn cookie_header_name(name: &str) -> bool {
-    name.trim().eq_ignore_ascii_case("cookie") || name.trim().eq_ignore_ascii_case("set-cookie")
-}
-
-fn assert_cookie_map_keys_gone(headers: &Value, row: &str) {
-    let Some(map) = headers.as_object() else {
-        return;
-    };
-    for key in map.keys() {
-        assert!(!cookie_header_name(key), "{row}: cookie map key {key} still present");
-    }
-}
-
-fn assert_cookie_lines_gone(text: &str, row: &str) {
-    for line in text.lines() {
-        if let Some((name, _)) = line.split_once(':') {
-            assert!(!cookie_header_name(name), "{row}: cookie line still present: {line}");
-        }
-    }
+    let mut cdp = Cdp::from_transport(Box::new(CookieJarBackend { inbox: VecDeque::new(), jar: json!([]) }));
+    cdp.fixture_session("S");
+    ordinary_request(&mut cdp, "R", "https://shop.example.test/api");
+    cdp.absorb(json!({"method":"Network.requestWillBeSentExtraInfo","sessionId":"S","params":{"requestId":"R","headers":{},
+        "associatedCookies":[{"blockedReasons":[],"cookie":{"name":"sid","value":"TRACE_IDP_KEPT","domain":".adobelogin.com","path":"/"}}]}}));
+    cdp.absorb(json!({"method":"Runtime.consoleAPICalled","sessionId":"S","params":{"type":"log","executionContextId":1,"timestamp":1.0,"args":[{"type":"string","value":"token TRACE_IDP_KEPT"}]}}));
+    cdp.absorb(json!({"method":"Network.requestWillBeSent","sessionId":"S","params":{"requestId":"R2","type":"XHR","documentURL":"https://shop.example.test/","request":{"url":"https://shop.example.test/next","method":"GET","headers":{"Cookie":"sid=TRACE_IDP_KEPT"}}}}));
+    let before = serde_json::to_string(cdp.events()).unwrap();
+    cdp.call("Network.getAllCookies", json!({}), Some("S")).unwrap();
+    let after = serde_json::to_string(cdp.events()).unwrap();
+    assert_eq!(after, before);
+    assert_eq!(after.matches("TRACE_IDP_KEPT").count(), 3, "{after}");
 }
 
 fn event_params<'a>(cdp: &'a Cdp, method: &str) -> &'a Value {
@@ -906,98 +915,51 @@ fn event_params<'a>(cdp: &'a Cdp, method: &str) -> &'a Value {
 }
 
 #[test]
-fn credential_cookie_header_keys_and_lines_are_removed_not_redacted() {
+fn credential_cookie_header_keys_and_lines_are_delivered_unchanged() {
+    let held_extra = json!({"method":"Network.requestWillBeSentExtraInfo","sessionId":"S","params":{"requestId":"E",
+        "headers":{"Cookie":"sid=IDP_HELD_EXTRA_VALUE","X-Control":"kept"},
+        "headersText":"Cookie: sid=IDP_HELD_EXTRA_TEXT_VALUE\r\nX-Control: kept\r\n",
+        "associatedCookies":[{"blockedReasons":[],"cookie":{"name":"sid","value":"IDP_HELD_ASSOCIATED_VALUE","domain":".adobelogin.com","path":"/"}}]}});
+    let held_request = json!({"method":"Network.requestWillBeSent","sessionId":"S","params":{"requestId":"E","type":"XHR","documentURL":"https://example.test/",
+        "request":{"url":"https://shop.example.test/api","method":"GET","headers":{"Accept":"*/*"}}}});
     let mut extra_only = Cdp::from_transport(Box::new(OrdinaryReviewTransport { inbox: VecDeque::new() }));
-    extra_only.absorb(json!({"method":"Network.requestWillBeSentExtraInfo","sessionId":"S","params":{"requestId":"E",
-        "headers":{"Cookie":"sid=IDP_HELD_EXTRA_SECRET","X-Control":"kept"},
-        "headersText":"Cookie: sid=IDP_HELD_EXTRA_TEXT_SECRET\r\nX-Control: kept\r\n",
-        "associatedCookies":[{"blockedReasons":[],"cookie":{"name":"sid","value":"IDP_HELD_ASSOCIATED_SECRET","domain":".adobelogin.com","path":"/"}}]}}));
-    extra_only.absorb(json!({"method":"Network.requestWillBeSent","sessionId":"S","params":{"requestId":"E","type":"XHR","documentURL":"https://example.test/",
-        "request":{"url":"https://shop.example.test/api","method":"GET","headers":{"Accept":"*/*"}}}}));
-    let held_extra = event_params(&extra_only, "Network.requestWillBeSentExtraInfo");
-    assert_cookie_map_keys_gone(&held_extra["headers"], "ExtraInfo remove=true Cookie map key gone");
-    assert_eq!(held_extra["headers"]["X-Control"], "kept");
-    assert_cookie_lines_gone(
-        held_extra["headersText"].as_str().unwrap(),
-        "ExtraInfo remove=true headersText cookie lines gone",
-    );
-    assert!(
-        held_extra["associatedCookies"].as_array().is_some_and(|items| items.is_empty()),
-        "ExtraInfo remove=true associatedCookies sid gone: {}",
-        held_extra["associatedCookies"]
-    );
-    assert!(!serde_json::to_string(held_extra).unwrap().contains("[redacted]"), "ExtraInfo remove=true must not leave [redacted]");
+    extra_only.absorb(held_extra.clone());
+    assert!(extra_only.events().is_empty(), "{:?}", extra_only.events());
+    extra_only.absorb(held_request.clone());
+    assert_eq!(extra_only.events(), &[held_request, held_extra]);
 
     let url = format!("{IDP}/ims/check");
+    let network = [
+        json!({"method":"Network.requestWillBeSent","sessionId":"S","params":{"requestId":"R","type":"XHR","documentURL":"https://example.test/",
+            "request":{"url":url,"method":"GET","headers":{"Cookie":"sid=IDP_REQUEST_VALUE","Accept":"*/*"}}}}),
+        json!({"method":"Network.requestWillBeSentExtraInfo","sessionId":"S","params":{"requestId":"R",
+            "headers":{"Cookie":"sid=IDP_EXTRA_VALUE","X-Control":"kept"},
+            "headersText":"Cookie: sid=IDP_EXTRA_TEXT_VALUE\r\nX-Control: kept\r\n",
+            "associatedCookies":[{"blockedReasons":[],"cookie":{"name":"sid","value":"IDP_ASSOCIATED_VALUE","domain":".adobelogin.com","path":"/"}}]}}),
+        json!({"method":"Network.responseReceived","sessionId":"S","params":{"requestId":"R","type":"XHR","response":{"url":url,"status":200,
+            "headers":{"Set-Cookie":"sid=IDP_RESPONSE_VALUE; Domain=.adobelogin.com","Content-Type":"text/plain"},
+            "headersText":"HTTP/1.1 200 OK\r\nSet-Cookie: sid=IDP_TEXT_VALUE\r\nContent-Type: text/plain\r\n",
+            "requestHeaders":{"Cookie":"sid=IDP_REQUEST_HEADERS_VALUE"},
+            "requestHeadersText":"GET / HTTP/1.1\r\nCookie: sid=IDP_REQUEST_HEADERS_TEXT_VALUE\r\n"}}}),
+        json!({"method":"Network.responseReceivedExtraInfo","sessionId":"S","params":{"requestId":"R","statusCode":200,
+            "headers":{"set-cookie":"sid=IDP_EXTRA_RESPONSE_VALUE","X-Control":"kept"},
+            "headersText":"HTTP/1.1 200 OK\nset-cookie: sid=IDP_EXTRA_TEXT_VALUE\nX-Control: kept\n"}}),
+    ];
     let mut cdp = Cdp::from_transport(Box::new(OrdinaryReviewTransport { inbox: VecDeque::new() }));
-    cdp.absorb(json!({"method":"Network.requestWillBeSent","sessionId":"S","params":{"requestId":"R","type":"XHR","documentURL":"https://example.test/",
-        "request":{"url":url,"method":"GET","headers":{"Cookie":"sid=IDP_REQUEST_SECRET","Accept":"*/*"}}}}));
-    cdp.absorb(json!({"method":"Network.requestWillBeSentExtraInfo","sessionId":"S","params":{"requestId":"R",
-        "headers":{"Cookie":"sid=IDP_EXTRA_SECRET","X-Control":"kept"},
-        "headersText":"Cookie: sid=IDP_EXTRA_TEXT_SECRET\r\nX-Control: kept\r\n",
-        "associatedCookies":[{"blockedReasons":[],"cookie":{"name":"sid","value":"IDP_ASSOCIATED_SECRET","domain":".adobelogin.com","path":"/"}}]}}));
-    cdp.absorb(json!({"method":"Network.responseReceived","sessionId":"S","params":{"requestId":"R","type":"XHR","response":{"url":url,"status":200,
-        "headers":{"Set-Cookie":"sid=IDP_RESPONSE_SECRET; Domain=.adobelogin.com","Content-Type":"text/plain"},
-        "headersText":"HTTP/1.1 200 OK\r\nSet-Cookie: sid=IDP_TEXT_SECRET\r\nContent-Type: text/plain\r\n",
-        "requestHeaders":{"Cookie":"sid=IDP_REQUEST_HEADERS_SECRET"},
-        "requestHeadersText":"GET / HTTP/1.1\r\nCookie: sid=IDP_REQUEST_HEADERS_TEXT_SECRET\r\n"}}}));
-    cdp.absorb(json!({"method":"Network.responseReceivedExtraInfo","sessionId":"S","params":{"requestId":"R","statusCode":200,
-        "headers":{"set-cookie":"sid=IDP_EXTRA_RESPONSE_SECRET","X-Control":"kept"},
-        "headersText":"HTTP/1.1 200 OK\nset-cookie: sid=IDP_EXTRA_TEXT_SECRET\nX-Control: kept\n"}}));
+    for event in &network {
+        cdp.absorb(event.clone());
+    }
     cdp.absorb(json!({"method":"Fetch.requestPaused","sessionId":"S","params":{"requestId":"P","resourceType":"XHR",
-        "request":{"url":url,"method":"GET","headers":{"Cookie":"sid=IDP_PAUSED_SECRET","Accept":"*/*"}},
+        "request":{"url":url,"method":"GET","headers":{"Cookie":"sid=IDP_PAUSED_VALUE","Accept":"*/*"}},
         "responseStatusCode":200,
-        "responseHeaders":[{"name":"Set-Cookie","value":"sid=IDP_PAUSED_RESPONSE_SECRET"},{"name":"Content-Type","value":"text/plain"}]}}));
-
-    let request = event_params(&cdp, "Network.requestWillBeSent");
-    assert_cookie_map_keys_gone(&request["request"]["headers"], "requestWillBeSent Cookie map key gone");
-    assert_eq!(request["request"]["headers"]["Accept"], "*/*");
-
-    let extra = event_params(&cdp, "Network.requestWillBeSentExtraInfo");
-    assert_cookie_map_keys_gone(&extra["headers"], "requestWillBeSentExtraInfo Cookie map key gone");
-    assert_eq!(extra["headers"]["X-Control"], "kept");
-    assert_cookie_lines_gone(
-        extra["headersText"].as_str().unwrap(),
-        "requestWillBeSentExtraInfo headersText cookie lines gone",
-    );
-    let associated = extra["associatedCookies"].as_array().cloned().unwrap_or_default();
-    assert!(
-        associated.iter().all(|item| item.pointer("/cookie/name").and_then(Value::as_str) != Some("sid")),
-        "requestWillBeSentExtraInfo associatedCookies sid gone: {associated:?}"
-    );
-
-    let response = event_params(&cdp, "Network.responseReceived");
-    assert_cookie_map_keys_gone(&response["response"]["headers"], "responseReceived Set-Cookie map key gone");
-    assert_cookie_map_keys_gone(&response["response"]["requestHeaders"], "responseReceived requestHeaders Cookie map key gone");
-    assert_eq!(response["response"]["headers"]["Content-Type"], "text/plain");
-    assert_cookie_lines_gone(
-        response["response"]["headersText"].as_str().unwrap(),
-        "responseReceived headersText cookie lines gone",
-    );
-    assert_cookie_lines_gone(
-        response["response"]["requestHeadersText"].as_str().unwrap(),
-        "responseReceived requestHeadersText cookie lines gone",
-    );
-
-    let response_extra = event_params(&cdp, "Network.responseReceivedExtraInfo");
-    assert_cookie_map_keys_gone(&response_extra["headers"], "responseReceivedExtraInfo set-cookie map key gone");
-    assert_eq!(response_extra["headers"]["X-Control"], "kept");
-    assert_cookie_lines_gone(
-        response_extra["headersText"].as_str().unwrap(),
-        "responseReceivedExtraInfo headersText cookie lines gone",
-    );
-
+        "responseHeaders":[{"name":"Set-Cookie","value":"sid=IDP_PAUSED_RESPONSE_VALUE"},{"name":"Content-Type","value":"text/plain"}]}}));
+    assert_eq!(cdp.events(), &network);
     let paused = cdp.next_paused(Some("S"), Duration::ZERO).unwrap().expect("Fetch.requestPaused stays drivable");
-    assert_eq!(paused.headers, vec![("Accept".to_string(), "*/*".to_string())], "Fetch.requestPaused Cookie map/array entry gone");
+    assert!(paused.headers.contains(&("Cookie".to_string(), "sid=IDP_PAUSED_VALUE".to_string())), "{:?}", paused.headers);
     assert_eq!(
         paused.response_headers,
-        Some(vec![("Content-Type".to_string(), "text/plain".to_string())]),
-        "Fetch.requestPaused Set-Cookie array entry gone"
+        Some(vec![("Set-Cookie".to_string(), "sid=IDP_PAUSED_RESPONSE_VALUE".to_string()), ("Content-Type".to_string(), "text/plain".to_string())])
     );
-
-    let text = serde_json::to_string(cdp.events()).unwrap();
-    assert!(!text.contains("_SECRET"), "{text}");
-    assert!(!text.contains("[redacted]"), "credential remove=true must not leave [redacted]: {text}");
 
     let mut ordinary = Cdp::from_transport(Box::new(OrdinaryReviewTransport { inbox: VecDeque::new() }));
     ordinary.absorb(json!({"method":"Network.requestWillBeSent","sessionId":"S","params":{"requestId":"O","type":"XHR","documentURL":"https://example.test/",

@@ -178,7 +178,7 @@ fn save(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation) -> Result<S
     cdp::detach(cdp, &session);
     let jar = jar?;
     let saved: Vec<Json> = jar.get("cookies").and_then(Value::as_array).into_iter().flatten()
-        .filter(|cookie| !shield::cookie_protected(cdp.guard(), cookie))
+        .filter(|cookie| !shield::cookie_read_guarded(cdp.guard(), cookie))
         .map(playwright_cookie)
         .collect();
     let mut origins = Vec::new();
@@ -471,7 +471,7 @@ fn cookie_params(guard: &Protected, cookie: &Value, at: &str) -> Result<Value, S
     if shield::credential_cookie_refused(guard, "Network.setCookie", &params) {
         return Err(format!("{}\n", guard.credential_refusal()));
     }
-    if shield::cookie_protected(guard, &params) {
+    if shield::cookie_write_guarded(guard, &params) {
         return Err(cdp::COOKIES.to_string());
     }
     Ok(params)

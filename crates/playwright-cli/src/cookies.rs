@@ -5,6 +5,7 @@ use crate::commands::resolve_target;
 use crate::sanitize;
 use crate::session::Session;
 use cdp_client::protected::{canonical_cookie_domain, Protected};
+use cdp_client::shield;
 use serde_json::{json, Value};
 
 const COMMANDS: &[&str] = &["cookie-list", "cookie-get", "cookie-set", "cookie-delete", "cookie-clear"];
@@ -44,8 +45,15 @@ pub fn run(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, command:
 }
 
 fn execute(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, command: &str) -> Result<String, String> {
-    if matches!(command, "cookie-list" | "cookie-set") && invocation.flags.get("domain").is_some_and(|domain| cdp.guard().cookie_scope(domain)) {
-        return Err(refusal(cdp.guard(), invocation.flags.get("domain").map(String::as_str).unwrap_or("")));
+    if let Some(domain) = invocation.flags.get("domain") {
+        let guarded = match command {
+            "cookie-list" => cdp.guard().cookie_read_scope(domain),
+            "cookie-set" => cdp.guard().cookie_write_scope(domain),
+            _ => false,
+        };
+        if guarded {
+            return Err(refusal(cdp.guard(), domain));
+        }
     }
     let page = target(cdp, invocation, state)?;
     let mut set = None;
@@ -54,7 +62,7 @@ fn execute(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, command:
         if domain.is_empty() {
             return Err(NO_PAIR.to_string());
         }
-        if cdp.guard().cookie_scope(&domain) {
+        if cdp.guard().cookie_write_scope(&domain) {
             return Err(refusal(cdp.guard(), &domain));
         }
         set = Some(domain);
@@ -136,8 +144,15 @@ pub(crate) fn delete(cdp: &mut Cdp, session: &str, cookie: &Value) -> Result<(),
     if let Some(key) = cookie.get("partitionKey") {
         params["partitionKey"] = key.clone();
     }
+    if delete_refused(cdp.guard(), &params) {
+        return Ok(());
+    }
     cdp.call("Network.deleteCookies", params, Some(session))?;
     Ok(())
+}
+
+pub(crate) fn delete_refused(guard: &Protected, params: &Value) -> bool {
+    shield::credential_cookie_refused(guard, "Network.deleteCookies", params) || shield::cookie_refused(guard, params)
 }
 
 fn cookie_set(cdp: &mut Cdp, session: &str, invocation: &Invocation, domain: String) -> Result<String, String> {

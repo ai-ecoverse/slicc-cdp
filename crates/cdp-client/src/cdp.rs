@@ -6304,7 +6304,7 @@ impl Cdp {
             }
         }
         let bases = self.event_urls(&value);
-        let credential_lists = shield::credential_associated(&self.guard, &value["params"]);
+        let credential_lists = shield::credential_read_associated(&self.guard, &value["params"]);
         if let Some(params) = value.get_mut("params") { shield::strip_cookie_lists(&self.guard, params, &bases); }
         if extra {
             if let Some(id) = id.clone() {
@@ -6317,7 +6317,7 @@ impl Cdp {
                 }
             }
         }
-        if self.credential_cookie_event(&value) {
+        if self.credential_read_cookie_event(&value) {
             shield::strip_credential_cookies(&self.guard, &mut value["params"], true);
         }
         if !terminal { self.visible_network(&value); }
@@ -6331,10 +6331,10 @@ impl Cdp {
         }
     }
 
-    fn credential_cookie_event(&self, value: &Value) -> bool {
+    fn credential_read_cookie_event(&self, value: &Value) -> bool {
         let method = value.get("method").and_then(Value::as_str).unwrap_or("");
         if !method.starts_with("Network.") && !method.starts_with("Fetch.") { return false }
-        shield::credential_cookie_event(&self.guard, &value["params"], &self.event_urls(value))
+        shield::credential_read_cookie_event(&self.guard, &value["params"], &self.event_urls(value))
     }
 
     fn event_urls(&self, value: &Value) -> Vec<String> {
@@ -6804,7 +6804,7 @@ impl Cdp {
                 && self.ordinary_redirect_url(&paused.url)).then(|| paused.url.clone());
             shield::redact_strings(&self.guard, &mut value);
             if let Some(url) = ordinary_url { value["params"]["request"]["url"] = json!(url); }
-            if self.credential_cookie_event(&value) { shield::strip_credential_cookies(&self.guard, &mut value["params"], true); }
+            if self.credential_read_cookie_event(&value) { shield::strip_credential_cookies(&self.guard, &mut value["params"], true); }
             paused = Paused::from_event(&value).unwrap();
             self.requests.insert(paused.request_id.clone(), loaded_protected || initiated);
             if let Some(network) = &paused.network_id {
@@ -7561,6 +7561,7 @@ mod tests {
     include!("nested_oopif_test.rs");
     include!("response_cookie_test.rs");
     include!("credential_origins_test.rs");
+    include!("signin_read_test.rs");
     include!("popup_error_attach_test.rs");
     include!("interim_lock_test.rs");
     include!("lagging_attach_test.rs");

@@ -569,30 +569,36 @@ fn host_of(text: &str) -> Option<String> {
         .and_then(|url| url.host_str().map(str::to_string))
 }
 
-fn site_protected(guard: &Protected, site: &str) -> bool {
-    url_protected(guard, site) || host_of(site).is_some_and(|host| guard.cookie_domain(&host))
+fn site_read_guarded(guard: &Protected, site: &str) -> bool {
+    url_protected(guard, site) || host_of(site).is_some_and(|host| guard.cookie_read_domain(&host))
 }
 
-pub fn cookie_protected(guard: &Protected, cookie: &Value) -> bool {
-    if let Some(domain) = cookie.get("domain").and_then(|v| v.as_str()) {
-        if guard.cookie_scope(domain) {
-            return true;
+fn site_write_guarded(guard: &Protected, site: &str) -> bool {
+    url_protected(guard, site) || host_of(site).is_some_and(|host| guard.cookie_write_domain(&host))
+}
+
+pub fn cookie_read_guarded(guard: &Protected, cookie: &Value) -> bool {
+    cookie.get("domain").and_then(Value::as_str).is_some_and(|domain| guard.cookie_read_scope(domain))
+        || cookie.get("url").and_then(Value::as_str).is_some_and(|url| {
+            url_protected(guard, url) || host_of(url).is_some_and(|host| guard.cookie_read_domain(&host)) || guard.credential_read_url(url)
+        })
+        || match cookie.get("partitionKey") {
+            Some(Value::String(site)) => site_read_guarded(guard, site),
+            Some(key) => key.get("topLevelSite").and_then(Value::as_str).is_some_and(|site| site_read_guarded(guard, site)),
+            None => false,
         }
-    }
-    if let Some(url) = cookie.get("url").and_then(|v| v.as_str()) {
-        if url_protected(guard, url) || host_of(url).is_some_and(|host| guard.cookie_domain(&host)) || guard.credential_url(url)
-        {
-            return true;
+}
+
+pub fn cookie_write_guarded(guard: &Protected, cookie: &Value) -> bool {
+    cookie.get("domain").and_then(Value::as_str).is_some_and(|domain| guard.cookie_write_scope(domain))
+        || cookie.get("url").and_then(Value::as_str).is_some_and(|url| {
+            url_protected(guard, url) || host_of(url).is_some_and(|host| guard.cookie_write_domain(&host)) || guard.credential_url(url)
+        })
+        || match cookie.get("partitionKey") {
+            Some(Value::String(site)) => site_write_guarded(guard, site),
+            Some(key) => key.get("topLevelSite").and_then(Value::as_str).is_some_and(|site| site_write_guarded(guard, site)),
+            None => false,
         }
-    }
-    match cookie.get("partitionKey") {
-        Some(Value::String(site)) => site_protected(guard, site),
-        Some(key) => key
-            .get("topLevelSite")
-            .and_then(|v| v.as_str())
-            .is_some_and(|site| site_protected(guard, site)),
-        None => false,
-    }
 }
 
 pub fn command_url_refusal<'a>(guard: &'a Protected, params: &Value, method: &str) -> Option<&'a str> {
@@ -661,8 +667,8 @@ fn loaded_urls_in(guard: &Protected, value: &Value, scope: LoadedScope) -> bool 
 
 pub fn cookie_refused(guard: &Protected, params: &Value) -> bool {
     match params.get("cookies").and_then(|v| v.as_array()) {
-        Some(cookies) => cookies.iter().any(|cookie| cookie_protected(guard, cookie)),
-        None => cookie_protected(guard, params),
+        Some(cookies) => cookies.iter().any(|cookie| cookie_write_guarded(guard, cookie)),
+        None => cookie_write_guarded(guard, params),
     }
 }
 
@@ -678,6 +684,16 @@ fn credential_cookie(guard: &Protected, cookie: &Value, url_under: bool) -> bool
         || match cookie.get("partitionKey") {
             Some(Value::String(site)) => guard.credential_site(site),
             Some(key) => key.get("topLevelSite").and_then(Value::as_str).is_some_and(|site| guard.credential_site(site)),
+            None => false,
+        }
+}
+
+fn credential_read_cookie(guard: &Protected, cookie: &Value) -> bool {
+    cookie.get("domain").and_then(Value::as_str).is_some_and(|domain| guard.credential_read_cookie_domain(domain))
+        || cookie.get("url").and_then(Value::as_str).is_some_and(|url| guard.credential_read_cookie_url(url))
+        || match cookie.get("partitionKey") {
+            Some(Value::String(site)) => guard.credential_read_site(site),
+            Some(key) => key.get("topLevelSite").and_then(Value::as_str).is_some_and(|site| guard.credential_read_site(site)),
             None => false,
         }
 }
@@ -727,9 +743,9 @@ fn cookie_issue_hidden(guard: &Protected, details: &Value) -> bool {
     if urls.is_empty() && domain.is_none() && attributes.is_empty() {
         return true;
     }
-    urls.iter().any(|url| guard.cookie_url(&web_socket_as_http(url)))
-        || domain.is_some_and(|domain| guard.cookie_scope(domain))
-        || attributes.iter().any(|domain| guard.cookie_scope(domain))
+    urls.iter().any(|url| guard.cookie_read_url(&web_socket_as_http(url)))
+        || domain.is_some_and(|domain| guard.cookie_read_scope(domain))
+        || attributes.iter().any(|domain| guard.cookie_read_scope(domain))
 }
 
 pub fn audit_cookie_hidden(guard: &Protected, event: &Value) -> bool {
@@ -762,14 +778,14 @@ fn redact_cookie_lines(text: &str) -> String {
     }).collect()
 }
 
-pub fn credential_associated(guard: &Protected, params: &Value) -> bool {
+pub fn credential_read_associated(guard: &Protected, params: &Value) -> bool {
     params.get("associatedCookies").and_then(Value::as_array).into_iter().flatten()
-        .any(|item| item.get("cookie").is_some_and(|cookie| credential_cookie(guard, cookie, true)))
-        || params.pointer("/cookiePartitionKey/topLevelSite").and_then(Value::as_str).is_some_and(|site| guard.credential_site(site))
+        .any(|item| item.get("cookie").is_some_and(|cookie| credential_read_cookie(guard, cookie)))
+        || params.pointer("/cookiePartitionKey/topLevelSite").and_then(Value::as_str).is_some_and(|site| guard.credential_read_site(site))
 }
 
-pub fn credential_cookie_event(guard: &Protected, params: &Value, urls: &[String]) -> bool {
-    urls.is_empty() || urls.iter().any(|url| guard.credential_cookie_url(&web_socket_as_http(url))) || credential_associated(guard, params)
+pub fn credential_read_cookie_event(guard: &Protected, params: &Value, urls: &[String]) -> bool {
+    urls.is_empty() || urls.iter().any(|url| guard.credential_read_cookie_url(&web_socket_as_http(url))) || credential_read_associated(guard, params)
 }
 
 fn strip_cookie_lines(text: &str) -> String {
@@ -792,7 +808,7 @@ pub fn strip_credential_cookies(guard: &Protected, value: &mut Value, remove: bo
         Value::Object(map) => {
             for key in ["associatedCookies", "blockedCookies", "exemptedCookies"] {
                 if let Some(Value::Array(items)) = map.get_mut(key) {
-                    items.retain(|item| item.get("cookie").is_some_and(|cookie| !cookie_protected(guard, cookie)));
+                    items.retain(|item| item.get("cookie").is_some_and(|cookie| !cookie_read_guarded(guard, cookie)));
                 }
             }
             if remove {
@@ -814,7 +830,7 @@ pub fn strip_credential_cookies(guard: &Protected, value: &mut Value, remove: bo
 
 pub fn drop_protected_cookies(guard: &Protected, result: &mut Value) {
     if let Some(cookies) = result.get_mut("cookies").and_then(|v| v.as_array_mut()) {
-        cookies.retain(|cookie| !cookie_protected(guard, cookie));
+        cookies.retain(|cookie| !cookie_read_guarded(guard, cookie));
     }
 }
 
@@ -847,12 +863,21 @@ fn cookie_line_usable(line: &str) -> bool {
         })
 }
 
-fn line_scope_hidden(guard: &Protected, line: &str, base: &str) -> bool {
+fn line_read_hidden(guard: &Protected, line: &str, base: &str) -> bool {
     let domains = domain_attributes(line);
     if domains.is_empty() {
-        host_of(&web_socket_as_http(base)).is_none_or(|host| guard.cookie_scope(&host))
+        host_of(&web_socket_as_http(base)).is_none_or(|host| guard.cookie_read_scope(&host))
     } else {
-        domains.iter().any(|domain| guard.cookie_scope(domain))
+        domains.iter().any(|domain| guard.cookie_read_scope(domain))
+    }
+}
+
+fn line_write_hidden(guard: &Protected, line: &str, base: &str) -> bool {
+    let domains = domain_attributes(line);
+    if domains.is_empty() {
+        host_of(&web_socket_as_http(base)).is_none_or(|host| guard.cookie_write_scope(&host))
+    } else {
+        domains.iter().any(|domain| guard.cookie_write_scope(domain))
     }
 }
 
@@ -866,12 +891,16 @@ fn credential_line_scope(guard: &Protected, line: &str, base: &str) -> bool {
     }
 }
 
-pub fn set_cookie_hidden(guard: &Protected, value: &str, base: &str) -> bool {
-    !cookie_line_shaped(value) || guard.url(base) || value.lines().any(|line| line_scope_hidden(guard, line, base))
+pub fn set_cookie_read_hidden(guard: &Protected, value: &str, base: &str) -> bool {
+    !cookie_line_shaped(value) || guard.url(base) || value.lines().any(|line| line_read_hidden(guard, line, base))
 }
 
-pub fn cookie_line_hidden(guard: &Protected, line: &str, base: &str) -> bool {
-    !cookie_line_usable(line) || set_cookie_hidden(guard, line, base)
+pub fn set_cookie_write_hidden(guard: &Protected, value: &str, base: &str) -> bool {
+    !cookie_line_shaped(value) || guard.url(base) || value.lines().any(|line| line_write_hidden(guard, line, base))
+}
+
+pub fn cookie_line_read_hidden(guard: &Protected, line: &str, base: &str) -> bool {
+    !cookie_line_usable(line) || set_cookie_read_hidden(guard, line, base)
 }
 
 fn cookie_entry_hidden(guard: &Protected, item: &Value, bases: &[String]) -> bool {
@@ -880,13 +909,13 @@ fn cookie_entry_hidden(guard: &Protected, item: &Value, bases: &[String]) -> boo
     if cookie.is_none() && line.is_none() {
         return true;
     }
-    if cookie.is_some_and(|cookie| ["name", "value", "domain"].iter().any(|key| cookie.get(*key).and_then(Value::as_str).is_none()) || cookie_protected(guard, cookie)) {
+    if cookie.is_some_and(|cookie| ["name", "value", "domain"].iter().any(|key| cookie.get(*key).and_then(Value::as_str).is_none()) || cookie_read_guarded(guard, cookie)) {
         return true;
     }
     match line {
         None => false,
-        Some(Value::String(text)) if bases.is_empty() => cookie_line_hidden(guard, text, ""),
-        Some(Value::String(text)) => bases.iter().any(|base| cookie_line_hidden(guard, text, base)),
+        Some(Value::String(text)) if bases.is_empty() => cookie_line_read_hidden(guard, text, ""),
+        Some(Value::String(text)) => bases.iter().any(|base| cookie_line_read_hidden(guard, text, base)),
         Some(_) => true,
     }
 }
@@ -1108,7 +1137,7 @@ pub fn response_cookie_refused(guard: &Protected, method: &str, params: &Value, 
         None => true,
         Some(lines) => lines
             .iter()
-            .any(|line| !cookie_line_parseable(line) || set_cookie_hidden(guard, line, base)),
+            .any(|line| !cookie_line_parseable(line) || set_cookie_write_hidden(guard, line, base)),
     }
 }
 
@@ -1130,7 +1159,7 @@ fn cookie_event_base(event: &Value, urls: &std::collections::BTreeMap<String, St
 
 pub fn redact_cookie_events(guard: &Protected, events: &mut Vec<Value>, jar: &Value) {
     let cookies: Vec<&Value> = jar.get("cookies").and_then(Value::as_array).into_iter().flatten().collect();
-    let mut protected_values: Vec<String> = cookies.iter().filter(|cookie| cookie_protected(guard, cookie))
+    let mut protected_values: Vec<String> = cookies.iter().filter(|cookie| cookie_read_guarded(guard, cookie))
         .filter_map(|cookie| cookie.get("value").and_then(Value::as_str)).filter(|value| !value.is_empty()).map(str::to_string).collect();
     let urls: std::collections::BTreeMap<String, String> = events.iter().filter_map(|event| {
         Some((event.pointer("/params/requestId")?.as_str()?.to_string(), event.pointer("/params/request/url")?.as_str()?.to_string()))
@@ -1141,7 +1170,7 @@ pub fn redact_cookie_events(guard: &Protected, events: &mut Vec<Value>, jar: &Va
             if let Some(headers) = event.pointer(pointer).and_then(Value::as_object) {
                 for (_, value) in headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie")) {
                     for line in value.as_str().unwrap_or_default().lines() {
-                        if set_cookie_hidden(guard, line, &base) {
+                        if set_cookie_read_hidden(guard, line, &base) {
                             if let Some((_, value)) = line.split(';').next().unwrap_or_default().split_once('=') {
                                 let value = value.trim();
                                 if !value.is_empty() {
@@ -1166,7 +1195,7 @@ pub fn redact_cookie_events(guard: &Protected, events: &mut Vec<Value>, jar: &Va
             for (name, value) in headers {
                 let Some(text) = value.as_str() else { continue; };
                 let hidden = if name.eq_ignore_ascii_case("set-cookie") {
-                    set_cookie_hidden(guard, text, &base)
+                    set_cookie_read_hidden(guard, text, &base)
                 } else if name.eq_ignore_ascii_case("cookie") {
                     text.split(';').any(|pair| {
                         let Some((name, value)) = pair.trim().split_once('=') else { return true; };
@@ -1174,8 +1203,8 @@ pub fn redact_cookie_events(guard: &Protected, events: &mut Vec<Value>, jar: &Va
                             cookie.get("name").and_then(Value::as_str) == Some(name.trim())
                                 && cookie.get("value").and_then(Value::as_str) == Some(value.trim())
                         }).collect();
-                        if matching.is_empty() { guard.cookie_url(&base) } else {
-                            matching.iter().any(|cookie| cookie_protected(guard, cookie))
+                        if matching.is_empty() { guard.cookie_read_url(&base) } else {
+                            matching.iter().any(|cookie| cookie_read_guarded(guard, cookie))
                         }
                     })
                 } else { false };
@@ -1292,8 +1321,9 @@ mod tests {
         for (bases, kept) in [
             (vec!["https://shop.example.test/api".to_string()], true),
             (vec!["wss://shop.example.test/socket".to_string()], true),
-            (vec!["https://ims-na1.adobelogin.com/ims".to_string()], false),
-            (vec!["https://shop.example.test/".to_string(), "https://ims-na1.adobelogin.com/".to_string()], false),
+            (vec!["https://ims-na1.adobelogin.com/ims".to_string()], true),
+            (vec!["https://shop.example.test/".to_string(), "https://ims-na1.adobelogin.com/".to_string()], true),
+            (vec!["https://shop.example.test/".to_string(), "https://vault.sliccy.ai/".to_string()], false),
             (vec!["https://seven.sliccy.ai/".to_string()], false),
             (vec!["not a url".to_string()], false),
             (vec![], false),
@@ -1308,8 +1338,8 @@ mod tests {
         let mut params = json!({"blockedCookies":"id=VALUE; Domain=.adobelogin.com"});
         strip_cookie_lists(&guard, &mut params, &[]);
         assert_eq!(params["blockedCookies"], json!([]));
-        for (line, hidden) in [("a=b", false), ("a=b; Domain=.adobelogin.com", true), ("a", true), ("a=", true), ("=b", true), ("", true), ("a=b\nc", true)] {
-            assert_eq!(cookie_line_hidden(&guard, line, "https://shop.example.test/"), hidden, "{line:?}");
+        for (line, hidden) in [("a=b", false), ("a=b; Domain=.adobelogin.com", false), ("a=b; Domain=.sliccy.ai", true), ("a=b; Domain=ai", true), ("a", true), ("a=", true), ("=b", true), ("", true), ("a=b\nc", true)] {
+            assert_eq!(cookie_line_read_hidden(&guard, line, "https://shop.example.test/"), hidden, "{line:?}");
         }
     }
 
@@ -2995,4 +3025,148 @@ mod tests {
         );
         cleanup.finish();
     }
+    fn main_cookie_domain(guard: &Protected, domain: &str) -> bool {
+        guard.protected_cookie_domain(domain) || guard.credential_cookie_domain(domain)
+    }
+
+    fn main_cookie_scope(guard: &Protected, domain: &str) -> bool {
+        crate::protected::canonical_cookie_domain(domain).is_none_or(|host| main_cookie_domain(guard, &host))
+    }
+
+    fn main_site_protected(guard: &Protected, site: &str) -> bool {
+        url_protected(guard, site) || host_of(site).is_some_and(|host| main_cookie_domain(guard, &host))
+    }
+
+    fn main_cookie_protected(guard: &Protected, cookie: &Value) -> bool {
+        if cookie.get("domain").and_then(Value::as_str).is_some_and(|domain| main_cookie_scope(guard, domain)) {
+            return true;
+        }
+        if let Some(url) = cookie.get("url").and_then(Value::as_str) {
+            if url_protected(guard, url) || host_of(url).is_some_and(|host| main_cookie_domain(guard, &host)) || guard.credential_url(url) {
+                return true;
+            }
+        }
+        match cookie.get("partitionKey") {
+            Some(Value::String(site)) => main_site_protected(guard, site),
+            Some(key) => key.get("topLevelSite").and_then(Value::as_str).is_some_and(|site| main_site_protected(guard, site)),
+            None => false,
+        }
+    }
+
+    fn main_cookie_refused(guard: &Protected, params: &Value) -> bool {
+        match params.get("cookies").and_then(Value::as_array) {
+            Some(cookies) => cookies.iter().any(|cookie| main_cookie_protected(guard, cookie)),
+            None => main_cookie_protected(guard, params),
+        }
+    }
+
+    fn main_set_cookie_hidden(guard: &Protected, value: &str, base: &str) -> bool {
+        !cookie_line_shaped(value) || guard.url(base) || value.lines().any(|line| {
+            let domains = domain_attributes(line);
+            if domains.is_empty() {
+                host_of(&web_socket_as_http(base)).is_none_or(|host| main_cookie_scope(guard, &host))
+            } else {
+                domains.iter().any(|domain| main_cookie_scope(guard, domain))
+            }
+        })
+    }
+
+    fn main_response_cookie_refused(guard: &Protected, method: &str, params: &Value, base: &str) -> bool {
+        match response_set_cookie_lines(method, params) {
+            None => true,
+            Some(lines) => lines.iter().any(|line| !cookie_line_parseable(line) || main_set_cookie_hidden(guard, line, base)),
+        }
+    }
+
+    fn differential_guards() -> Vec<Protected> {
+        let vectors = slicc_browsers::protected::vectors();
+        let origins: Vec<&str> = vectors.origins.iter().map(String::as_str).collect();
+        let listing = ["https://ims-na1.adobelogin.com", "https://seven.sliccy.ai", "https://vault.sliccy.ai", "https://sliccy.ai", "https://ai", "https://bad_host.unlisted.test", "https://localhost"];
+        vec![
+            Protected::default(),
+            Protected::new(&origins),
+            Protected::default().with_credential_origins(&listing, "slicc: refused: this origin holds sign-in credentials"),
+            Protected::new(&origins).with_credential_origins(&listing, "slicc: refused: this origin holds sign-in credentials"),
+        ]
+    }
+
+    fn differential_corpus() -> (Vec<String>, Vec<String>) {
+        let vectors = slicc_browsers::protected::vectors();
+        let mut domains: Vec<String> = vectors.cookie_domains.iter().map(|item| item.domain.clone()).collect();
+        domains.extend([
+            "ims-na1.adobelogin.com", ".ims-na1.adobelogin.com", "x.ims-na1.adobelogin.com", "adobelogin.com", ".adobelogin.com", "com", ".com",
+            "ims-na1-stg1.adobelogin.com", "evil-adobelogin.com", "adobelogin.com.evil.test", "IMS-NA1.ADOBELOGIN.COM.", "sliccy.ai", ".sliccy.ai",
+            "seven.sliccy.ai", "vault.sliccy.ai", "bios.sliccy.ai", "ai", ".ai", "", ".", "bad_host.unlisted.test", "unlisted.test", "localhost",
+            "127.0.0.1", "[::1]", "example.test", ".example.test",
+        ].map(str::to_string));
+        let mut urls: Vec<String> = vectors.urls.iter().map(|item| item.url.clone()).collect();
+        urls.extend(domains.iter().flat_map(|domain| {
+            let host = domain.trim_start_matches('.');
+            [format!("https://{host}/"), format!("http://{host}:8080/path"), format!("wss://{host}/ws")]
+        }));
+        urls.extend(["not a url", "", "null", "about:blank", "data:text/plain,x", "https://user:pass@ims-na1.adobelogin.com/", "https://ims-na1.adobelogin.com%2F"].map(str::to_string));
+        (domains, urls)
+    }
+
+    #[test]
+    fn differential_write_refusals_match_main_for_every_write_method() {
+        let (domains, urls) = differential_corpus();
+        let mut cookies = Vec::new();
+        for domain in &domains {
+            cookies.push(json!({"name":"n","value":"v","domain":domain,"path":"/"}));
+        }
+        for url in &urls {
+            cookies.push(json!({"name":"n","value":"v","url":url}));
+            cookies.push(json!({"name":"n","value":"v","domain":"example.test","partitionKey":url}));
+            cookies.push(json!({"name":"n","value":"v","domain":"example.test","partitionKey":{"topLevelSite":url,"hasCrossSiteAncestor":true}}));
+        }
+        let mut checked = 0;
+        let mut credential_only = 0;
+        for guard in differential_guards() {
+            for cookie in &cookies {
+                for method in ["Network.setCookie", "Network.setCookies", "Network.deleteCookies", "Page.deleteCookie", "Storage.setCookies"] {
+                    let params = if matches!(method, "Network.setCookies" | "Storage.setCookies") { json!({"cookies":[cookie]}) } else { cookie.clone() };
+                    let old = main_cookie_refused(&guard, &params);
+                    let credential = credential_cookie_refused(&guard, method, &params);
+                    let new = cookie_refused(&guard, &params);
+                    assert_eq!(new, old, "{method} {params}");
+                    assert_eq!(credential || new, credential || old, "{method} {params}");
+                    if credential && !old {
+                        credential_only += 1;
+                    } else {
+                        assert_eq!(old, credential || new, "{method} {params}");
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 10_000, "{checked}");
+        eprintln!("differential write rows: {checked} checked, {credential_only} refused by the credential half alone on main and now");
+    }
+
+    #[test]
+    fn differential_response_cookie_writers_match_main() {
+        let (domains, urls) = differential_corpus();
+        let mut lines = vec!["a=b".to_string(), "a=b; Path=/".to_string(), "garbage".to_string(), "".to_string(), "a=b\nc=d; Domain=.sliccy.ai".to_string()];
+        lines.extend(domains.iter().map(|domain| format!("a=b; Domain={domain}")));
+        let mut checked = 0;
+        for guard in differential_guards() {
+            for line in &lines {
+                for base in &urls {
+                    for (method, params) in [
+                        ("Fetch.fulfillRequest", json!({"responseCode":200,"responseHeaders":[{"name":"Set-Cookie","value":line}]})),
+                        ("Fetch.continueResponse", json!({"responseHeaders":[{"name":"set-cookie","value":line}]})),
+                        ("Network.continueInterceptedRequest", json!({"headers":{"Set-Cookie":line}})),
+                    ] {
+                        assert_eq!(response_cookie_refused(&guard, method, &params, base), main_response_cookie_refused(&guard, method, &params, base), "{method} {line} {base}");
+                        assert_eq!(set_cookie_write_hidden(&guard, line, base), main_set_cookie_hidden(&guard, line, base), "{line} {base}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 10_000, "{checked}");
+        eprintln!("differential response writer rows: {checked} checked");
+    }
+
 }

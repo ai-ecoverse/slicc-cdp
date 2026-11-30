@@ -19,15 +19,8 @@ const wasm = path.join(root, 'target/wasm32-wasip1/debug');
 const credentialRefusal = 'slicc: refused: this origin holds sign-in credentials\n';
 const idp = 'https://ims-na1.adobelogin.com';
 const shop = 'https://shop.example.test';
-const secrets = [
-  'fixture-idp-host',
-  'fixture-idp-parent',
-  'fixture-idp-stage',
-  'fixture-idp-chip',
-  'fixture-idp-request',
-  'fixture-idp-response',
-  'fixture-idp-local',
-];
+const protectedRefusal = "slicc: refused: cookies on seven's origin\n";
+const secrets = ['fixture-idp-local', 'fixture-seven-sid', 'fixture-sliccy-parent'];
 
 function cookie(name, value, domain, extra = {}) {
   return {
@@ -58,6 +51,8 @@ const jar = [
   cookie('lookalike', 'fixture-lookalike', 'evil-adobelogin.com'),
   cookie('adobe', 'fixture-adobe', '.adobe.com'),
   cookie('auth', 'fixture-adobe-auth', 'auth.services.adobe.com'),
+  cookie('seven', 'fixture-seven-sid', 'seven.sliccy.ai'),
+  cookie('sliccy', 'fixture-sliccy-parent', '.sliccy.ai'),
 ];
 
 const traffic = [
@@ -233,54 +228,100 @@ async function withBrowser(kind, body) {
 }
 
 for (const kind of ['native', 'wasi']) {
-  test(`${kind}: credential-origin cookies are withheld from cookie commands, state-save and request headers`, {
+  test(`${kind}: credential-origin cookies are read like ordinary ones while their writes stay refused`, {
     timeout: 120_000,
   }, async () => {
     await withBrowser(kind, async ({ fake, runner, ok, refused }) => {
       await ok(['open', `${shop}/app`]);
       const listed = await ok(['cookie-list']);
-      assert.ok(listed.includes('sid=fixture-shop-sid'), listed);
-      assert.ok(listed.includes('lookalike=fixture-lookalike'), listed);
-      assert.ok(listed.includes('adobe=fixture-adobe (domain: .adobe.com'), listed);
-      assert.ok(listed.includes('auth=fixture-adobe-auth'), listed);
-      assert.equal(await ok(['cookie-get', 'host']), "Cookie 'host' not found\n");
-      assert.equal(await ok(['cookie-get', 'parent']), "Cookie 'parent' not found\n");
+      for (const line of [
+        'sid=fixture-shop-sid (domain: shop.example.test, path: /)',
+        'host=fixture-idp-host (domain: ims-na1.adobelogin.com, path: /)',
+        'parent=fixture-idp-parent (domain: .adobelogin.com, path: /)',
+        'stage=fixture-idp-stage (domain: ims-na1-stg1.adobelogin.com, path: /)',
+        'chip=fixture-idp-chip (domain: widget.example.test, path: /)',
+        'lookalike=fixture-lookalike (domain: evil-adobelogin.com, path: /)',
+        'adobe=fixture-adobe (domain: .adobe.com, path: /)',
+        'auth=fixture-adobe-auth (domain: auth.services.adobe.com, path: /)',
+      ])
+        assert.ok(listed.includes(line), `${line}\n${listed}`);
+      assert.equal(
+        await ok(['cookie-get', 'host']),
+        'host=fixture-idp-host (domain: ims-na1.adobelogin.com, path: /, httpOnly: true, secure: true, sameSite: Lax)\n'
+      );
+      assert.equal(
+        await ok(['cookie-get', 'parent']),
+        'parent=fixture-idp-parent (domain: .adobelogin.com, path: /, httpOnly: false, secure: true, sameSite: Lax)\n'
+      );
+      assert.equal(await ok(['cookie-get', 'seven']), "Cookie 'seven' not found\n");
+      assert.equal(await ok(['cookie-get', 'sliccy']), "Cookie 'sliccy' not found\n");
+      assert.equal(
+        await ok(['cookie-list', '--domain', '.adobelogin.com']),
+        'host=fixture-idp-host (domain: ims-na1.adobelogin.com, path: /)\n' +
+          'parent=fixture-idp-parent (domain: .adobelogin.com, path: /)\n' +
+          'stage=fixture-idp-stage (domain: ims-na1-stg1.adobelogin.com, path: /)\n'
+      );
+      assert.equal(
+        await ok(['cookie-list', '--domain', 'ims-na1.adobelogin.com']),
+        'host=fixture-idp-host (domain: ims-na1.adobelogin.com, path: /)\n'
+      );
       for (const domain of [
         '.adobelogin.com',
         'adobelogin.com',
         'ims-na1.adobelogin.com',
         'IMS-NA1-STG1.ADOBELOGIN.COM',
-      ]) {
+      ])
         assert.equal(
           await refused(['cookie-set', 'probe', 'fixture-value', '--domain', domain]),
           credentialRefusal,
           domain
         );
-        assert.equal(await refused(['cookie-list', '--domain', domain]), credentialRefusal, domain);
+      for (const domain of ['sliccy.ai', '.sliccy.ai', 'seven.sliccy.ai', 'ai']) {
+        assert.equal(await refused(['cookie-list', '--domain', domain]), protectedRefusal, domain);
+        assert.equal(
+          await refused(['cookie-set', 'probe', 'fixture-value', '--domain', domain]),
+          protectedRefusal,
+          domain
+        );
       }
       await ok(['cookie-set', 'probe', 'fixture-value', '--domain', 'x.ims-na1.adobelogin.com']);
       await ok(['cookie-set', 'probe', 'fixture-value', '--domain', '.adobe.com']);
       await ok(['cookie-set', 'probe', 'fixture-value', '--domain', 'auth.services.adobe.com']);
       await ok(['cookie-delete', 'parent']);
       await ok(['cookie-clear']);
-      assert.ok(fake.jar.some((item) => item.value === 'fixture-idp-host'));
-      assert.ok(fake.jar.some((item) => item.value === 'fixture-idp-parent'));
+      for (const value of [
+        'fixture-idp-host',
+        'fixture-idp-parent',
+        'fixture-idp-stage',
+        'fixture-idp-chip',
+        'fixture-seven-sid',
+        'fixture-sliccy-parent',
+      ])
+        assert.ok(
+          fake.jar.some((item) => item.value === value),
+          value
+        );
       assert.ok(!fake.jar.some((item) => item.value === 'fixture-adobe'));
       assert.ok(!fake.jar.some((item) => item.value === 'fixture-shop-sid'));
-      const headers = await ok(['request-headers', '1']);
-      assert.ok(!headers.includes('fixture-idp'), headers);
-      const ordinary = await ok(['request-headers', '2']);
-      assert.ok(ordinary.includes('sid='), ordinary);
-      const response = await ok(['response-headers', '1']);
-      assert.ok(!response.includes('fixture-idp'), response);
+      assert.equal(
+        await ok(['request-headers', '1']),
+        'cookie: parent=fixture-idp-parent\nCookie values are from the current cookie jar, not necessarily from this request.\n'
+      );
+      assert.equal(await ok(['request-headers', '2']), 'cookie: sid=[redacted]\n');
+      assert.equal(
+        await ok(['response-headers', '1']),
+        'set-cookie: host=[redacted]; Domain=adobelogin.com; Path=/ims/check/v6\n'
+      );
       fake.jar.push(cookie('again', 'fixture-shop-again', 'shop.example.test'));
       await ok(['state-save', 'state.json']);
-      const saved = await runner.read('state.json');
-      assert.ok(saved.includes('fixture-shop-again'), saved);
-      assert.ok(
-        !JSON.parse(saved).cookies.some((item) => /(^|\.)adobelogin\.com$/.test(item.domain)),
-        saved
-      );
+      const saved = JSON.parse(await runner.read('state.json'));
+      assert.deepEqual(saved.cookies.map((item) => item.value).sort(), [
+        'fixture-idp-chip',
+        'fixture-idp-host',
+        'fixture-idp-parent',
+        'fixture-idp-stage',
+        'fixture-shop-again',
+      ]);
       await runner.write(
         'idp-cookie.json',
         JSON.stringify({
@@ -327,10 +368,14 @@ for (const kind of ['native', 'wasi']) {
       await ok(['state-save', 'state.json']);
       const saved = JSON.parse(await runner.read('state.json'));
       assert.deepEqual(saved.origins, []);
-      assert.ok(
-        !saved.cookies.some((item) => /(^|\.)adobelogin\.com$/.test(item.domain)),
-        JSON.stringify(saved)
+      assert.deepEqual(
+        saved.cookies
+          .filter((item) => /(^|\.)adobelogin\.com$/.test(item.domain))
+          .map((item) => item.value)
+          .sort(),
+        ['fixture-idp-host', 'fixture-idp-parent', 'fixture-idp-stage']
       );
+      assert.ok(!JSON.stringify(saved).includes('sliccy'), JSON.stringify(saved));
     });
   });
 }

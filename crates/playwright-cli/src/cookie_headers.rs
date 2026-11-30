@@ -37,7 +37,7 @@ pub fn scopes(guard: &Protected, request: &NetRequest, jar: &Value) -> Vec<Value
                     }
                     (domain, path)
                 } else { continue; };
-                if !guard.cookie_scope(&domain) {
+                if !guard.cookie_read_scope(&domain) {
                     scopes.push(json!({ "header": if response { "set-cookie" } else { "cookie" }, "name": name, "domain": domain, "path": path }));
                 }
             }
@@ -47,7 +47,7 @@ pub fn scopes(guard: &Protected, request: &NetRequest, jar: &Value) -> Vec<Value
 }
 
 pub fn saved_scopes(scopes: &[Value]) -> Vec<Value> {
-    scopes.iter().filter(|scope| matches!(field(scope, "header"), "cookie" | "set-cookie") && !Protected::default().cookie_scope(field(scope, "domain")))
+    scopes.iter().filter(|scope| matches!(field(scope, "header"), "cookie" | "set-cookie") && !Protected::default().cookie_read_scope(field(scope, "domain")))
         .map(|scope| json!({ "header": field(scope, "header"), "name": field(scope, "name"), "domain": field(scope, "domain"), "path": field(scope, "path") })).collect()
 }
 
@@ -58,7 +58,7 @@ pub fn hydrate(cdp: &mut Cdp, target: &str, request: &mut NetRequest, command: &
     let current = command != "response-headers"
         && request.request_headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
         && request.cookie_scopes.iter().all(|scope| field(scope, "header") != "cookie")
-        && !cdp.guard().cookie_url(&request.url);
+        && !cdp.guard().cookie_read_url(&request.url);
     if request.cookie_scopes.is_empty() && !current { return Ok(false); }
     let session = cdp::attach(cdp, target)?;
     let result = cdp.call("Network.getAllCookies", json!({}), Some(&session));
@@ -76,7 +76,7 @@ pub fn current_scopes(guard: &Protected, request: &NetRequest, jar: &Value) -> V
         let path = field(cookie, "path");
         let matches_domain = host == domain || field(cookie, "domain").starts_with('.') && host.ends_with(&format!(".{domain}"));
         let matches_path = url.path() == path || url.path().strip_prefix(path).is_some_and(|rest| path.ends_with('/') || rest.starts_with('/'));
-        if !matches_domain || !matches_path || path.is_empty() || guard.cookie_scope(&domain)
+        if !matches_domain || !matches_path || path.is_empty() || guard.cookie_read_scope(&domain)
             || cookie.get("secure").and_then(Value::as_bool) == Some(true) && url.scheme() != "https"
         { return None; }
         Some(json!({ "header": "cookie", "name": field(cookie, "name"), "domain": field(cookie, "domain"), "path": path }))
@@ -92,9 +92,9 @@ pub fn fill(guard: &Protected, request: &mut NetRequest, jar: &Value, command: &
             if !header.eq_ignore_ascii_case(if response { "set-cookie" } else { "cookie" }) { continue; }
             let mut values = Vec::new();
             for scope in request.cookie_scopes.iter().filter(|scope| field(scope, "header").eq_ignore_ascii_case(header)) {
-                if guard.cookie_scope(field(scope, "domain")) { continue; }
+                if guard.cookie_read_scope(field(scope, "domain")) { continue; }
                 let cookie = cookies.iter().find(|cookie| {
-                    !guard.cookie_scope(field(cookie, "domain"))
+                    !guard.cookie_read_scope(field(cookie, "domain"))
                         && field(cookie, "name") == field(scope, "name") && field(cookie, "path") == field(scope, "path")
                         && field(cookie, "domain") == field(scope, "domain")
                         && cookie.get("partitionKey").is_none()
