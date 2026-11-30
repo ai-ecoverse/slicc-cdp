@@ -117,6 +117,9 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     'Page.getFrameTree',
     'Runtime.enable',
     'Fetch.disable',
+    'Page.enable',
+    'Network.enable',
+    'Target.closeTarget',
   ])
     assert.ok(literals(control).includes(method), method);
   assert.ok(literals(content).includes('Network.getResponseBody'));
@@ -125,8 +128,10 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     'Target.targetDestroyed',
     'Page.frameNavigated',
     'Network.requestWillBeSent',
-  ])
+  ]) {
     assert.ok(events.has(event), event);
+    assert.ok(!classified.has(event), event);
+  }
   assert.ok(used.has('Runtime.evaluate'));
   assert.ok(used.has('Fetch.fulfillRequest'));
   assert.ok(used.has('Target.createTarget'));

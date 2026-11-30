@@ -772,15 +772,14 @@ test('slow HAR setup cannot steal an active holder lease after the stale interva
         await waiting;
         await new Promise((resolve) => setTimeout(resolve, 5200));
         fast = harHolder(backend.url, ['har-start', '--tab', 'TAB', file], home);
-        await fast.event('ready');
-        release();
-        slow.child.stdin.end();
-        const rejected = await slow.ended;
+        const rejected = await fast.ended;
         assert.equal(rejected.code, 1, rejected.stdout);
         assert.match(rejected.stderr, /already in progress/);
+        release();
+        await slow.event('ready');
         const stopped = await harCommand(backend.url, ['har-stop'], home);
         assert.equal(stopped.code, 0, stopped.stderr);
-        assert.equal((await fast.ended).code, 0);
+        assert.equal((await slow.ended).code, 0);
       } finally {
         slow.child.kill('SIGKILL');
         fast?.child.kill('SIGKILL');

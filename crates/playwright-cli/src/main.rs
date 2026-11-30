@@ -10,7 +10,9 @@ fn main() {
         cdp_env.as_deref(),
         session_env.as_deref(),
     );
-    print!("{}", output.stdout);
+    if !output.stdout.is_empty() {
+        print!("{}", output.stdout);
+    }
     eprint!("{}", output.stderr);
     std::process::exit(output.code);
 }

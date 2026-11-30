@@ -9,7 +9,7 @@ export const harBinary =
     process.platform === 'win32' ? 'playwright-cli.exe' : 'playwright-cli'
   );
 
-export function harHolder(endpoint, args, cwd, { killMs = 60000 } = {}) {
+export function harHolder(endpoint, args, cwd, { killMs = 60000, stdin = 'pipe' } = {}) {
   const env = {
     ...process.env,
     HOME: cwd,
@@ -23,7 +23,7 @@ export function harHolder(endpoint, args, cwd, { killMs = 60000 } = {}) {
   const child = spawn(harBinary, ['--cdp', endpoint, ...args], {
     cwd,
     env,
-    stdio: ['pipe', 'pipe', 'pipe'],
+    stdio: [stdin, 'pipe', 'pipe'],
   });
   let stdout = '';
   let stderr = '';

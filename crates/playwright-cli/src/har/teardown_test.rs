@@ -500,7 +500,11 @@ fn teardown_drop_after_refusal_checkpoint_failure_and_setup_latch_is_local() {
             "checkpoint" => {
                 let mut holder = holding(&root.0, &cdp, false);
                 holder.path = root.0.clone();
-                assert!(holder.run(&mut cdp, &Session::default(), "", None).is_err());
+                let message = holder.start(&cdp).err().unwrap();
+                assert_eq!(
+                    setup::refused(&mut cdp, Some("S"), Some(&holder), message.into(), |_| {}).code,
+                    1
+                );
                 assert!(!holder.announced);
             }
             "latch" => {
@@ -510,12 +514,26 @@ fn teardown_drop_after_refusal_checkpoint_failure_and_setup_latch_is_local() {
                     Err(crate::net::RECEIVE_LIMITED.into())
                 );
                 assert_eq!(
-                    refused(&mut cdp, Some("S"), "setup failed", |_| {}).stderr,
+                    setup::refused(
+                        &mut cdp,
+                        Some("S"),
+                        None,
+                        String::from("setup failed").into(),
+                        |_| {}
+                    )
+                    .stderr,
                     crate::net::RECEIVE_LIMITED
                 );
             }
             _ => assert_eq!(
-                refused(&mut cdp, None, "setup failed", |_| {}).stderr,
+                setup::refused(
+                    &mut cdp,
+                    None,
+                    None,
+                    String::from("setup failed").into(),
+                    |_| {}
+                )
+                .stderr,
                 "setup failed\n"
             ),
         }
@@ -529,11 +547,65 @@ fn teardown_unwinding_an_armed_recording_only_closes_the_transport() {
     let (mut cdp, peer) = capped_client(Vec::new());
     let before = peer.borrow().methods.len();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        refused(&mut cdp, None, "setup failed", |_| {
-            panic!("holder interrupted")
-        });
+        setup::refused(
+            &mut cdp,
+            None,
+            None,
+            String::from("setup failed").into(),
+            |_| panic!("holder interrupted"),
+        );
     }));
     assert!(result.is_err());
     assert_eq!(peer.borrow().methods.len(), before);
     assert_eq!(peer.borrow().shutdowns, 1);
+}
+
+fn assert_watch_before_stop(
+    mut holder: Holder,
+    mut cdp: Cdp,
+    mut input: crate::holder_input::Input,
+    reason: &str,
+) {
+    fs::write(&holder.files.stop, &holder.id).unwrap();
+    let observed = holder.watch(&mut cdp, &Session::default(), "", &mut input);
+    assert_eq!(observed.as_deref(), Ok(reason));
+    holder
+        .end_until(&mut cdp, observed, teardown_deadline(), |stopped| {
+            assert_eq!(stopped["reason"], reason);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn watch_absorbs_target_destruction_before_a_pending_stop() {
+    let root = scratch("closed-before-stop");
+    let (mut cdp, peer) = capped_client(Vec::new());
+    let mut holder = holding(&root.0, &cdp, false);
+    drop(holder.start(&cdp).unwrap());
+    queue(
+        &peer,
+        &[json!({"method":"Target.targetDestroyed","params":{"targetId":holder.target}})],
+    );
+    drain(&mut cdp);
+    assert_watch_before_stop(
+        holder,
+        cdp,
+        Box::new(|| Err(mpsc::TryRecvError::Empty)),
+        "closed",
+    );
+}
+
+#[test]
+fn watch_handles_stdin_eof_before_a_pending_stop() {
+    let root = scratch("stdin-before-stop");
+    let (cdp, _) = capped_client(Vec::new());
+    let mut holder = holding(&root.0, &cdp, false);
+    drop(holder.start(&cdp).unwrap());
+    assert_watch_before_stop(
+        holder,
+        cdp,
+        Box::new(|| Err(mpsc::TryRecvError::Disconnected)),
+        "stdin",
+    );
 }
