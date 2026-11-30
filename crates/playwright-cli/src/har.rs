@@ -3,7 +3,6 @@ use crate::browser;
 use crate::cdp::{self, Cdp};
 use crate::commands::resolve_target;
 use crate::har_lease::{inspect, Lease};
-use crate::route::Glob;
 use crate::session::{self, Session};
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -16,8 +15,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod credential;
+mod filter;
 mod setup;
 
+use filter::FilterSet;
 use setup::hold_inner;
 
 const NONE: &str = "har-stop: no HAR recording in progress\n";
@@ -57,10 +58,8 @@ pub fn precheck(invocation: &Invocation) -> Option<String> {
             return Some(format!("har-start: --{name} must be {} or {}\n", choices[0], choices[1]));
         }
     }
-    if let Some(pattern) = invocation.flags.get("filter").or_else(|| invocation.flags.get("url-filter")) {
-        if pattern.is_empty() || pattern.contains("=>") || pattern.contains("function") || pattern.contains(';') || Glob::parse(pattern).is_err() {
-            return Some("HAR filters accept only a URL glob, not arbitrary JavaScript; use --url-filter '**/api/**' (record: --filter)\n".into());
-        }
+    if let Err(message) = FilterSet::parse(invocation) {
+        return Some(message.into());
     }
     if invocation.flags.get("include-credentials").is_some_and(|value| !matches!(value.as_str(), "true" | "false")) { return Some("har-start: --include-credentials must be true or false\n".into()) }
     if command == "record" {
@@ -288,7 +287,7 @@ struct Holder {
     withheld: bool,
     minimal: bool,
     credentials: bool,
-    filter: Option<Glob>,
+    filter: FilterSet,
 }
 
 impl Holder {
@@ -298,7 +297,7 @@ impl Holder {
 
     fn checkpoint(&mut self, cdp: &Cdp) -> Result<(), String> {
         self.annotate();
-        self.persisted = save(&self.path, &self.entries, cdp.guard())?;
+        self.persisted = save(&self.path, &self.entries, cdp.guard(), &self.filter)?;
         Ok(())
     }
 
@@ -549,7 +548,9 @@ impl Holder {
                     let loader = text(params, "loaderId");
                     if resource == "Document" && loader.is_empty() { continue }
                     if !document_context(cdp.guard(), document_url, loader) { continue }
-                    if self.filter.as_ref().is_some_and(|filter| !filter.matches(text(request, "url"))) { continue }
+                    if !self.filter.matches(text(request, "url")) {
+                        continue;
+                    }
                     self.pending.insert(id.to_string(), Pending {
                         request: request.clone(),
                         response: None,
@@ -686,8 +687,22 @@ impl Holder {
 
 const REQUEST_LIMIT: usize = 10_000;
 
-fn save(path: &Path, entries: &[Value], guard: &cdp_client::protected::Protected) -> Result<usize, String> {
-    let kept: Vec<_> = entries.iter().filter(|entry| ordinary(guard, text(&entry["request"], "url")) && ordinary(guard, text(&entry["response"], "_url")) && !credential::hop(entry)).map(credential::metadata).collect();
+fn save(
+    path: &Path,
+    entries: &[Value],
+    guard: &cdp_client::protected::Protected,
+    filter: &FilterSet,
+) -> Result<usize, String> {
+    let kept: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            ordinary(guard, text(&entry["request"], "url"))
+                && ordinary(guard, text(&entry["response"], "_url"))
+                && !credential::hop(entry)
+        })
+        .map(credential::metadata)
+        .map(|entry| filter.remove_headers(entry))
+        .collect();
     atomic(path, &json!({"log":{"version":"1.2","creator":{"name":"SLICC playwright-cli","version":env!("PLAYWRIGHT_CLI_VERSION")},"entries":kept}}))?;
     Ok(kept.len())
 }
@@ -973,7 +988,7 @@ mod tests {
         let mut holder = Holder {
             files: Files { record: PathBuf::new(), stop: PathBuf::new() }, id: "rec-1".into(), target: "fixture-page".into(), session: Some("S".into()),
             path: PathBuf::new(), main_frame: "F".into(), seen: cdp.events().len(), paused: false, generation: 0, entries: Vec::new(), walls: Vec::new(),
-            pending: BTreeMap::new(), failed: BTreeMap::new(), held: Vec::new(), denied: BTreeSet::new(), persisted: 0, announced: false, embed, withheld: false, minimal: false, credentials: false, filter: None,
+            pending: BTreeMap::new(), failed: BTreeMap::new(), held: Vec::new(), denied: BTreeSet::new(), persisted: 0, announced: false, embed, withheld: false, minimal: false, credentials: false, filter: FilterSet::default(),
         };
         let url = "https://example.test/form";
         let events = [
@@ -1111,12 +1126,12 @@ mod tests {
         let kept = json!({"request":{"url":"https://example.test/kept"},"response":{"_url":"https://example.test/kept"}});
         let omitted = json!({"request":{"url":"https://seven.sliccy.ai/omitted"},"response":{"_url":"https://seven.sliccy.ai/omitted"}});
         let mut entries = vec![kept.clone(), omitted, kept];
-        let persisted = save(&path, &entries, &guard).unwrap();
+        let persisted = save(&path, &entries, &guard, &FilterSet::default()).unwrap();
         assert_eq!(persisted, 2);
         fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
         let writable = fs::write(root.join("probe"), "").is_ok();
         entries.push(json!({"request":{"url":"https://example.test/late"},"response":{"_url":"https://example.test/late"}}));
-        let failed = save(&path, &entries, &guard);
+        let failed = save(&path, &entries, &guard, &FilterSet::default());
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
         if writable { fs::remove_dir_all(root).unwrap(); return }
         let message = failed.unwrap_err();
@@ -1149,7 +1164,7 @@ mod tests {
         let mut holder = Holder {
             files: Files { record: root.join("record.har.json"), stop: root.join("record.har.stop") }, id: "rec-1".into(), target: "fixture-page".into(), session: Some("S".into()),
             path: path.clone(), main_frame: "F".into(), seen: cdp.events().len(), paused: false, generation: 0, entries: Vec::new(), walls: Vec::new(),
-            pending: BTreeMap::new(), failed: BTreeMap::new(), held: Vec::new(), denied: BTreeSet::new(), persisted: 0, announced: false, embed: false, withheld: false, minimal: false, credentials: false, filter: None,
+            pending: BTreeMap::new(), failed: BTreeMap::new(), held: Vec::new(), denied: BTreeSet::new(), persisted: 0, announced: false, embed: false, withheld: false, minimal: false, credentials: false, filter: FilterSet::default(),
         };
         let url = |id: &str| format!("https://example.test/api/{id}");
         let events = [
@@ -1358,7 +1373,7 @@ mod tests {
         Holder {
             files: Files { record: root.join("record.har.json"), stop: root.join("record.har.stop") }, id: "rec-1".into(), target: "fixture-page".into(), session: Some("S".into()),
             path: root.join("traffic.har"), main_frame: "F".into(), seen: cdp.events().len(), paused: false, generation: 0, entries: Vec::new(), walls: Vec::new(),
-            pending: BTreeMap::new(), failed: BTreeMap::new(), held: Vec::new(), denied: BTreeSet::new(), persisted: 0, announced: false, embed, withheld: false, minimal: false, credentials: false, filter: None,
+            pending: BTreeMap::new(), failed: BTreeMap::new(), held: Vec::new(), denied: BTreeSet::new(), persisted: 0, announced: false, embed, withheld: false, minimal: false, credentials: false, filter: FilterSet::default(),
         }
     }
 
@@ -1536,6 +1551,10 @@ mod tests {
         assert_eq!(reattached, Err(crate::net::RECEIVE_LIMITED.to_string()));
         assert!(cdp.receive_limit().is_some());
         undialed(&listener);
+    }
+
+    mod filter_test {
+        include!("har/filter_test.rs");
     }
 
     include!("har/teardown_test.rs");

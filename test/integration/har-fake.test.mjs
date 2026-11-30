@@ -830,6 +830,50 @@ test('HAR refuses protected and unclassifiable selected tabs before any body met
   });
 });
 
+test('HAR filter refusals leave no ready event, lease, control record or archive', async () => {
+  await harFixture(async ({ home, backend }) => {
+    for (const command of [['har-start', 'traffic.har'], ['record']]) {
+      for (const [flags, error] of [
+        ...['', '!', '!{broken', 'function', '!a=>b', '!https://example.test;x'].map((pattern) => [
+          [`--filter=${pattern}`, '--filter=**'],
+          /URL glob, not arbitrary JavaScript/,
+        ]),
+        [Array(65).fill('--filter=!x'), /64 URL patterns/],
+        [[`--filter=!${'é'.repeat(512)}`], /1,024 bytes/],
+        ...['x:y', 'bad name', '', 'a\r\nb', 'ü'].map((name) => [
+          [`--filter-header=${name}`, '--filter-header=ok'],
+          /HTTP token/,
+        ]),
+        [Array(65).fill('--filter-header=x'), /64 header names/],
+        [[`--filter-header=${'x'.repeat(257)}`], /256 bytes/],
+      ]) {
+        const result = await harCommand(backend.url, [...command, ...flags], home);
+        assert.equal(result.code, 1);
+        assert.equal(result.stdout, '');
+        assert.match(result.stderr, error);
+        assert.deepEqual(globSync('**/*', { cwd: home }), []);
+      }
+    }
+    assert.equal(backend.calls.length, 0);
+  });
+});
+
+test('HAR without filter flags matches the base archive byte for byte', async () => {
+  await harFixture(async ({ file, start, request, response, checkpoint }) => {
+    const held = await start();
+    const url = 'https://example.test/api/path?a=b';
+    request('GOLD', url, { Accept: 'text/plain', Cookie: 'private' });
+    response('GOLD', url, { Server: 'fixture', 'Set-Cookie': 'private' });
+    await checkpoint(1);
+    held.child.stdin.end();
+    assert.equal((await held.ended).code, 0);
+    assert.deepEqual(
+      await readFile(file),
+      await readFile(new URL('./fixtures/har-default.har', import.meta.url))
+    );
+  });
+});
+
 test('HAR validates its SLICC options before any browser connection', async () => {
   await harFixture(async ({ home, backend }) => {
     for (const [args, pattern] of [
@@ -1017,6 +1061,35 @@ async function credentialFixture(mode, flags, body) {
     await rm(home, { recursive: true, force: true });
   }
 }
+
+test('both HAR commands apply URL and header filters to each checkpoint', async () => {
+  for (const [command, include] of [
+    ['har-start', '--url-filter=**/{keep,drop,sentinel}'],
+    ['record', '--filter=**/{keep,drop,sentinel}'],
+  ]) {
+    const flags = [
+      include,
+      '--filter=!**/drop',
+      '--filter-header=Authorization',
+      '--include-credentials',
+    ];
+    await credentialFixture(command, flags, async ({ request, response, settle }) => {
+      for (const id of ['keep', 'drop', 'other']) {
+        const url = `https://example.test/${id}`;
+        request(id, url, { Authorization: 'private', Cookie: 'keep' });
+        response(id, url, { authorization: 'private', 'Set-Cookie': 'keep' });
+      }
+      for (const entries of await settle()) {
+        assert.deepEqual(
+          entries.map((e) => e.request.url),
+          ['https://example.test/keep']
+        );
+        assert.deepEqual(entries[0].request.headers, [{ name: 'Cookie', value: 'keep' }]);
+        assert.deepEqual(entries[0].response.headers, [{ name: 'Set-Cookie', value: 'keep' }]);
+      }
+    });
+  }
+});
 
 function assertHar12(text) {
   const { log } = JSON.parse(text);
