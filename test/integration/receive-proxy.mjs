@@ -222,9 +222,11 @@ export async function receiveProxy(upstreamUrl) {
           connection.injected = { at: Date.now(), bytes: frame.bytes.length, forwarded: true };
         if (message && filters.some((filter) => filter(message, connection))) {
           connection.withheld.push(message);
+          const targetId = message.params?.targetId ?? message.params?.targetInfo?.targetId;
           connection.withheldLog.push({
             method: message.method,
             sessionId: message.sessionId ?? null,
+            ...(typeof targetId === 'string' && { targetId }),
             at: Date.now(),
           });
           wake();

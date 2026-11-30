@@ -212,7 +212,11 @@ function holderTimeline(connections, started, stopRequestedAt, holderEndedAt) {
     unanswered,
     withheldAfterStop: {
       counts: counts(withheld.map((event) => event.method)),
-      first: withheld.slice(0, 20).map((event) => ({ m: event.method, ...stamp(event) })),
+      first: withheld.slice(0, 20).map((event) => ({
+        m: event.method,
+        ...stamp(event),
+        ...(event.targetId !== undefined && { t: event.targetId.slice(-6) }),
+      })),
     },
   };
 }
@@ -249,7 +253,7 @@ async function scenario(mode) {
     proxy = await receiveProxy(browser.wsUrl);
     const file = path.join(home, `${mode}.har`);
     held = harHolder(proxy.url, ['har-start', '--tab', target, file], home, { killMs: 240000 });
-    const holderEndTime = mode === 'graceful' ? held.ended.then(() => Date.now()) : null;
+    const holderEndTime = mode === 'forced' ? null : held.ended.then(() => Date.now());
     await within('holder ready', 30000, held.event('ready'));
     await within('holder paused', 30000, held.event('paused'));
     const startLoad = observer.event('Page.loadEventFired', driver);
@@ -317,7 +321,13 @@ async function scenario(mode) {
           message.params?.targetInfo?.type === 'worker'
       )
     );
-    proxy.withhold((message) => typeof message.method === 'string');
+    const protectedDocumentPause = (message) =>
+      message.method === 'Fetch.requestPaused' &&
+      message.params?.resourceType === 'Document' &&
+      message.params?.responseStatusCode === undefined &&
+      String(message.params?.request?.url).startsWith('http://seven.sliccy.ai:');
+    if (mode === 'graceful-visible') proxy.withhold(protectedDocumentPause);
+    else proxy.withhold((message) => typeof message.method === 'string');
     await observer.send(
       'Runtime.evaluate',
       {
@@ -329,13 +339,7 @@ async function scenario(mode) {
     const document = await within(
       'the protected Document pause',
       30000,
-      proxy.withheldMatching(
-        (message) =>
-          message.method === 'Fetch.requestPaused' &&
-          message.params?.resourceType === 'Document' &&
-          message.params?.responseStatusCode === undefined &&
-          String(message.params?.request?.url).startsWith('http://seven.sliccy.ai:')
-      )
+      proxy.withheldMatching(protectedDocumentPause)
     );
     report.pauses = {
       responseOnRecording: response.sessionId === recording,
@@ -385,14 +389,14 @@ async function scenario(mode) {
       proxy.until(() => connection.closed)
     );
     report.closeMs = Date.now() - started;
-    if (mode === 'graceful') {
+    if (holderEndTime) {
       const timeline = holderTimeline(
         proxy.connections,
         started,
         stopRequestedAt,
         await holderEndTime
       );
-      console.log(`HAR-RECEIVE-CHROME-TIMELINE mode=graceful ${JSON.stringify(timeline)}`);
+      console.log(`HAR-RECEIVE-CHROME-TIMELINE mode=${mode} ${JSON.stringify(timeline)}`);
     }
     const stopped = held.events().at(-1);
     report.reason = stopped?.reason;
@@ -535,4 +539,11 @@ test('a receive limit forced by a frame above 12 MiB with response, document and
   assert.ok(
     !urls(forced.archive).some((url) => url.endsWith('/held') || url.includes('seven.sliccy.ai'))
   );
+  try {
+    await scenario('graceful-visible');
+  } catch (error) {
+    t.diagnostic(
+      `graceful-visible observation unresolved, not asserted: ${String(error.message).split('\n')[0]}`
+    );
+  }
 });
