@@ -120,6 +120,10 @@ pub(super) fn hold_inner(
 ) -> Output {
     let unclaimed =
         |cdp: &mut Cdp, message: String| refused(cdp, None, None, message.into(), |_| {});
+    let filter = match FilterSet::parse(invocation) {
+        Ok(filter) => filter,
+        Err(message) => return unclaimed(cdp, message.into()),
+    };
     let files = match files(invocation) {
         Ok(files) => files,
         Err(message) => return unclaimed(cdp, message),
@@ -146,7 +150,7 @@ pub(super) fn hold_inner(
             release(&files, old);
         }
     }
-    let mut holder = Holder::new(files, id, path, invocation);
+    let mut holder = Holder::new(files, id, path, invocation, filter);
     let mut created = None;
     let mut sample = |holder: &Holder, cdp: &Cdp| {
         latched(Ok(()), cdp)?;
@@ -233,7 +237,13 @@ pub(super) fn hold_inner(
 }
 
 impl Holder {
-    fn new(files: Files, id: String, path: PathBuf, invocation: &Invocation) -> Self {
+    fn new(
+        files: Files,
+        id: String,
+        path: PathBuf,
+        invocation: &Invocation,
+        filter: FilterSet,
+    ) -> Self {
         let (embed, withheld) = production_mode(invocation);
         Self {
             files,
@@ -263,11 +273,7 @@ impl Holder {
                 .flags
                 .get("include-credentials")
                 .is_some_and(|value| value == "true"),
-            filter: invocation
-                .flags
-                .get("filter")
-                .or_else(|| invocation.flags.get("url-filter"))
-                .and_then(|pattern| Glob::parse(pattern).ok()),
+            filter,
         }
     }
 

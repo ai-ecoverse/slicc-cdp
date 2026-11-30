@@ -128,6 +128,8 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     'Target.targetDestroyed',
     'Page.frameNavigated',
     'Network.requestWillBeSent',
+    'Network.responseReceived',
+    'Network.loadingFinished',
   ]) {
     assert.ok(events.has(event), event);
     assert.ok(!classified.has(event), event);
