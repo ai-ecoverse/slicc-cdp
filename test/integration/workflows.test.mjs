@@ -64,7 +64,7 @@ test('the pipeline picks its runners, reviews no Renovate pull request and runs 
   assert.match(input('review-prompt'), /^\|$/);
 });
 
-test('the shards split exactly the files npm test runs, on the Node the package asks for', async () => {
+test('the shards split exactly the files npm test runs, on the Node semantic-release 26 needs', async () => {
   assert.equal(input('test'), undefined);
   assert.equal(input('test-glob'), 'test/integration/*.test.mjs');
   assert.ok(pkg.scripts.test.endsWith(' node scripts/test-integration.mjs'), pkg.scripts.test);
@@ -81,7 +81,7 @@ test('the shards split exactly the files npm test runs, on the Node the package 
   assert.match(argumentsSource, /'--test'/);
   assert.match(argumentsSource, /'--test-timeout=600000'/);
   assert.doesNotMatch(pkg.scripts.test, /NODE_OPTIONS/);
-  assert.equal(input('node-version'), undefined);
+  assert.equal(input('node-version'), "'>=26.13.0 <27'");
   assert.equal(pkg.engines.node, '>=24');
   assert.match(pkg.scripts.pretest, /cargo build --locked -p slicc-cdp -p curlwright/);
   assert.match(pkg.scripts.pretest, /--target wasm32-wasip1/);
