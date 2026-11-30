@@ -22,6 +22,7 @@ struct ScopeBrowser {
     iframe_after_first_inventory: Option<Value>,
     navigate_on_describe: u32,
     seed_object: Option<String>,
+    child_frame: Option<Value>,
     user_session: String,
     trees: u32,
     inventories: u32,
@@ -222,17 +223,21 @@ impl Transport for ScopeTransport {
                 infos.extend(browser.iframes.iter().cloned());
                 json!({ "targetInfos": infos })
             }
-            "Page.getFrameTree" => json!({
-                "frameTree": {
-                    "frame": {
-                        "id": "T",
-                        "loaderId": browser.loader,
-                        "url": browser.url,
-                        "securityOrigin": browser.origin,
-                        "unreachableUrl": browser.unreachable,
+            "Page.getFrameTree" => {
+                let mut tree = json!({
+                    "frameTree": {
+                        "frame": {
+                            "id": "T",
+                            "loaderId": browser.loader,
+                            "url": browser.url,
+                            "securityOrigin": browser.origin,
+                            "unreachableUrl": browser.unreachable,
+                        },
                     },
-                },
-            }),
+                });
+                if let Some(child) = browser.child_frame.clone() { tree["frameTree"]["childFrames"] = json!([{ "frame": child }]); }
+                tree
+            }
             "Runtime.enable" => {
                 self.inbox.push_back(json!({
                     "method": "Runtime.executionContextCreated",
@@ -321,6 +326,7 @@ fn configured(
         iframe_after_first_inventory: None,
         navigate_on_describe: 0,
         seed_object: None,
+        child_frame: None,
         user_session: String::new(),
         trees: 0,
         inventories: 0,
@@ -841,4 +847,19 @@ fn a_non_batchable_shape_falls_back_per_call() {
     assert_eq!(results.len(), 2);
     assert!(browser.borrow().inventories >= 3);
     assert_eq!(browser.borrow().forwarded.iter().filter(|method| *method == "DOM.describeNode").count(), 2);
+}
+
+#[test]
+fn an_ordinary_error_iframe_under_an_ordinary_page_stays_readable_and_snapshottable() {
+    let child = json!({ "id": "C", "parentId": "T", "loaderId": "LC", "url": "chrome-error://chromewebdata/", "securityOrigin": "://", "unreachableUrl": "https://network-error.test/" });
+    let (mut cdp, session, browser) = client(0, None, false);
+    let guard = cdp.guards.get("T").cloned().expect("guard session");
+    cdp.absorb(json!({ "method": "Page.frameAttached", "sessionId": guard, "params": { "frameId": "C", "parentFrameId": "T" } }));
+    cdp.absorb(json!({ "method": "Page.frameNavigated", "sessionId": guard, "params": { "frame": child, "type": "Navigation" } }));
+    browser.borrow_mut().child_frame = Some(child);
+    let readable = cdp.call("Runtime.evaluate", json!({ "expression": "Boolean(document.body)", "returnByValue": true }), Some(&session));
+    assert!(readable.is_ok(), "readable {readable:?}");
+    let snapshotted = cdp.call("DOM.getDocument", json!({ "depth": 1 }), Some(&session));
+    assert!(snapshotted.is_ok(), "snapshotted {snapshotted:?}");
+    assert!(browser.borrow().forwarded.iter().any(|method| method == "Runtime.evaluate"));
 }

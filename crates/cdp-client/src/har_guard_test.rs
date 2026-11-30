@@ -13,6 +13,7 @@ struct BackendState {
     refuse_auto_attach: bool,
     fail_network_enable: bool,
     early_attaches: Vec<Value>,
+    infos: Vec<Value>,
 }
 
 struct Backend(Rc<RefCell<BackendState>>);
@@ -61,6 +62,13 @@ impl Transport for Backend {
                         .to_string(),
                 );
                 return Ok(());
+            }
+            "Target.getTargetInfo" => {
+                let wanted = command["params"]["targetId"].clone();
+                if let Some(info) = state.infos.iter().find(|info| info["targetId"] == wanted).cloned() {
+                    state.inbox.push_back(json!({"id":command["id"],"result":{"targetInfo":info}}).to_string());
+                    return Ok(());
+                }
             }
             "Runtime.runIfWaitingForDebugger" | "Target.detachFromTarget" => {}
             _ => {}
@@ -1131,4 +1139,77 @@ fn blank_root_of_ordinary_doc_nav_clear_keeps_zero_nested_reads_with_root_skip()
         cdp.frame_carrier_tree_reads, 0,
         "root skip must keep blank-root polls at zero nested reads after cache clear"
     );
+}
+
+fn settle(cdp: &mut Cdp) {
+    for _ in 0..8 {
+        let _ = cdp.pump(Instant::now());
+    }
+}
+
+#[test]
+fn a_tab_turning_protected_stops_recording_its_ordinary_worker_without_latching_the_worker_target() {
+    let (mut cdp, state) = client();
+    admit_worker(&mut cdp, &state, "WORKER");
+    let before = state.borrow().sent.len();
+    cdp.main_commit(
+        "G",
+        &json!({"id":"F","loaderId":"L2","url":"https://catalog.test/app","securityOrigin":"https://catalog.test"}),
+    );
+    assert!(cdp.protected_targets.contains("T"));
+    let detach = state.borrow().sent[before..]
+        .iter()
+        .find(|command| command["method"] == "Target.detachFromTarget" && command["params"]["sessionId"] == "WORKER")
+        .cloned()
+        .expect("the recording session is released");
+    settle(&mut cdp);
+    assert!(!cdp.detaching.values().any(|session| session == "WORKER"), "the detach acknowledgement {detach} was consumed");
+    assert!(!cdp.har_owns("WORKER"));
+    assert!(!cdp.har.released.contains("WORKER"));
+    assert!(!cdp.protected_targets.contains("W-WORKER"));
+    assert!(!cdp.is_protected_target("W-WORKER"));
+    let worker = json!({"targetId":"W-WORKER","type":"worker","url":"https://ordinary.test/worker.js"});
+    state.borrow_mut().infos.push(worker.clone());
+    cdp.targets.insert("W-WORKER".into(), worker);
+    let attach = cdp.call("Target.attachToTarget", json!({"targetId":"W-WORKER","flatten":true}), None);
+    assert!(attach.is_ok(), "an unrelated direct attach to the ordinary worker succeeds: {attach:?}");
+    assert!(state.borrow().sent.iter().any(|command| command["method"] == "Target.attachToTarget" && command["params"]["targetId"] == "W-WORKER"));
+}
+
+#[test]
+fn a_worker_whose_own_url_is_protected_keeps_the_latching_release_and_its_own_protection() {
+    let (mut cdp, state) = client();
+    cdp.har_auto_attach("H").unwrap();
+    cdp.absorb(worker_attach("H", "OWN", "https://seven.sliccy.ai/sw.js", true));
+    drain(&mut cdp, &state);
+    assert!(!cdp.har_owns("OWN"));
+    assert!(state.borrow().sent.iter().any(|command| command["method"] == "Target.detachFromTarget" && command["params"]["sessionId"] == "OWN"));
+    assert!(!cdp.har.released.contains("OWN"), "an own-protected worker uses the latching release");
+    assert!(cdp.blocked.contains("OWN"));
+    let own = json!({"targetId":"W-OWN","type":"worker","url":"https://seven.sliccy.ai/sw.js"});
+    state.borrow_mut().infos.push(own.clone());
+    cdp.targets.insert("W-OWN".into(), own);
+    assert!(cdp.target_protected("W-OWN", false).unwrap());
+}
+
+#[test]
+fn an_own_origin_worker_naming_a_protected_opener_is_still_admitted() {
+    let (mut cdp, state) = client();
+    cdp.targets.insert(
+        "SEVENOPENER".into(),
+        json!({"targetId":"SEVENOPENER","type":"page","url":"https://seven.sliccy.ai/os/"}),
+    );
+    cdp.protect_target("SEVENOPENER");
+    cdp.har_auto_attach("H").unwrap();
+    cdp.absorb(json!({
+        "method": "Target.attachedToTarget",
+        "sessionId": "H",
+        "params": {
+            "sessionId": "OWNWORKER",
+            "targetInfo": {"targetId": "W-OWNWORKER", "type": "worker", "url": "https://ordinary.test/worker.js", "openerId": "SEVENOPENER"},
+            "waitingForDebugger": true
+        }
+    }));
+    drain(&mut cdp, &state);
+    assert!(cdp.har_owns("OWNWORKER"));
 }

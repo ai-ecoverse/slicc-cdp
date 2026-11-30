@@ -64,10 +64,14 @@ impl Cdp {
     }
 
     fn document_frame_refusal(&self, frame: &Value) -> Option<&'static str> {
+        self.frame_refusal(frame, true)
+    }
+
+    fn frame_refusal(&self, frame: &Value, own: bool) -> Option<&'static str> {
         let text = |key: &str| frame.get(key).and_then(Value::as_str).unwrap_or("");
         if text("url").is_empty() { return Some("empty document URL"); }
         let Ok(url) = url::Url::parse(text("url")) else { return Some("unknown document URL"); };
-        if self.guard.url(text("url")) || self.guard.url(text("securityOrigin")) { return Some("protected document"); }
+        if own && (self.guard.url(text("url")) || self.guard.url(text("securityOrigin"))) { return Some("protected document"); }
         if !matches!(url.scheme(), "http" | "https") { return Some("non-HTTP document"); }
         if url.origin().ascii_serialization() != text("securityOrigin") { return Some("document origin mismatch"); }
         if text("id").is_empty() { return Some("missing frame id"); }
@@ -84,8 +88,8 @@ impl Cdp {
         fn find(cdp: &Cdp, node: &Value, frame: Option<&str>) -> bool {
             let current = &node["frame"];
             let id = current.get("id").and_then(Value::as_str).unwrap_or("");
-            if !cdp.document_frame_verified(current) || cdp.frame_protected(id) { return false; }
-            if frame.is_none_or(|frame| frame == id) { return true; }
+            if frame.is_none_or(|frame| frame == id) { return cdp.document_frame_verified(current) && !cdp.frame_protected(id); }
+            if cdp.frame_refusal(current, false).is_some() { return false; }
             node.get("childFrames").and_then(Value::as_array).is_some_and(|children| children.iter().any(|child| find(cdp, child, frame)))
         }
         tree.get("frameTree").is_some_and(|node| tree_bounded(node) && find(self, node, frame))

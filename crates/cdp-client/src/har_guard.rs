@@ -12,6 +12,7 @@ pub(super) struct Har {
     tried: BTreeSet<String>,
     pub(super) workers: BTreeMap<String, String>,
     urls: BTreeMap<String, String>,
+    pub(super) released: BTreeSet<String>,
 }
 
 impl Cdp {
@@ -126,7 +127,11 @@ impl Cdp {
             || self.blocked.contains(&child)
             || self.har_refused_info(owner, info)
         {
-            self.har_release_worker(&child);
+            if self.har_worker_own_protected(info) {
+                self.har_release_worker(&child);
+            } else {
+                self.har_release_ordinary_worker(&child);
+            }
             return true;
         }
         let waiting =
@@ -182,15 +187,16 @@ impl Cdp {
                         self.info_protected(creator, &[]) || self.iframe_ancestor_protected(creator, &Listing::NONE)
                     })
             })
-            || info
-                .get("openerId")
-                .and_then(Value::as_str)
-                .is_some_and(|opener| {
-                    self.protected_targets.contains(opener)
-                        || self.targets.get(opener).is_some_and(|creator| {
-                            self.info_protected(creator, &[]) || self.iframe_ancestor_protected(creator, &Listing::NONE)
-                        })
-                });
+            || !self.own_origin_info(info)
+                && info
+                    .get("openerId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|opener| {
+                        self.protected_targets.contains(opener)
+                            || self.targets.get(opener).is_some_and(|creator| {
+                                self.info_protected(creator, &[]) || self.iframe_ancestor_protected(creator, &Listing::NONE)
+                            })
+                    });
         if let Ok(parsed) = url::Url::parse(url) {
             match parsed.scheme() {
                 "data" => return creator_protected,
@@ -207,6 +213,22 @@ impl Cdp {
             || self.guard.target(url, false, crate::protected::Opener::Unknown)
             || self.worker_opener_protected(info, &Listing::NONE)
             || url::Url::parse(url).is_err()
+    }
+
+    fn har_worker_own_protected(&self, info: &Value) -> bool {
+        let url = info.get("url").and_then(Value::as_str).unwrap_or("");
+        url.is_empty()
+            || self.info_protected(info, &[])
+            || self.guard.url(url)
+            || self.guard.extension_frame(url)
+            || self.guard.error_page_url(url)
+            || self.guard.target(url, false, crate::protected::Opener::Unknown)
+            || url::Url::parse(url).is_err()
+    }
+
+    pub(super) fn har_release_ordinary_worker(&mut self, child: &str) {
+        self.har.released.insert(child.to_string());
+        self.har_release_worker(child);
     }
 
     pub(super) fn har_release_worker(&mut self, child: &str) {
@@ -231,7 +253,7 @@ impl Cdp {
             .map(|(worker, _)| worker.clone())
             .collect();
         for worker in workers {
-            self.har_release_worker(&worker);
+            self.har_release_ordinary_worker(&worker);
         }
         self.har.armed.remove(session);
     }

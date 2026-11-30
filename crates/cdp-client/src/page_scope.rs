@@ -81,8 +81,10 @@ impl Cdp {
         let infos = listed.get("targetInfos").and_then(Value::as_array).ok_or_else(|| self.unverified())?;
         let mut selected = infos.iter().find(|info| info.get("targetId").and_then(Value::as_str) == Some(&target)).ok_or_else(|| self.unverified())?;
         if matches!(selected.get("type").and_then(Value::as_str), Some("worker" | "service_worker" | "shared_worker")) {
+            if self.info_protected(selected, infos) { return Err(self.refusal()) }
             target = selected.get("openerId").and_then(Value::as_str).filter(|owner| self.guards.contains_key(*owner)).ok_or_else(|| self.unverified())?.to_string();
             selected = infos.iter().find(|info| info.get("targetId").and_then(Value::as_str) == Some(&target)).ok_or_else(|| self.unverified())?;
+            if self.info_protected(selected, infos) || self.protected_targets.contains(&target) { return Err(self.unverified()) }
         }
         #[cfg(test)]
         self.runtime_prepare_probe("inventory-selected-type", json!({"page":selected.get("type").and_then(Value::as_str) == Some("page"),"iframe":selected.get("type").and_then(Value::as_str) == Some("iframe")}));

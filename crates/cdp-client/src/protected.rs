@@ -148,6 +148,15 @@ impl Protected {
         self.engine.is_some() && parse(text).and_then(|url| origin_of(&url)).is_some_and(|origin| self.extra.contains(&origin))
     }
 
+    pub(crate) fn hierarchical(&self, text: &str) -> bool {
+        parse(text).is_some_and(|url| {
+            !self.rules.inner_schemes.iter().any(|item| item == url.scheme())
+                && !matches!(url.scheme(), "about" | "data" | "javascript" | "chrome-error")
+                && !self.error_page_url(text)
+                && (url.scheme() == "file" || origin_of(&url).is_some())
+        })
+    }
+
     pub fn extension_frame(&self, text: &str) -> bool {
         self.guards(|e| e.extension_frame(text))
     }

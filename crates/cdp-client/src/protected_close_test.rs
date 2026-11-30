@@ -544,6 +544,8 @@ fn a_failed_or_timed_out_close_proof_refuses_a_protected_tab() {
     *opener.borrow_mut() = Some(json!({"targetId":"O","type":"page","url":"https://vault.sliccy.ai/app","title":""}));
     *info.borrow_mut() = json!({"targetId":"T","type":"page","url":blank,"title":"","openerId":"O"});
     *frame.borrow_mut() = json!({"id":"F","url":blank,"securityOrigin":"https://vault.sliccy.ai","loaderId":"L"});
+    cdp.session_targets.insert("S".into(), "T".into());
+    cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"F","url":blank,"securityOrigin":"https://vault.sliccy.ai","loaderId":"L"}}}));
     assert!(cdp.target_protected("T", false).unwrap());
     *frame_mode.borrow_mut() = ProbeMode::Error;
     refuse_close(&mut cdp, &sent, "getFrameTree CDP error on about:blank");
@@ -754,4 +756,79 @@ fn a_restored_protected_seven_document_that_is_not_the_live_ui_can_be_closed() {
     assert!(cdp.context_proofs.values().any(|proof| proof.default && proof.origin == "https://seven.sliccy.ai"), "default context proof survives until close");
     assert_eq!(cdp.session_targets.get("S").map(String::as_str), Some("T"));
     allow_close(&mut cdp, &sent, history);
+}
+
+#[test]
+fn a_kept_protected_document_followed_by_a_blank_without_own_proof_or_opener_keeps_refusing_close() {
+    for url in ["https://vault.sliccy.ai/app?k=SECRET", "https://seven.sliccy.ai/os/"] {
+        let (mut cdp, sent, info, frame) = close_probe(url);
+        cdp.session_targets.insert("S".into(), "T".into());
+        cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"F","url":url,"securityOrigin":origin_of(url),"loaderId":"L0"}}}));
+        assert!(cdp.protected_targets.contains("T"), "{url}");
+        cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"F","url":"about:blank","securityOrigin":"://","loaderId":"L1"}}}));
+        *info.borrow_mut() = json!({"targetId":"T","type":"page","url":"about:blank","title":""});
+        *frame.borrow_mut() = json!({"id":"F","url":"about:blank","securityOrigin":"://","loaderId":"L1"});
+        assert!(!sent.borrow().iter().any(|call| call["method"] == "Target.getTargetInfo" && call["params"]["targetId"] == "O"), "{url}");
+        refuse_close(&mut cdp, &sent, &format!("blank after kept {url}"));
+    }
+}
+
+#[test]
+fn a_blank_after_a_kept_protected_document_inherits_that_previous_document() {
+    let url = "https://vault.sliccy.ai/app?k=SECRET";
+    let (mut cdp, _, info, frame) = close_probe(url);
+    cdp.session_targets.insert("S".into(), "T".into());
+    cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"F","url":url,"securityOrigin":origin_of(url),"loaderId":"L0"}}}));
+    cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"F","url":"about:blank","securityOrigin":"://","loaderId":"L1"}}}));
+    *info.borrow_mut() = json!({"targetId":"T","type":"page","url":"about:blank","title":""});
+    *frame.borrow_mut() = json!({"id":"F","url":"about:blank","securityOrigin":"://","loaderId":"L1"});
+    assert!(cdp.protected_targets.contains("T"));
+    assert!(cdp.target_protected("T", false).unwrap());
+}
+
+#[test]
+fn the_same_error_document_keeps_its_verdict_on_consecutive_reads() {
+    for url in ["https://vault.sliccy.ai/app?k=SECRET", "https://seven.sliccy.ai/os/"] {
+        let (mut cdp, _, info, frame) = close_probe("chrome-error://chromewebdata/");
+        *info.borrow_mut() = json!({"targetId":"T","type":"page","url":url,"title":"SECRETTITLE"});
+        *frame.borrow_mut() = json!({"id":"F","url":"chrome-error://chromewebdata/","securityOrigin":"://","unreachableUrl":url,"loaderId":"L1"});
+        cdp.session_targets.insert("S".into(), "T".into());
+        let error = json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"F","url":"chrome-error://chromewebdata/","securityOrigin":"://","unreachableUrl":url,"loaderId":"L1"}}});
+        cdp.absorb(error.clone());
+        assert!(cdp.target_protected("T", false).unwrap(), "{url} first read");
+        cdp.absorb(error.clone());
+        assert!(cdp.target_protected("T", false).unwrap(), "{url} second read");
+        assert!(cdp.protected_targets.contains("T"), "{url}");
+
+        let (mut cdp, _, info, frame) = close_probe("https://example.test/start");
+        cdp.session_targets.insert("S".into(), "T".into());
+        cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"F","url":"https://example.test/start","securityOrigin":"https://example.test","loaderId":"L0"}}}));
+        *info.borrow_mut() = json!({"targetId":"T","type":"page","url":url,"title":""});
+        *frame.borrow_mut() = json!({"id":"F","url":"chrome-error://chromewebdata/","securityOrigin":"://","unreachableUrl":url,"loaderId":"L1"});
+        cdp.absorb(error.clone());
+        assert!(!cdp.target_protected("T", false).unwrap(), "{url} recovery first read");
+        cdp.absorb(error);
+        assert!(!cdp.target_protected("T", false).unwrap(), "{url} recovery second read");
+    }
+}
+
+#[test]
+fn a_seven_tab_that_fails_into_an_error_page_stays_attach_refused_on_every_read() {
+    for failed in ["https://seven.sliccy.ai/os/", "https://seven.sliccy.ai/os/?q=SECRET", "https://seven.sliccy.ai/os/#SECRET"] {
+        let (mut cdp, _, info, frame) = close_probe("https://example.test/blank");
+        cdp.session_targets.insert("S".into(), "T".into());
+        cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"F","url":"https://example.test/blank","securityOrigin":"https://example.test","loaderId":"L0"}}}));
+        assert!(!cdp.is_protected_target("T"), "{failed}");
+        cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"F","url":"https://seven.sliccy.ai/os/","securityOrigin":"https://seven.sliccy.ai","loaderId":"L1"}}}));
+        assert!(cdp.is_protected_target("T"), "{failed}");
+        let error = json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"F","url":"chrome-error://chromewebdata/","securityOrigin":"://","unreachableUrl":failed,"loaderId":"L2"}}});
+        *info.borrow_mut() = json!({"targetId":"T","type":"page","url":failed,"title":"SECRETTITLE"});
+        *frame.borrow_mut() = json!({"id":"F","url":"chrome-error://chromewebdata/","securityOrigin":"://","unreachableUrl":failed,"loaderId":"L2"});
+        for read in 0..2 {
+            cdp.absorb(error.clone());
+            assert!(cdp.target_protected("T", false).unwrap(), "{failed} read {read}");
+            let attach = cdp.call("Target.attachToTarget", json!({"targetId":"T","flatten":true}), None);
+            assert!(attach.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")), "{failed} read {read}: {attach:?}");
+        }
+    }
 }

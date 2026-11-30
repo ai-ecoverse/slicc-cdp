@@ -235,6 +235,10 @@ impl FrameOwners {
         self.owners.contains_key(frame)
     }
 
+    pub(super) fn frames_of<'a>(&'a self, owner: &'a str) -> impl Iterator<Item = &'a String> + 'a {
+        self.owners.iter().filter(move |(_, have)| have.as_str() == owner).map(|(frame, _)| frame)
+    }
+
     pub(super) fn insert(&mut self, frame: String, owner: String) -> Option<String> {
         self.touched.insert(frame.clone());
         self.owners.insert(frame, owner)
