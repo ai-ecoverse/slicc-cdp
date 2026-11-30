@@ -1,21 +1,55 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { exercise, fixture, origin, refused, request } from './signed-lease-fixture.mjs';
+import { exercise, fixture, origin, reason, refused, request } from './signed-lease-fixture.mjs';
+
+const vector = path.resolve('test/integration/lease-scope-v1.candidate.json');
+const vectorSource = '1c98de71a01b0ad4cdf597c43e95b69e240bde9c';
+const vectorDigest = '0fbec3e0add0af611c196a0ab5cb8918a933db243d7724cfe9df441889e01246';
+const vectorLength = 151818;
+
+function candidate() {
+  const bytes = readFileSync(vector);
+  assert.equal(vectorSource.length, 40);
+  assert.equal(bytes.length, vectorLength);
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), vectorDigest);
+  return JSON.parse(bytes.toString('utf8'));
+}
+
+function exactOutput(jkt, url, ttl) {
+  return `Request: R1\nLease: L1\nPending owner review.\nScope: exact document, ${url}\nThis client does not verify which document is read.\nCopy this line into the owner's terminal to review, not grant:\nslicc lease review --to jkt:${jkt} --allow '${url}' --for ${ttl}\n`;
+}
 
 const cli = path.resolve(
   'target/debug',
   process.platform === 'win32' ? 'playwright-cli.exe' : 'playwright-cli'
 );
 
-async function sandbox(t) {
+async function sandbox(t, budget = 120000) {
   const home = await mkdtemp(path.join(tmpdir(), 'lease-job-'));
+  const live = new Set();
+  const deadline = new AbortController();
+  const timer = setTimeout(
+    () => deadline.abort(new Error(`aggregate deadline of ${budget} ms`)),
+    budget
+  );
+  const reap = async () => {
+    clearTimeout(timer);
+    const children = [...live];
+    for (const child of children) child.kill('SIGKILL');
+    await Promise.all(
+      children.map((child) => new Promise((resolve) => child.once('close', resolve)))
+    );
+  };
+  t.signal.addEventListener('abort', () => reap(), { once: true });
   let hits = 0;
   const trap = http.createServer((_req, res) => {
     hits++;
@@ -24,6 +58,7 @@ async function sandbox(t) {
   });
   await new Promise((resolve) => trap.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
+    await reap();
     await new Promise((resolve) => trap.close(resolve));
     await rm(home, { recursive: true, force: true });
     assert.equal(hits, 0, 'ordinary CDP endpoint must never be contacted');
@@ -33,6 +68,8 @@ async function sandbox(t) {
     const child = spawn(cli, argv, {
       cwd: home,
       timeout: 10000,
+      killSignal: 'SIGKILL',
+      signal: deadline.signal,
       stdio: ['ignore', 'pipe', 'pipe', fd],
       env: {
         PATH: home,
@@ -46,6 +83,12 @@ async function sandbox(t) {
         ...env,
       },
     });
+    live.add(child);
+    let failure;
+    const fail = (err) => {
+      failure ??= err;
+      child.kill('SIGKILL');
+    };
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (data) => {
@@ -55,18 +98,29 @@ async function sandbox(t) {
       stderr += data;
     });
     let payload = '';
-    child.stdio[3]?.setEncoding('utf8').on('data', async (data) => {
+    child.stdio[3]?.on('error', fail);
+    child.stdio[3]?.setEncoding('utf8').on('data', (data) => {
       payload += data;
       if (payload.endsWith('\n')) {
-        const reply = await respond(JSON.parse(payload));
-        child.stdio[3].end(reply === null ? '' : `${JSON.stringify(reply)}\n`);
+        const raw = payload;
         payload = '';
+        Promise.resolve()
+          .then(() => respond(JSON.parse(raw), raw))
+          .then((reply) => child.stdio[3].end(reply === null ? '' : `${JSON.stringify(reply)}\n`))
+          .catch(fail);
       }
     });
     const status = await new Promise((resolve, reject) => {
-      child.on('close', resolve);
-      child.on('error', reject);
+      child.on('close', (code) => {
+        live.delete(child);
+        resolve(code);
+      });
+      child.on('error', (err) => {
+        if (child.pid === undefined) live.delete(child);
+        reject(err);
+      });
     });
+    if (failure) throw failure;
     return { status, stdout, stderr };
   };
   return { home, endpoint, run };
@@ -160,7 +214,16 @@ test('invalid inputs, unsafe responses and ambiguous outcomes do not emit a comm
     ['--from', 'L1', '--add', `${origin}/%ZZ`],
   ])
     refused(await run(['lease', 'request', ...args], assert.fail), 'E_ARGUMENT');
-  for (const path of ['/', '/r/PRIVATE', '/invoices/**', '/**', '/?q=PRIVATE']) {
+  for (const path of [
+    '/invoices/**',
+    '/**',
+    '/?q=PRIVATE',
+    '/r/PRIVATE?',
+    '/r/PRIVATE#',
+    '/r//PRIVATE',
+    '/r/%41PRIVATE',
+    "/r/PRIVATE'",
+  ]) {
     refused(
       await run(['lease', 'request', '--allow', `${origin}${path}`, '--for', '1h'], assert.fail),
       'E_UNSUPPORTED'
@@ -213,4 +276,215 @@ test('invalid inputs, unsafe responses and ambiguous outcomes do not emit a comm
     result: { result: { text: '\x1b[2Jinvoice\r', unrelated: 'PRIVATE' } },
   }));
   assert.equal(snap.stdout, '\\x1b[2Jinvoice\\r\n');
+});
+
+function counting(job, sent, wires) {
+  return async (msg, raw) => {
+    sent.push(msg);
+    wires.push(raw);
+    try {
+      const result = await job.adapter.request(msg.params);
+      return {
+        id: msg.id,
+        result: {
+          ...result,
+          allow: [{ kind: 'origin', url: 'https://PRIVATE.example' }],
+          reviewCommand: 'PRIVATE arbitrary command',
+        },
+      };
+    } catch (err) {
+      return { id: msg.id, error: { message: err.message, data: { reason: err.reason } } };
+    }
+  };
+}
+
+test('the origin initial request keeps the released wire bytes and output', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const { run } = await sandbox(t);
+  const job = fixture();
+  const sent = [];
+  const wires = [];
+  const r = await run(request, counting(job, sent, wires));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, '');
+  assert.deepEqual(wires, [
+    `{"id":1,"method":"Slicc.leaseRequest","params":{"allow":[{"kind":"origin","url":"https://billing.example"}],"reason":${JSON.stringify(reason)},"ttlSeconds":3600}}\n`,
+  ]);
+  assert.equal(
+    r.stdout,
+    `Request: R1\nLease: L1\nPending owner review.\nCopy this line into the owner's terminal to review, not grant:\nslicc lease review --to jkt:${job.jkt} --allow https://billing.example --for 1h\n`
+  );
+});
+
+test('an initial exact URL sends one exact rule and prints the scope sentences before one single-quoted word', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const { home, run } = await sandbox(t);
+  const job = fixture();
+  for (const [url, ttl, seconds, shown] of [
+    ['https://h.example/my%20report/~index_2.0/', '15m', 900, '15m'],
+    ['https://billing.example/', '900s', 900, '15m'],
+    ['https://h.example/foo-bar/~index_2.0/', '1h', 3600, '1h'],
+    ['https://xn--bcher-kva.example/Invoice_1042', '901s', 901, '901s'],
+  ]) {
+    const sent = [];
+    const wires = [];
+    const r = await run(
+      ['lease', 'request', '--allow', url, '--for', ttl],
+      counting(job, sent, wires)
+    );
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stderr, '');
+    assert.deepEqual(wires, [
+      `{"id":1,"method":"Slicc.leaseRequest","params":{"allow":[{"kind":"exact","url":${JSON.stringify(url)}}],"ttlSeconds":${seconds}}}\n`,
+    ]);
+    assert.equal(r.stdout, exactOutput(job.jkt, url, shown));
+    const line = r.stdout.trimEnd().split('\n').at(-1);
+    assert.ok(line.startsWith('slicc '));
+    const shell = spawnSync(
+      '/bin/sh',
+      ['-c', `set -- ${line.slice(6)}\nfor a do printf '%s\\0' "$a"; done`],
+      {
+        cwd: home,
+        env: { PATH: '/usr/bin:/bin' },
+        encoding: 'utf8',
+        timeout: 10000,
+      }
+    );
+    assert.equal(shell.status, 0, shell.stderr);
+    assert.deepEqual(shell.stdout.split('\0').slice(0, -1), [
+      'lease',
+      'review',
+      '--to',
+      `jkt:${job.jkt}`,
+      '--allow',
+      url,
+      '--for',
+      shown,
+    ]);
+  }
+  assert.deepEqual(await readdir(home), []);
+});
+
+test('an old adapter refusing an initial exact URL gets one request, no origin fallback and no output', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const { run } = await sandbox(t);
+  const sent = [];
+  const r = await run(
+    ['lease', 'request', '--allow', 'https://billing.example/Invoice_1042', '--for', '15m'],
+    (msg) => {
+      sent.push(msg);
+      return {
+        id: 1,
+        error: { code: -32000, message: 'PRIVATE', data: { reason: 'E_UNSUPPORTED' } },
+      };
+    }
+  );
+  refused(r, 'E_UNSUPPORTED');
+  assert.equal(r.stdout, '');
+  assert.deepEqual(sent, [
+    {
+      id: 1,
+      method: 'Slicc.leaseRequest',
+      params: {
+        allow: [{ kind: 'exact', url: 'https://billing.example/Invoice_1042' }],
+        ttlSeconds: 900,
+      },
+    },
+  ]);
+});
+
+test('local refusals of an initial exact URL touch no adapter and keep their code', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const { run } = await sandbox(t);
+  for (const [url, why] of [
+    ['https://billing.example/Invoice_1042?', 'E_UNSUPPORTED'],
+    ['https://billing.example/Invoice_1042#', 'E_UNSUPPORTED'],
+    ['https://*.example/Invoice_1042', 'E_UNSUPPORTED'],
+    ['https://billing.example./Invoice_1042', 'E_UNSUPPORTED'],
+    ['https://billing.example/a%41b', 'E_UNSUPPORTED'],
+    ['https://billing.example/a%2fb', 'E_UNSUPPORTED'],
+    ['https://billing.example/a%C3%A9b', 'E_UNSUPPORTED'],
+    ['https://billing.example/a//b', 'E_UNSUPPORTED'],
+    ['https://127.0.0.1/invoice', 'E_UNSUPPORTED'],
+    ['https://[::1]/invoice', 'E_UNSUPPORTED'],
+    ['https://localhost/invoice', 'E_UNSUPPORTED'],
+    ['https://intranet/invoice', 'E_UNSUPPORTED'],
+    [`https://billing.example/${'a'.repeat(2025)}`, 'E_UNSUPPORTED'],
+    ['https://BILLING.example/Invoice_1042', 'E_ARGUMENT'],
+    ['https://billing.example:443/Invoice_1042', 'E_ARGUMENT'],
+    ['https://billing.example/./Invoice_1042', 'E_ARGUMENT'],
+    ['https://@billing.example/Invoice_1042', 'E_ARGUMENT'],
+    ['http://billing.example/Invoice_1042', 'E_ARGUMENT'],
+    ['https://*.example', 'E_ARGUMENT'],
+    ['https://vault.sliccy.ai/invoice', 'E_SCOPE'],
+    ['https://vault.sliccy.ai', 'E_SCOPE'],
+    ['https://ims-na1.adobelogin.com/x', 'E_SCOPE'],
+    ['https://ims-na1.adobelogin.com', 'E_SCOPE'],
+  ]) {
+    let sent = 0;
+    refused(
+      await run(['lease', 'request', '--allow', url, '--for', '15m'], () => {
+        sent++;
+        return null;
+      }),
+      why
+    );
+    assert.equal(sent, 0, url);
+  }
+});
+
+test('representative candidate vector rows through the job socket', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const { run } = await sandbox(t, 60000);
+  const corpus = candidate();
+  const single = corpus.exactInitialPilotCases.filter(
+    (row) => row.initial && row.allow.length === 1 && row.allow[0].kind === 'exact'
+  );
+  assert.equal(single.length, 209);
+  assert.equal(single.filter((row) => row.contexts.pilot.ruleAccepted).length, 51);
+  const job = fixture();
+  for (const [id, outcome] of [
+    ['strict-root', 'exact'],
+    ['strict-escaped-space', 'exact'],
+    ['fixture-named-unreserved', 'exact'],
+    ['ascii-alabel', 'exact'],
+    ['exact-case-sensitive', 'exact'],
+    ['exact-bare-wire', 'origin'],
+    ['pct-byte-2F', 'E_UNSUPPORTED'],
+    ['query-absent', 'E_UNSUPPORTED'],
+    ['trailing-dot-identical', 'E_UNSUPPORTED'],
+    ['canonical-ipv6', 'E_UNSUPPORTED'],
+    ['wildcard-authority-rule', 'E_UNSUPPORTED'],
+    ['uppercase-host-rule', 'E_ARGUMENT'],
+    ['userinfo-rule', 'E_ARGUMENT'],
+    ['protected-host', 'E_SCOPE'],
+  ]) {
+    const row = single.find((candidate) => candidate.id === id);
+    assert.ok(row, id);
+    assert.equal(row.contexts.pilot.ruleAccepted, outcome === 'exact', id);
+    const { url } = row.allow[0];
+    const sent = [];
+    const wires = [];
+    const r = await run(
+      ['lease', 'request', '--allow', url, '--for', '15m'],
+      counting(job, sent, wires)
+    );
+    if (outcome === 'exact' || outcome === 'origin') {
+      assert.equal(r.status, 0, `${id}: ${r.stderr}`);
+      assert.deepEqual(
+        sent.map((msg) => msg.params),
+        [{ allow: [{ kind: outcome, url }], ttlSeconds: 900 }],
+        id
+      );
+      if (outcome === 'exact') assert.equal(r.stdout, exactOutput(job.jkt, url, '15m'), id);
+    } else {
+      refused(r, outcome);
+      assert.equal(sent.length, 0, id);
+    }
+  }
 });

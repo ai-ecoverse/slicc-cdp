@@ -73,14 +73,39 @@ async function leased(t, body) {
   const job = fixture();
   const tag = 'fixture-job';
   const kernel = await api.createNodeKernel({ cdpLease: { tag, adapter: job.adapter } });
+  let terminated = false;
+  const terminate = () => {
+    if (terminated) return;
+    terminated = true;
+    kernel.terminate();
+  };
+  t.after(terminate);
+  t.signal.addEventListener('abort', terminate, { once: true });
   let client;
   try {
     await install(kernel);
     client = await api.attachKernel(await kernel.connect({ tag }));
     await body((argv) => client.run(['playwright-cli', ...argv], { cwd: '/' }), job);
   } finally {
-    await client?.close();
-    kernel.terminate();
+    try {
+      if (client) await bounded(client.close(), 10000);
+    } finally {
+      terminate();
+    }
+  }
+}
+
+async function bounded(promise, ms) {
+  let timer;
+  try {
+    await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`client.close exceeded ${ms} ms`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -98,5 +123,35 @@ test('the lease kernel refuses click and fill before the adapter is called', {
       refused(await run(['--lease', 'L1', op, ...args]), 'E_UNSUPPORTED', 'L1');
     }
     assert.deepEqual(job.calls, []);
+  });
+});
+
+test('the lease kernel passes an exact request, goto of its URL, and snapshot to the fixture adapter', {
+  timeout: 120000,
+}, async (t) => {
+  await leased(t, async (run, job) => {
+    const url = 'https://h.example/my%20report/~index_2.0/';
+    const r = await run(['lease', 'request', '--allow', url, '--for', '15m']);
+    assert.deepEqual(
+      [r.status, r.stderr, r.stdout],
+      [
+        0,
+        '',
+        `Request: R1\nLease: L1\nPending owner review.\nScope: exact document, ${url}\nThis client does not verify which document is read.\nCopy this line into the owner's terminal to review, not grant:\nslicc lease review --to jkt:${job.jkt} --allow '${url}' --for 15m\n`,
+      ]
+    );
+    const goto = await run(['--lease', 'L1', 'goto', url]);
+    assert.deepEqual([goto.status, goto.stdout, goto.stderr], [0, 'OK\n', '']);
+    const snap = await run(['--lease', 'L1', 'snapshot']);
+    assert.deepEqual(
+      [snap.status, snap.stdout, snap.stderr],
+      [0, 'Invoice 1042\nbutton [ref=e12]\n', '']
+    );
+    refused(await run(['lease', 'request', '--allow', `${url}?`, '--for', '15m']), 'E_UNSUPPORTED');
+    assert.deepEqual(job.calls, [
+      ['request', { allow: [{ kind: 'exact', url }], ttlSeconds: 900 }],
+      ['action', { lease: 'L1', op: 'goto', args: { url } }],
+      ['action', { lease: 'L1', op: 'snapshot', args: {} }],
+    ]);
   });
 });

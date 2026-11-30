@@ -92,7 +92,7 @@ Copy this line into the owner's terminal to review, not grant:
 slicc lease review --to jkt:GcQ_AwlsJJaOnKknp1hXLIo08um7bX0k796qClT9C8s --allow https://billing.example --for 1h
 ```
 
-Share **only the last line** with the owner in the task conversation. It is built locally from the full public-key thumbprint, requested origin and duration; no adapter-supplied shell text or free-text reason is printed. Pasting opens review, not a grant. The owner must check the holder, site, browser, return link and duration. An approved job can act as the signed-in user on that site. URL scope limits what the driver can see and do, not the site's own scripts or network traffic.
+Share **only the last line** with the owner in the task conversation. It is built locally from the full public-key thumbprint, requested origin or exact URL and duration; no adapter-supplied shell text or free-text reason is printed. Pasting opens review, not a grant. The owner must check the holder, site, browser, return link and duration. An approved job can act as the signed-in user on that site. URL scope limits what the driver can see and do, not the site's own scripts or network traffic.
 
 ```sh
 playwright-cli --lease L1 goto https://billing.example
@@ -109,7 +109,23 @@ When a known receipt URL is out of scope, skip it or ask explicitly to add **jus
 playwright-cli lease request --from L1 --add https://receipts.example/r/1042 --reason 'Open receipt 1042'
 ```
 
-The request sends the delta only, with **no** new duration. The original lease is not widened by this command. If the adapter and broker support replacement, use the returned handle (e.g. `L2`) after the owner's separate approval; denial leaves the old scope intact. Initial requests currently accept one canonical HTTPS origin **without a trailing slash** and a positive integer duration in `s`, `m` or `h`. An explicit `/` means exact root, not origin; `/`, other exact paths and `/**` prefixes on `--allow` are refused by this initial-request slice, never widened to origin. Expansions accept one canonical, unambiguous HTTPS URL; do not include sensitive query parameters. Path-prefix requests, multiple rules, duration changes and automatic renewal are not exposed here.
+The request sends the delta only, with **no** new duration. The original lease is not widened by this command. If the adapter and broker support replacement, use the returned handle (e.g. `L2`) after the owner's separate approval; denial leaves the old scope intact. An initial request takes one `--allow` value and a positive integer duration in `s`, `m` or `h`. A canonical HTTPS origin **without a trailing slash** asks for that origin, as before. Any other value asks for that one exact document: an explicit `/` means the exact root, never the origin. An initial exact URL is limited to a pilot grammar: `https`, a lowercase DNS name of at least two labels and at most 253 bytes, port excluded (labels of letters, digits and inner hyphens; an `xn--` label must be a valid A-label; no trailing dot, no `*`, no IP address, no `localhost` or name under `.localhost`), an optional canonical port other than 443 (`:0` included), and a path of ASCII letters, digits, `-`, `.`, `_`, `~` and `/`, with uppercase `%20` as the only escape. The root `/` and a terminal slash work; empty interior segments (`//`), `.` and `..` segments, any query or fragment (empty ones too) and URLs over 2048 bytes are refused. Malformed or non-canonical spellings fail with `E_ARGUMENT`; that includes numeric host spellings such as `127.1` or `0x7f000001`, which the URL parser rewrites, and URLs over the general 4096-byte limit. Protected sites fail with `E_SCOPE`, and the rest of the grammar, a wildcard host included, with `E_UNSUPPORTED` and `URL not supported in this pilot`, all before anything is sent. The request carries one `{"kind":"exact","url":...}` rule with the literal URL; it is never widened to an origin, and an adapter that answers `E_UNSUPPORTED` gets no second request.
+
+```sh
+playwright-cli lease request --allow https://billing.example/Invoice_1042 --for 15m
+```
+
+```text
+Request: R1
+Lease: L1
+Pending owner review.
+Scope: exact document, https://billing.example/Invoice_1042
+This client does not verify which document is read.
+Copy this line into the owner's terminal to review, not grant:
+slicc lease review --to jkt:GcQ_AwlsJJaOnKknp1hXLIo08um7bX0k796qClT9C8s --allow 'https://billing.example/Invoice_1042' --for 15m
+```
+
+The exact URL in the last line is always one single-quoted POSIX shell word. Whether the adapter and broker accept an initial exact rule is up to them. Expansions accept one canonical, unambiguous HTTPS URL, without the pilot grammar; do not include sensitive query parameters. Path-prefix requests, multiple rules, duration changes and automatic renewal are not exposed here.
 
 Errors exit nonzero, with empty stdout and one JSON object on stderr, e.g. `{"lease":"L1","reason":"E_EXPIRED","message":"This lease expired. Request a new lease for owner review."}`. `E_PENDING` means wait for the owner; `E_SCOPE` is not a prompt or consent; `E_REVOKED` means stop. An expiry needs a fresh request. `E_OUTCOME_UNKNOWN` or `"outcome":"unknown"` means a mutation may already have taken effect: do not replay clicks or submissions. The CLI never retries site actions or prints transport error bodies, redirect destinations or backend stack traces.
 
@@ -119,7 +135,7 @@ Errors exit nonzero, with empty stdout and one JSON object on stderr, e.g. `{"le
 - **Native Unix:** requires a trusted launcher to pass a fresh connected Unix stream socketpair endpoint as inherited fd **3** and set `SLICC_LEASE_FD=3` for each invocation. The other endpoint belongs exclusively to the job's trusted adapter. The connected descriptor, not the environment variable or lease handle, identifies that channel. No native TCP listener, named/shared guest socket, key file, Windows relay, or launcher/adapter daemon is provided here. A plain native shell cannot use signed leases. The launcher must enforce job isolation and must not also expose unrestricted debugging sockets or ordinary browser credentials to the sandbox.
 - Neither mode uses `--cdp`, `SLICC_CDP_URL`, saved sessions, port probing or browser launch. When a lease selector is configured, ordinary commands are refused (except global help/version). This CLI guard is not a sandbox: the adapter and broker must independently validate every message and the job's authority.
 
-Each invocation makes one `{id:1,method,params}` call: one WS text message on WASI, one LF-terminated UTF-8 JSON record in each direction on native. `Slicc.leaseRequest` carries `allow:[{kind,url}]`, `ttlSeconds` initially or `lease` on expansion, and optional `reason`. The trusted result includes `request`, `lease` and bare RFC 7638 `jkt`. `Slicc.leaseAction` carries `{lease,op,args}`. Its result contains `{result:{}}` or `{result:{text}}` for `snapshot`. The facade wraps successes in `{id,result}` and errors in `{id,error:{code,message,data:{reason}}}`. No CDP events or multiplexing. Responses are bounded to 128 KiB. No grant, JWT or proof is exchanged with this CLI.
+Each dispatched lease operation makes one `{id:1,method,params}` call (help and local refusals make none): one WS text message on WASI, one LF-terminated UTF-8 JSON record in each direction on native. `Slicc.leaseRequest` carries `allow:[{kind,url}]`, `ttlSeconds` initially or `lease` on expansion, and optional `reason`. The trusted result includes `request`, `lease` and bare RFC 7638 `jkt`. `Slicc.leaseAction` carries `{lease,op,args}`. Its result contains `{result:{}}` or `{result:{text}}` for `snapshot`. The facade wraps successes in `{id,result}` and errors in `{id,error:{code,message,data:{reason}}}`. No CDP events or multiplexing. Responses are bounded to 128 KiB. No grant, JWT or proof is exchanged with this CLI.
 
 ## Finding a browser
 
