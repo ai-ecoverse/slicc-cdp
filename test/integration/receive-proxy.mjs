@@ -140,6 +140,7 @@ export async function receiveProxy(upstreamUrl) {
   const server = net.createServer((holder) => {
     const index = connections.length;
     const browser = net.connect(Number(upstream.port), upstream.hostname);
+    const pending = new Map();
     const connection = {
       index,
       holder,
@@ -147,6 +148,7 @@ export async function receiveProxy(upstreamUrl) {
       toHolder: { frames: 0, bytes: 0, messages: 0 },
       fromHolder: { frames: 0, bytes: 0, messages: 0, after: 0 },
       commands: [],
+      timeline: [],
       injected: null,
       frozen: false,
       holderEnded: false,
@@ -154,6 +156,7 @@ export async function receiveProxy(upstreamUrl) {
       closed: false,
       held: [],
       withheld: [],
+      withheldLog: [],
     };
     connections.push(connection);
     const toBrowser = (bytes) => {
@@ -175,6 +178,19 @@ export async function receiveProxy(upstreamUrl) {
         if (message) {
           connection.fromHolder.messages += 1;
           connection.commands.push(message);
+          if (message.id !== undefined) {
+            const { id, method, sessionId } = message;
+            const entry = {
+              id,
+              method,
+              sessionId: sessionId ?? null,
+              at: Date.now(),
+              reply: null,
+              err: false,
+            };
+            connection.timeline.push(entry);
+            pending.set(id, entry);
+          }
         }
         const rule = message && rules.find((item) => item.when(message, connection));
         if (rule) {
@@ -193,12 +209,24 @@ export async function receiveProxy(upstreamUrl) {
           if (!holder.destroyed) holder.write(frame.http);
           return;
         }
+        const message =
+          pending.size || filters.length || watchers.length ? parse(frame) : undefined;
+        const entry = pending.get(message?.id);
+        if (entry) {
+          entry.reply = Date.now();
+          entry.err = Object.hasOwn(message, 'error');
+          pending.delete(message.id);
+        }
         if (connection.frozen) return;
         if (!connection.injected && frame.length > MESSAGE_LIMIT)
           connection.injected = { at: Date.now(), bytes: frame.bytes.length, forwarded: true };
-        const message = filters.length || watchers.length ? parse(frame) : undefined;
         if (message && filters.some((filter) => filter(message, connection))) {
           connection.withheld.push(message);
+          connection.withheldLog.push({
+            method: message.method,
+            sessionId: message.sessionId ?? null,
+            at: Date.now(),
+          });
           wake();
           return;
         }
