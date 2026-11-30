@@ -1,5 +1,7 @@
-use slicc_browsers::ProtectedOrigins;
-use std::sync::OnceLock;
+use slicc_browsers::engine::{Engine, TargetFacts};
+use slicc_browsers::{Catalog, ProtectedOrigins, CATALOG};
+use std::fmt;
+use std::sync::{Arc, LazyLock};
 use url::Url;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,21 +12,33 @@ pub enum Opener {
     Unknown,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Protected {
-    rules: ProtectedOrigins,
+    engine: Option<Arc<Engine>>,
+    rules: Arc<ProtectedOrigins>,
     extra: Vec<String>,
     extra_hosts: Vec<String>,
-    kept: Vec<String>,
 }
 
-fn catalog_rules() -> &'static ProtectedOrigins {
-    static RULES: OnceLock<ProtectedOrigins> = OnceLock::new();
-    RULES.get_or_init(|| slicc_browsers::catalog().protected_origins)
+impl fmt::Debug for Protected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Protected")
+            .field("engine", &self.engine.as_ref().map(|e| e.info()))
+            .field("extra", &self.extra)
+            .finish_non_exhaustive()
+    }
 }
+
+static CATALOG_RULES: LazyLock<Arc<ProtectedOrigins>> = LazyLock::new(|| {
+    Arc::new(Catalog::parse(CATALOG).map(|c| c.protected_origins).unwrap_or_default())
+});
+static DEFAULT: LazyLock<Protected> = LazyLock::new(|| {
+    Protected::configured(CATALOG_RULES.clone(), Engine::embedded().ok(), &[])
+});
+const INVALID_RULES: &str = "slicc: refused: invalid protection rules";
 
 pub fn refusal() -> &'static str {
-    &catalog_rules().refusal
+    DEFAULT.refusal()
 }
 
 impl Default for Protected {
@@ -35,56 +49,56 @@ impl Default for Protected {
 
 impl Protected {
     pub fn new(extra_origins: &[&str]) -> Self {
-        Self::with_rules(catalog_rules().clone(), extra_origins)
+        if extra_origins.is_empty() {
+            return DEFAULT.clone();
+        }
+        Self::configured(CATALOG_RULES.clone(), Engine::embedded().ok(), extra_origins)
     }
 
     pub fn with_rules(rules: ProtectedOrigins, extra_origins: &[&str]) -> Self {
-        let parsed: Vec<Url> = extra_origins
-            .iter()
-            .filter_map(|text| parse(text))
-            .collect();
-        let extra = parsed.iter().filter_map(origin_of).collect();
-        let extra_hosts = parsed
-            .iter()
-            .filter(|url| url.host_str().is_some_and(|host| !host.is_empty()))
-            .map(host_of)
-            .collect();
-        let kept: Vec<String> = rules
-            .kept_origins
-            .iter()
-            .filter_map(|text| parse(text))
-            .filter(|url| url.scheme() == "https" && url.port().is_none() && url.host_str().is_some_and(|host| !host.is_empty()))
-            .map(|url| format!("https://{}", host_of(&url)))
-            .collect();
-        let mut guard = Self {
-            rules,
-            extra,
-            extra_hosts,
-            kept: Vec::new(),
-        };
-        guard.kept = kept.into_iter().filter(|origin| guard.url(origin)).collect();
-        guard
+        let engine = Catalog::parse(CATALOG).ok().and_then(|mut catalog| {
+            catalog.protected_origins = rules.clone();
+            Engine::from_catalog(&serde_json::to_string(&catalog).ok()?).ok()
+        });
+        Self::configured(Arc::new(rules), engine.as_ref(), extra_origins)
+    }
+
+    fn configured(rules: Arc<ProtectedOrigins>, engine: Option<&Engine>, origins: &[&str]) -> Self {
+        let parsed: Vec<_> = origins.iter().filter_map(|text| parse(text)).collect();
+        let extra: Vec<_> = parsed.iter().filter_map(origin_of).collect();
+        let extra_hosts = parsed.iter().map(host_of).collect();
+        let engine = engine
+            .filter(|_| rules.unparseable == "protected" && extra.len() == origins.len())
+            .map(|e| {
+                let origins = origins.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+                Arc::new(e.with_extra_origins(&origins))
+            });
+        Self { engine, rules, extra, extra_hosts }
+    }
+
+    fn guards(&self, classify: impl FnOnce(&Engine) -> bool) -> bool {
+        self.engine.as_deref().is_none_or(classify)
     }
 
     pub fn kept_origin(&self, text: &str) -> bool {
-        parse(text).is_some_and(|url| {
-            url.scheme() == "https" && url.port().is_none() && self.kept.contains(&format!("https://{}", host_of(&url)))
-        })
+        self.guards(|e| e.kept(text) && e.url(text))
     }
 
     pub fn kept_target(&self, url: &str, context_origin: Option<&str>) -> bool {
-        if self.inheriting(url) {
-            return context_origin.is_some_and(|origin| self.kept.iter().any(|kept| kept == origin));
-        }
-        self.kept_origin(url)
+        self.guards(|e| {
+            let facts = TargetFacts {
+                url: url.into(), context_origin: context_origin.map(str::to_owned), ..TargetFacts::default()
+            };
+            e.kept_target(&facts) && e.url(if self.inheriting(url) { context_origin.unwrap_or_default() } else { url })
+        })
     }
 
     pub fn refusal(&self) -> &str {
-        &self.rules.refusal
+        if self.engine.is_none() { INVALID_RULES } else { &self.rules.refusal }
     }
 
     pub fn refusal_for_url(&self, text: &str) -> &str {
-        if self.rules.unparseable == "protected" && self.unparseable(text) {
+        if self.engine.is_some() && self.unparseable(text) {
             &self.rules.unparseable_refusal
         } else {
             self.refusal()
@@ -92,11 +106,11 @@ impl Protected {
     }
 
     pub fn unparseable(&self, text: &str) -> bool {
-        !matches!(text, "" | "null" | "://") && self.unwrap(parse(text)).is_none()
+        self.guards(|e| e.unparseable(text))
     }
 
     pub fn url(&self, text: &str) -> bool {
-        self.judge_url(text, false)
+        self.guards(|e| e.url(text))
     }
 
     pub fn resource_key(&self, text: &str) -> Option<String> {
@@ -121,75 +135,44 @@ impl Protected {
 
     pub(crate) fn redaction_host(&self, host: &str) -> bool {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
-        self.rules.hosts.contains(&host) || self.extra_hosts.contains(&host)
+        self.engine.is_none() || self.rules.hosts.contains(&host) || self.extra_hosts.contains(&host)
             || self.rules.domains.iter().any(|domain| under(&host, domain))
     }
 
     pub fn url_read_only(&self, text: &str) -> bool {
-        self.judge_url(text, true)
-    }
-
-    fn judge_url(&self, text: &str, read_only: bool) -> bool {
-        let Some(url) = self.unwrap(parse(text)).map(|url| self.rewrite_about(url)) else {
-            return !read_only && self.rules.unparseable == "protected" && !matches!(text, "" | "null" | "://");
-        };
-        let scheme = url.scheme();
-        if self
-            .rules
-            .protected_schemes
-            .iter()
-            .any(|item| item == scheme)
-        {
-            let pair = format!("{scheme}://{}", host_of(&url));
-            return !self.rules.scheme_exceptions.contains(&pair);
-        }
-        if self.rules.any_schemes.iter().any(|item| item == scheme) {
-            return true;
-        }
-        if self.rules.schemes.iter().any(|item| item == scheme) {
-            let host = host_of(&url);
-            if self.rules.hosts.contains(&host) {
-                return true;
-            }
-            if self.rules.domains.iter().any(|domain| under(&host, domain)) {
-                return true;
-            }
-        }
-        origin_of(&url).is_some_and(|origin| self.extra.contains(&origin))
+        self.guards(|e| e.url_read_only(text))
     }
 
     pub(crate) fn own_origin(&self, text: &str) -> bool {
-        parse(text).and_then(|url| origin_of(&url)).is_some_and(|origin| self.extra.contains(&origin))
+        self.engine.is_some() && parse(text).and_then(|url| origin_of(&url)).is_some_and(|origin| self.extra.contains(&origin))
     }
 
     pub fn extension_frame(&self, text: &str) -> bool {
-        let Some(url) = parse(text) else { return false };
-        self.rules.extension_frames.schemes.iter().any(|item| item == url.scheme())
-            && origin_of(&url).is_none_or(|origin| !self.extra.contains(&origin))
+        self.guards(|e| e.extension_frame(text))
     }
 
     pub fn extension_shown_method(&self, method: &str) -> bool {
-        self.rules.extension_frames.when_shown.iter().any(|item| item == method)
+        self.engine.is_none() || self.rules.extension_frames.when_shown.iter().any(|item| item == method)
     }
 
     pub fn extension_present_method(&self, method: &str) -> bool {
-        self.rules.extension_frames.while_present.iter().any(|item| item == method)
+        self.engine.is_none() || self.rules.extension_frames.while_present.iter().any(|item| item == method)
     }
 
     pub fn extension_shown_refusal(&self) -> &str {
-        &self.rules.extension_frames.shown_refusal
+        if self.engine.is_none() { INVALID_RULES } else { &self.rules.extension_frames.shown_refusal }
     }
 
     pub fn extension_present_refusal(&self) -> &str {
-        &self.rules.extension_frames.present_refusal
+        if self.engine.is_none() { INVALID_RULES } else { &self.rules.extension_frames.present_refusal }
     }
 
     pub fn target_type(&self, kind: &str) -> bool {
-        self.rules.target_types.iter().any(|item| item == kind)
+        self.guards(|e| e.target(&TargetFacts { kind: Some(kind.into()), ..TargetFacts::default() }))
     }
 
     pub fn error_page_url(&self, document_url: &str) -> bool {
-        self.rules.error_page.target == "previous"
+        self.engine.is_some() && self.rules.error_page.target == "previous"
             && !self.rules.error_page.url.is_empty()
             && document_url == self.rules.error_page.url
     }
@@ -202,7 +185,7 @@ impl Protected {
     }
 
     pub(crate) fn data_document(&self, text: &str) -> bool {
-        parse(text).is_some_and(|url| url.scheme() == "data")
+        self.engine.is_some() && parse(text).is_some_and(|url| url.scheme() == "data")
     }
 
     pub fn error_document(&self, document_url: &str, origin: &str) -> bool {
@@ -210,53 +193,37 @@ impl Protected {
     }
 
     pub fn error_redaction(&self) -> bool {
-        self.rules.error_page.redact == "origin"
+        self.engine.is_none() || self.rules.error_page.redact == "origin"
     }
 
     pub fn target(&self, text: &str, previous: bool, opener: Opener) -> bool {
-        Self::target_judged(self.inheriting(text), || self.url(text), previous, opener)
+        self.target_with_document(text, previous, opener, None, None, false, None)
     }
 
     pub fn target_judged(inheriting: bool, url: impl FnOnce() -> bool, previous: bool, opener: Opener) -> bool {
         if inheriting {
-            return previous || matches!(opener, Opener::Protected | Opener::Unknown);
+            return DEFAULT.target("", previous, opener);
         }
         url()
     }
 
     pub fn target_with_document(&self, text: &str, previous: bool, opener: Opener, document_url: Option<&str>, unreachable_url: Option<&str>, navigating: bool, context_origin: Option<&str>) -> bool {
-        if document_url.is_some_and(|url| self.error_page_url(url))
-            && unreachable_url == Some(text)
-            && !navigating
-        {
-            return previous;
-        }
-        if context_origin.is_some_and(about_lookalike) && self.inheriting(text) {
-            return true;
-        }
-        self.target(text, previous, opener)
+        let opener = match opener {
+            Opener::None => None,
+            Opener::Protected => Some("protected"),
+            Opener::Unprotected => Some("unprotected"),
+            Opener::Unknown => Some("unknown"),
+        };
+        self.guards(|e| e.target(&TargetFacts {
+            url: text.into(), kind: None, previous, navigating,
+            document_url: document_url.filter(|_| self.rules.error_page.target == "previous").map(str::to_owned),
+            unreachable_url: unreachable_url.map(str::to_owned), opener: opener.map(str::to_owned),
+            context_origin: context_origin.map(str::to_owned),
+        }))
     }
 
     pub fn cookie_domain(&self, domain: &str) -> bool {
-        let mut domain = domain.to_ascii_lowercase();
-        if let Some(rest) = domain.strip_prefix('.') {
-            domain = rest.to_string();
-        }
-        if let Some(rest) = domain.strip_suffix('.') {
-            domain = rest.to_string();
-        }
-        if domain.is_empty() {
-            return false;
-        }
-        if self.rules.domains.iter().any(|item| under(&domain, item)) {
-            return true;
-        }
-        self.rules
-            .domains
-            .iter()
-            .chain(self.rules.hosts.iter())
-            .chain(self.extra_hosts.iter())
-            .any(|host| under(host, &domain))
+        self.guards(|e| e.cookie_domain(domain))
     }
 
     pub fn cookie_scope(&self, domain: &str) -> bool {
@@ -282,19 +249,12 @@ impl Protected {
     }
 
     pub fn storage_key(&self, key: &str) -> bool {
-        let mut parts = key.split('^');
-        let first = parts.next().unwrap_or("");
-        if self.url_read_only(first) {
-            return true;
-        }
-        parts
-            .filter_map(|part| part.strip_prefix('0'))
-            .any(|site| self.url_read_only(site))
+        self.guards(|e| e.storage_key(key).protected)
     }
 
     pub fn pattern(&self, pattern: &str) -> bool {
         let lowered = pattern.to_ascii_lowercase();
-        if self
+        if self.engine.is_none() || self
             .rules
             .any_schemes
             .iter()
@@ -323,6 +283,7 @@ impl Protected {
     }
 
     pub(crate) fn inheriting(&self, text: &str) -> bool {
+        if self.engine.is_none() { return false; }
         if text.is_empty() {
             return true;
         }
@@ -353,6 +314,7 @@ impl Protected {
     }
 
     fn unwrap(&self, mut url: Option<Url>) -> Option<Url> {
+        self.engine.as_ref()?;
         let mut depth = 0;
         while let Some(current) = url.as_ref() {
             if !self
@@ -568,8 +530,8 @@ mod tests {
         assert!(guard.url(&over_limit));
         rules.unparseable = "not protected".into();
         let guard = Protected::with_rules(rules, &[]);
-        assert!(!guard.url("https://exa%20mple.example/"));
-        assert_eq!(guard.refusal_for_url("https://exa%20mple.example/"), guard.refusal());
+        assert!(guard.url("https://exa%20mple.example/"));
+        assert_eq!(guard.refusal_for_url("https://exa%20mple.example/"), super::INVALID_RULES);
         for url in ["http://xn--1ug.sliccy.ai/", "http://xn--a.sliccy.ai/"] {
             let guard = Protected::default();
             assert!(guard.url(url));

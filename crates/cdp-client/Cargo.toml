@@ -24,6 +24,10 @@ name = "document-validation"
 path = "../../test/integration/document-validation.rs"
 
 [[test]]
+name = "guard-engine-differential"
+path = "../../test/integration/guard-engine-differential.rs"
+
+[[test]]
 name = "guard-domain-premise"
 path = "../../test/integration/guard-domain-premise.rs"
 
@@ -33,7 +37,7 @@ path = "../../test/integration/browsers-discovery-cache.rs"
 
 [dependencies]
 serde_json = "1"
-slicc-browsers = { version = "=1.45.0", features = ["serde"] }
+slicc-browsers = { version = "=1.45.0", features = ["serde", "engine"] }
 url = "2.5"
 wasix-net = "0.1.2"
 
