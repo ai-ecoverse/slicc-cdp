@@ -28,6 +28,49 @@ function record(startedAt, method, params) {
   return Object.fromEntries(Object.entries(entry).filter(([, value]) => value !== undefined));
 }
 
+function notes(targetId) {
+  return {
+    confirm: `browser: tab ${targetId} showed a confirm dialog nobody answered, so it was dismissed: "keep going?"`,
+    alert: `browser: tab ${targetId} showed an alert dialog nobody answered, so it was accepted: "Actual End Date cannot be in Future"`,
+    unsure: `browser: tab ${targetId} navigated or opened another dialog while a dialog was being dismissed, so which dialog the answer reached isn't known.`,
+  };
+}
+
+function answered(entry, expected, note) {
+  assert.ok(Number.isSafeInteger(entry?.at), note);
+  assert.deepEqual(entry, { ...expected, at: entry.at }, note);
+}
+
+function dialogPair(records, lines, targetId, url, note, mayBeUnsure) {
+  assert.equal(records.length, 2, note);
+  const unsure = mayBeUnsure && Object.hasOwn(records[0], 'unsure');
+  answered(
+    records[0],
+    unsure
+      ? { targetId, accepted: false, by: 'default', unsure: true }
+      : { targetId, type: 'confirm', message: 'keep going?', url, accepted: false, by: 'default' },
+    note
+  );
+  answered(
+    records[1],
+    {
+      targetId,
+      type: 'alert',
+      message: 'Actual End Date cannot be in Future',
+      url,
+      accepted: true,
+      by: 'default',
+    },
+    note
+  );
+  const said = notes(targetId);
+  assert.deepEqual(
+    lines,
+    [unsure ? said.unsure : said.confirm, said.alert],
+    `${note}\n${lines.join('\n')}`
+  );
+}
+
 test('sliccy:browser answers the dialogs a background tab opens between two evals', async () => {
   const site = await startServer();
   const chrome = await launchBrowser();
@@ -75,34 +118,8 @@ test('sliccy:browser answers the dialogs a background tab opens between two eval
     await until(() => browser.dialogs(tab).length === 2, 'the two dialogs');
     assert.equal(await browser.eval(tab, () => document.title), 'Fixture');
     assert.equal(await browser.eval(tab, () => window.kept), false);
-    assert.deepEqual(
-      browser.dialogs(tab).map(({ type, message, accepted, by, url }) => ({
-        type,
-        message,
-        accepted,
-        by,
-        url,
-      })),
-      [
-        {
-          type: 'confirm',
-          message: 'keep going?',
-          accepted: false,
-          by: 'default',
-          url: `${site.origin}/page`,
-        },
-        {
-          type: 'alert',
-          message: 'Actual End Date cannot be in Future',
-          accepted: true,
-          by: 'default',
-          url: `${site.origin}/page`,
-        },
-      ],
-      `events around the dialogs: ${JSON.stringify(trace)}`
-    );
-    assert.equal(lines.length, 2, lines.join('\n'));
-    assert.match(lines[1], /alert dialog nobody answered, so it was accepted/);
+    const note = `events around the dialogs: ${JSON.stringify(trace)}`;
+    dialogPair(browser.dialogs(tab), lines, tab.targetId, `${site.origin}/page`, note, true);
 
     const handle = await browser.onDialog(tab, (dialog) => dialog.accept('Lars'));
     await browser.eval(tab, () => {
@@ -127,6 +144,75 @@ test('sliccy:browser answers the dialogs a background tab opens between two eval
     );
     assert.ok(!JSON.stringify(browser.dialogs(tab)).includes('FRAME-SECRET'));
     assert.ok(!lines.join('\n').includes('FRAME-SECRET'), lines.join('\n'));
+    await raw.send('Target.closeTarget', { targetId: tab.targetId });
+  } finally {
+    console.warn = warn;
+    raw?.close();
+    if (previous === undefined) delete process.env.SLICC_CDP_URL;
+    else process.env.SLICC_CDP_URL = previous;
+    await chrome.close();
+    await site.close();
+  }
+});
+
+test('sliccy:browser records a dialog completely when the next one opens after its record exists', async () => {
+  const site = await startServer();
+  const chrome = await launchBrowser();
+  const previous = process.env.SLICC_CDP_URL;
+  process.env.SLICC_CDP_URL = chrome.wsUrl;
+  const lines = [];
+  const warn = console.warn;
+  console.warn = (...args) => lines.push(args.join(' '));
+  let raw;
+  try {
+    const tab = await browser.ensureTab(`${site.origin}/page`);
+    raw = await rawSocket(chrome.wsUrl);
+    const { sessionId } = await raw.send('Target.attachToTarget', {
+      targetId: tab.targetId,
+      flatten: true,
+    });
+    const trace = [];
+    let startedAt;
+    for (const method of [
+      'Page.frameNavigated',
+      'Page.frameStartedNavigating',
+      'Page.navigatedWithinDocument',
+      'Page.frameDetached',
+      'Page.frameAttached',
+      'Page.javascriptDialogOpening',
+      'Page.javascriptDialogClosed',
+    ]) {
+      raw.event(method, sessionId, (params) => {
+        trace.push(record(startedAt, method, params));
+        return false;
+      });
+    }
+    await raw.send('Page.enable', {}, sessionId);
+    startedAt = Date.now();
+    const note = () => `events around the dialogs: ${JSON.stringify(trace)}`;
+    assert.equal(
+      await browser.eval(tab, () => {
+        setTimeout(() => {
+          window.kept = confirm('keep going?');
+        }, 300);
+        return true;
+      }),
+      true
+    );
+    await until(() => browser.dialogs(tab).length === 1, 'the confirm record');
+    assert.equal(
+      await browser.eval(tab, () => {
+        setTimeout(() => {
+          alert('Actual End Date cannot be in Future');
+        }, 300);
+        return true;
+      }),
+      true
+    );
+    await until(() => browser.dialogs(tab).length === 2, 'the alert record');
+    assert.equal(await browser.eval(tab, () => document.title), 'Fixture');
+    assert.equal(await browser.eval(tab, () => window.kept), false);
+    dialogPair(browser.dialogs(tab), lines, tab.targetId, `${site.origin}/page`, note(), false);
     await raw.send('Target.closeTarget', { targetId: tab.targetId });
   } finally {
     console.warn = warn;
