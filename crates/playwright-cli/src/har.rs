@@ -1541,6 +1541,7 @@ mod tests {
     include!("har/teardown_test.rs");
     include!("har/setup_test.rs");
     include!("har/ending_status_test.rs");
+    include!("har/writer_probe_test.rs");
 
     struct Upstream {
         url: String,
