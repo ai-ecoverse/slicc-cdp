@@ -407,8 +407,96 @@ mod platform_har {
                 "entries={} mask={} acl_check={}",
                 entries.join(";"),
                 mask.map_or("none".into(), |m| format!("{m:o}")),
-                if accept { "accept" } else { "reject" }
+                if accept { "use_mode" } else { "warn" }
             ))
+        }
+
+        fn encode_acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+            let mut value = 2u32.to_le_bytes().to_vec();
+            for (tag, perm, id) in entries {
+                value.extend_from_slice(&tag.to_le_bytes());
+                value.extend_from_slice(&perm.to_le_bytes());
+                value.extend_from_slice(&id.to_le_bytes());
+            }
+            value
+        }
+
+        fn default_acl(named: u32) -> Vec<u8> {
+            encode_acl(&[
+                (0x0001, 7, u32::MAX),
+                (0x0002, 7, named),
+                (0x0004, 5, u32::MAX),
+                (0x0010, 7, u32::MAX),
+                (0x0020, 5, u32::MAX),
+            ])
+        }
+
+        fn set_default_acl(dir: &Path, value: &[u8]) -> io::Result<(i32, String)> {
+            use std::os::unix::ffi::OsStrExt;
+            let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+            let rc = unsafe {
+                libc::setxattr(
+                    path.as_ptr(),
+                    c"system.posix_acl_default".as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                )
+            };
+            let err = if rc == -1 {
+                errno(&io::Error::last_os_error())
+            } else {
+                "none".into()
+            };
+            Ok((rc, err))
+        }
+
+        fn inherited(p: &Probe, dir: &Path) {
+            let named = if unsafe { libc::geteuid() } == 65534 {
+                65533
+            } else {
+                65534
+            };
+            let value = default_acl(named);
+            let Some((rc, err)) =
+                p.attempt("setxattr_default_acl", || set_default_acl(dir, &value))
+            else {
+                return;
+            };
+            for (case, mode) in [("default_acl_0600", 0o600), ("default_acl_0644", 0o644)] {
+                p.fact(&format!(
+                    "case={case} setxattr={rc} errno={err} named_uid={named}"
+                ));
+                if rc != 0 {
+                    continue;
+                }
+                let path = dir.join(format!("file-{mode:o}"));
+                let file = p.attempt(&format!("open_{case}"), || {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(mode)
+                        .custom_flags(libc::O_CLOEXEC)
+                        .open(&path)
+                });
+                let Some(file) = file else {
+                    continue;
+                };
+                if let Some(meta) = p.attempt(&format!("fstat_{case}"), || file.metadata()) {
+                    p.fact(&format!("case={case} mode={:04o}", meta.mode() & 0o7777));
+                }
+                acl(p, case, &file);
+                drop(file);
+                if let Some(meta) = p.attempt(&format!("stat_{case}"), || fs::metadata(&path)) {
+                    p.fact(&format!(
+                        "case={case} stat_mode={:04o} group_class={:o}",
+                        meta.mode() & 0o7777,
+                        (meta.mode() >> 3) & 0o7
+                    ));
+                }
+                p.attempt(&format!("cleanup_{case}"), || fs::remove_file(&path));
+            }
         }
 
         fn acl(p: &Probe, case: &str, file: &File) {
@@ -485,6 +573,11 @@ mod platform_har {
                         }
                     }
                 }
+            }
+            let dir = p.dir.join("default_acl");
+            if p.attempt("default_acl", || fs::create_dir(&dir)).is_some() {
+                inherited(p, &dir);
+                p.attempt("cleanup_default_acl", || fs::remove_dir(&dir));
             }
         }
 
