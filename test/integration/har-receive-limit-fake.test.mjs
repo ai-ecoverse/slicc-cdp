@@ -83,6 +83,8 @@ async function fixture(body, options = {}) {
   const state = { browser: undefined, recording: undefined, recordings: [], upgrades: 0 };
   const backend = await fakeCdp({
     answers: options.answers ?? {},
+    intercept: options.intercept,
+    onEnd: () => options.onEnd?.(backend.calls.slice()),
     onUpgrade() {
       state.upgrades += 1;
     },
@@ -108,8 +110,9 @@ async function fixture(body, options = {}) {
   const file = path.join(home, 'traffic.har');
   const holders = [];
   const run = (args, holderOptions) => {
-    spawned.push(['--cdp', proxy.url, ...args]);
-    const held = harHolder(proxy.url, args, home, holderOptions);
+    const endpoint = options.direct ? backend.url : proxy.url;
+    spawned.push(['--cdp', endpoint, ...args]);
+    const held = harHolder(endpoint, args, home, holderOptions);
     holders.push(held);
     return held;
   };
@@ -389,61 +392,112 @@ row(
 );
 
 row(
-  'after the observed stopped event and the completion read, an injected oversize frame leaves the published reason, count and acknowledgement unchanged, the holder exits 0 within 30 s and no new connection or holder frame follows',
+  'reattach closes a failed replacement and closes the replaced connection without retiring it',
   async () => {
-    await fixture(async ({ run, command, proxy, file, home, finished, navigated, state }) => {
+    await fixture(async ({ run, proxy, tab, file, navigated }) => {
       const held = run(['har-start', '--tab', 'TAB', file]);
       await held.event('ready');
-      finished('R1');
-      navigated();
-      await held.event('checkpoint', (event) => event.entries === 1);
-      const detach = proxy.hold(
-        (message) =>
-          message.method === 'Target.detachFromTarget' &&
-          message.params?.sessionId === state.recording
+      const [original] = proxy.connections;
+      const listing = proxy.hold(
+        (call, peer) => peer.index === 1 && call.method === 'Target.getTargets'
       );
-      const [record] = globSync(`${home}/**/*.har.json`);
-      const { recordingId } = JSON.parse(await readFile(record, 'utf8'));
-      await writeFile(record.replace(/\.har\.json$/, '.har.stop'), recordingId, { mode: 0o600 });
-      const stopped = await held.event('stopped');
-      const found = await detach;
-      const done = globSync(`${home}/**/*.done`);
-      assert.equal(done.length, 1);
-      const completion = JSON.parse(await readFile(done[0], 'utf8'));
-      const barrier = performance.now();
-      found.inject();
-      let timer;
-      const ended = await Promise.race([
-        held.ended,
-        new Promise((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error('the holder did not exit within 30 s of the injection')),
-            30000
-          );
-        }),
-      ]).finally(() => clearTimeout(timer));
-      const exitMs = performance.now() - barrier;
-      await proxy.holderClosed(found.connection);
-      assert.equal(ended.code, 0, ended.stderr);
-      assert.ok(exitMs < 30000, String(exitMs));
-      assert.equal(stopped.reason, 'stop');
-      assert.equal(stopped.entries, 1);
-      assert.equal(stopped.error, undefined, JSON.stringify(stopped));
-      assert.deepEqual(completion, stopped);
-      const events = held.events();
-      assert.equal(events.filter((event) => event.event === 'stopped').length, 1);
-      assert.deepEqual(events.at(-1), stopped);
-      assert.deepEqual(lines(ended.stderr, RECEIVE), []);
-      assert.equal(proxy.connections.length, 1);
-      assert.equal(state.upgrades, 1);
-      quiet(found.connection);
-      const stop = await command(['har-stop']);
-      assert.equal(stop.code, 0, stop.stderr);
-      assert.deepEqual(JSON.parse(stop.stdout), stopped);
-      assert.equal(stopped.entries, (await onDisk(file)).length);
+      const setup = proxy.hold(
+        (call, peer) =>
+          peer.index === 1 &&
+          call.method === 'Fetch.enable' &&
+          call.params.patterns?.some((pattern) => pattern.requestStage === 'Response')
+      );
+      tab.url = 'https://seven.sliccy.ai/private';
+      navigated(tab.url, 'P');
+      const list = await listing;
+      const before = original.commands.length;
+      tab.url = 'https://example.test/back';
+      list.release();
+      const failed = await setup;
+      failed.connection.holder.write(
+        textFrame(JSON.stringify({ id: failed.message.id, error: { message: 'setup refused' } }))
+      );
+      await proxy.holderClosed(failed.connection);
+      assert.ok(failed.connection.holderEnded);
+      await held.event('resumed');
+      await proxy.holderClosed(original);
+      assert.ok(original.holderEnded);
+      assert.deepEqual(
+        original.commands
+          .slice(before)
+          .filter((call) => ['Fetch.disable', 'Target.detachFromTarget'].includes(call.method)),
+        []
+      );
+      held.child.stdin.end();
+      assert.equal((await held.ended).code, 0);
     });
   }
 );
+
+for (const stalled of [false, true]) {
+  row(
+    stalled
+      ? 'unanswered teardown closes the recording and publishes a forced completion'
+      : 'answered teardown closes the recording and publishes a completion without a teardown field',
+    async () => {
+      const disconnected = Promise.withResolvers();
+      const order = [];
+      await fixture(
+        async ({ backend, run, command, file, home, finished, navigated, state }) => {
+          const held = run(['har-start', '--tab', 'TAB', file]);
+          await held.event('ready');
+          finished('R1');
+          navigated();
+          await held.event('checkpoint', (event) => event.entries === 1);
+          const published = held.event('stopped').then((event) => {
+            order.push('stopped');
+            return event;
+          });
+          const [record] = globSync(`${home}/**/*.har.json`);
+          const { recordingId } = JSON.parse(await readFile(record, 'utf8'));
+          await writeFile(record.replace(/\.har\.json$/, '.har.stop'), recordingId, {
+            mode: 0o600,
+          });
+          const [commandsAtClose, stopped] = await Promise.all([disconnected.promise, published]);
+          process.stderr.write(`HAR-TEARDOWN stalled=${stalled} observed=${order.join(',')}\n`);
+          const [done] = globSync(`${home}/**/*.done`);
+          assert.deepEqual(JSON.parse(await readFile(done, 'utf8')), stopped);
+          assert.equal(stopped.reason, 'stop');
+          assert.equal(stopped.entries, 1);
+          assert.equal(stopped.error, undefined);
+          assert.equal(stopped.teardown, stalled ? 'forced' : undefined);
+          assert.ok(
+            commandsAtClose.some(
+              (call) =>
+                call.method === 'Target.setAutoAttach' &&
+                call.sessionId === state.recording &&
+                call.params.autoAttach === false
+            )
+          );
+          if (!stalled) assert.ok(commandsAtClose.some((call) => call.method === 'Fetch.disable'));
+          const ended = await held.ended;
+          assert.equal(ended.code, 0, ended.stderr);
+          assert.deepEqual(lines(ended.stderr, RECEIVE), []);
+          assert.equal(backend.calls.length, commandsAtClose.length);
+          assert.equal(state.upgrades, 1);
+          await acknowledged(command, stopped, file);
+        },
+        {
+          direct: true,
+          intercept: (message) =>
+            stalled &&
+            ((message.method === 'Target.setAutoAttach' && message.params.autoAttach === false) ||
+              message.method === 'Target.detachFromTarget' ||
+              message.method === 'Fetch.disable'),
+          onEnd: (commands) => {
+            order.push('close');
+            disconnected.resolve(commands);
+          },
+        }
+      );
+    }
+  );
+}
 
 row(
   'a request cap latched first loses to a receive limit in its terminal path, which prints only the receive warning',
@@ -564,7 +618,11 @@ row(
     }
     assert.deepEqual(
       found
-        .filter((line) => !line.startsWith('crates/cdp-client/src/receive_limit_test.rs'))
+        .filter(
+          (line) =>
+            !line.startsWith('crates/cdp-client/src/receive_limit_test.rs:') &&
+            !line.startsWith('crates/cdp-client/src/recording_close_test.rs:')
+        )
         .sort(),
       [
         'crates/cdp-client/src/cdp.rs: pub fn connect_with(url: &str, budget: crate::net::ReceiveBudget) -> Result<Self, String> {',

@@ -747,7 +747,9 @@ test('a stale killed HAR holder is reclaimed automatically', async () => {
     await new Promise((resolve) => setTimeout(resolve, 5200));
     const next = await harCommand(backend.url, ['har-start', '--tab', 'TAB', file], home);
     assert.equal(next.code, 0, next.stderr);
-    assert.equal(JSON.parse(next.stdout.trim().split('\n').at(-1)).reason, 'stdin');
+    const stopped = JSON.parse(next.stdout.trim().split('\n').at(-1));
+    assert.equal(stopped.reason, 'stdin');
+    assert.equal(stopped.teardown, undefined);
   });
 });
 

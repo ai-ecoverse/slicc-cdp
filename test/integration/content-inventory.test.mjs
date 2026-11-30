@@ -108,6 +108,25 @@ test('every Rust CLI and client method has an explicit content policy', async ()
       if (!classified.has(method)) missing.push(`${path.relative(root, file)}: ${method}`);
     }
   }
+  for (const method of [
+    'Target.setAutoAttach',
+    'Target.attachToTarget',
+    'Target.detachFromTarget',
+    'Target.getTargets',
+    'Target.getTargetInfo',
+    'Page.getFrameTree',
+    'Runtime.enable',
+    'Fetch.disable',
+  ])
+    assert.ok(literals(control).includes(method), method);
+  assert.ok(literals(content).includes('Network.getResponseBody'));
+  for (const event of [
+    'Page.loadEventFired',
+    'Target.targetDestroyed',
+    'Page.frameNavigated',
+    'Network.requestWillBeSent',
+  ])
+    assert.ok(events.has(event), event);
   assert.ok(used.has('Runtime.evaluate'));
   assert.ok(used.has('Fetch.fulfillRequest'));
   assert.ok(used.has('Target.createTarget'));

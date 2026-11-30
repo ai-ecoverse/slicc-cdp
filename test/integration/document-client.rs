@@ -7,15 +7,22 @@ struct Scripted {
     inner: Box<dyn Transport>,
     session: String,
     attached: bool,
+    capped: bool,
     incoming: VecDeque<String>,
     pending: VecDeque<Value>,
 }
 
 impl Transport for Scripted {
+    fn shutdown(&mut self) {
+        self.inner.shutdown();
+    }
+
     fn send_text(&mut self, text: &str) -> Result<(), String> {
         let call: Value = serde_json::from_str(text).unwrap();
         let method = call["method"].as_str().unwrap();
-        let result = if call["sessionId"] == "fixture-guard" {
+        let result = if call["sessionId"] == "fixture-guard"
+            && !(self.capped && method == "Fetch.disable")
+        {
             Some(if method == "Page.getFrameTree" {
                 let frame = |id: &str| json!({"id":id,"loaderId":"L","url":"https://example.test/","securityOrigin":"https://example.test"});
                 let children = ["F1","MAIN","FRAME","FCHILD"].iter().map(|id| json!({"frame":frame(id)})).collect::<Vec<_>>();
@@ -57,8 +64,15 @@ impl Transport for Scripted {
     }
 }
 
-fn scripted(inner: Box<dyn Transport>, session: &str) -> Box<dyn Transport> {
-    Box::new(Scripted { inner, session:session.into(), attached:false, incoming:VecDeque::new(), pending:VecDeque::new() })
+fn scripted(inner: Box<dyn Transport>, session: &str, capped: bool) -> Box<dyn Transport> {
+    Box::new(Scripted {
+        inner,
+        capped,
+        session: session.into(),
+        attached: false,
+        incoming: VecDeque::new(),
+        pending: VecDeque::new(),
+    })
 }
 
 fn attached(mut cdp: Cdp) -> Cdp {
@@ -67,9 +81,9 @@ fn attached(mut cdp: Cdp) -> Cdp {
 }
 
 pub(crate) fn client(inner: Box<dyn Transport>, session: &str) -> Cdp {
-    attached(Cdp::from_transport(scripted(inner, session)))
+    attached(Cdp::from_transport(scripted(inner, session, false)))
 }
 
 pub(crate) fn client_with(inner: Box<dyn Transport>, session: &str, budget: cdp_client::net::ReceiveBudget) -> Cdp {
-    attached(Cdp::from_transport_with(scripted(inner, session), budget))
+    attached(Cdp::from_transport_with(scripted(inner, session, true), budget))
 }
