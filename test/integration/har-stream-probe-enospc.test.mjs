@@ -1,139 +1,189 @@
-import { execFileSync, spawnSync } from 'node:child_process';
-import { rmdirSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
 const prefix = 'HAR-STREAM-PROBE probe=enospc';
+const testArgs = ['--exact', 'har_enospc_probe', '--nocapture', '--test-threads=2'];
 
-async function inNamespace(dir) {
-  const { spawnSync } = await import('node:child_process');
-  const prefix = 'HAR-STREAM-PROBE probe=enospc';
-  const elevated = (cmd, ...args) => {
-    const command = process.getuid() === 0 ? [cmd, ...args] : ['sudo', '-n', cmd, ...args];
-    return spawnSync(command[0], command.slice(1), { timeout: 5000, stdio: 'ignore' });
-  };
-  let mounted = false;
-  try {
-    const mount = elevated('mount', '-t', 'tmpfs', '-o', 'size=8m', 'tmpfs', dir);
-    mounted = mount.status === 0;
-    if (!mounted) {
-      console.log(
-        `${prefix} skipped reason=mount-unavailable status=${mount.status} signal=${mount.signal} code=${mount.error?.code ?? 'none'}`
-      );
-      return;
+function bounded(command, args, env, ms) {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const out = [];
+    const err = [];
+    let size = 0;
+    let finished = false;
+    const finish = (reason) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      resolve({
+        stdout: Buffer.concat(out).toString(),
+        stderr: Buffer.concat(err).toString(),
+        reason,
+      });
+    };
+    const stop = (reason) => {
+      if (finished) return;
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {}
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.unref();
+      finish(reason);
+    };
+    const timer = setTimeout(() => stop('deadline'), ms);
+    for (const [pipe, chunks] of [
+      [child.stdout, out],
+      [child.stderr, err],
+    ]) {
+      pipe.on('error', (e) => stop(e.code));
+      pipe.on('data', (chunk) => {
+        size += chunk.length;
+        if (size > 4 * 1024 * 1024) stop('output-limit');
+        else chunks.push(chunk);
+      });
     }
-    const run = spawnSync(
-      'timeout',
-      [
-        '--kill-after=3s',
-        '100s',
-        'cargo',
-        'test',
-        '--locked',
-        '-p',
-        'slicc-cdp',
-        '--test',
-        'har_enospc_probe',
-        '--',
-        '--nocapture',
-        '--test-threads=2',
-      ],
-      {
-        env: { ...process.env, HAR_ENOSPC_PROBE_DIR: dir },
-        encoding: 'utf8',
-        maxBuffer: 4 * 1024 * 1024,
-      }
-    );
-    const lines = (run.stdout ?? '')
-      .split('\n')
-      .filter((line) => line.startsWith('HAR-STREAM-PROBE '));
-    for (const line of lines) console.log(line);
-    if (!lines.length && run.status === 0) console.log(`${prefix} error="no Rust probe output"`);
-    if (run.status !== 0)
-      console.log(`${prefix} error="cargo exit ${run.status ?? run.signal ?? 'unavailable'}"`);
-  } catch {
-    console.log(`${prefix} error="tmpfs probe failed"`);
-  } finally {
-    if (
-      mounted &&
-      elevated('umount', dir).status !== 0 &&
-      elevated('umount', '-l', dir).status !== 0
-    )
-      console.log(`${prefix} error="unmount deferred to namespace exit"`);
-  }
+    child.once('error', (e) => finish(e.code));
+    child.once('close', (code, signal) => finish(code === 0 ? null : (signal ?? `exit-${code}`)));
+  }).catch((e) => ({ stdout: '', stderr: '', reason: e.code ?? e.name }));
 }
 
-test('observe a Rust writer on a private size-limited tmpfs', () => {
-  let dir;
+function skipped(kind, call, reason, message = '') {
+  console.log(
+    `${prefix} kind=${kind} skipped call=${call} reason=${JSON.stringify(reason)}${message ? ` message=${JSON.stringify(message)}` : ''}`
+  );
+}
+
+async function executable() {
+  const run = await bounded(
+    'cargo',
+    [
+      'test',
+      '--locked',
+      '-p',
+      'slicc-cdp',
+      '--test',
+      'har_enospc_probe',
+      '--no-run',
+      '--message-format=json',
+    ],
+    process.env,
+    100000
+  );
+  if (!run.reason) {
+    try {
+      for (const line of run.stdout.trimEnd().split('\n')) {
+        const a = JSON.parse(line);
+        if (
+          a.reason === 'compiler-artifact' &&
+          a.target?.name === 'har_enospc_probe' &&
+          a.executable
+        )
+          return a.executable;
+      }
+    } catch {
+      run.reason = 'invalid cargo artifact JSON';
+    }
+  }
+  skipped('tmpfs,rlimit_fsize,injected', 'cargo', run.reason ?? 'missing test executable');
+}
+
+const mountAndRun = `printf '%s\\n' mounting
+mount -i -n -t tmpfs -o size=8m tmpfs "$HAR_ENOSPC_PROBE_DIR" || exit "$?"
+printf '%s\\n' mounted
+exec "$@"`;
+
+async function attempt(kind, dir, binary) {
+  const env = {
+    ...process.env,
+    LC_ALL: 'C',
+    HAR_ENOSPC_PROBE_DIR: dir,
+    HAR_ENOSPC_PROBE_KIND: kind,
+  };
+  let command = binary;
+  let args = testArgs;
+  if (kind === 'tmpfs') {
+    command = 'timeout';
+    args = [
+      '--kill-after=1s',
+      '12s',
+      'unshare',
+      '-Urm',
+      '--propagation',
+      'private',
+      'sh',
+      '-c',
+      mountAndRun,
+      'probe',
+      binary,
+      ...testArgs,
+    ];
+  } else if (kind === 'rlimit_fsize') {
+    command = 'prlimit';
+    args = ['--fsize=65537:65537', '--', binary, ...testArgs];
+  }
+  const run = await bounded(command, args, env, kind === 'tmpfs' ? 15000 : 5000);
+  const lines = run.stdout.split('\n');
+  const facts = lines.filter((line) => line.startsWith('HAR-STREAM-PROBE '));
+  for (const line of facts) console.log(line);
+  if (run.reason || !facts.length) {
+    let call = kind === 'injected' ? 'probe' : command;
+    if (kind === 'tmpfs') {
+      if (lines.includes('mounted')) call = 'probe';
+      else if (lines.includes('mounting')) call = 'mount';
+      else if (run.reason !== 'ENOENT') call = 'unshare';
+    }
+    const message = run.stderr
+      .split('\n', 1)[0]
+      .replaceAll(dir, '<probe-dir>')
+      .replaceAll(binary, '<probe>')
+      .slice(0, 300);
+    const reason =
+      kind === 'tmpfs' && run.reason === 'exit-124' ? 'namespace deadline' : run.reason;
+    skipped(kind, call, reason ?? 'no probe output', message);
+    return false;
+  }
+  return kind !== 'tmpfs' || facts.some((line) => line.includes('"phase":"fill-64KiB"'));
+}
+
+function clean(dir) {
+  for (const name of ['fill', 'rename-from', 'rename-to', 'small']) {
+    try {
+      unlinkSync(path.join(dir, name));
+    } catch (e) {
+      if (e.code !== 'ENOENT') skipped('rlimit_fsize', 'unlink', e.code);
+    }
+  }
+  rmdirSync(dir);
+}
+
+test('observe bounded Rust writes on Linux CI', async () => {
+  if (!process.env.CI || process.platform !== 'linux') {
+    console.log(`${prefix} skipped reason=requires-linux-ci`);
+    return;
+  }
   try {
-    if (!process.env.CI || process.platform !== 'linux') {
-      console.log(`${prefix} skipped reason=requires-linux-ci`);
-      return;
-    }
-    const root = process.getuid() === 0;
-    if (!root) {
-      const check = spawnSync('sudo', ['-n', 'true'], { stdio: 'ignore', timeout: 3000 });
-      if (check.status !== 0) {
-        console.log(
-          `${prefix} skipped reason=no-passwordless-sudo status=${check.status} signal=${check.signal} code=${check.error?.code ?? 'none'}`
-        );
-        return;
-      }
-    }
-    dir = execFileSync('mktemp', ['-d', path.join(tmpdir(), 'har-enospc-XXXXXXXX')], {
-      encoding: 'utf8',
-      timeout: 3000,
-    }).trimEnd();
-    const env = ['HOME', 'PATH', 'CARGO_HOME', 'RUSTUP_HOME', 'CARGO_TARGET_DIR']
-      .filter((k) => process.env[k])
-      .map((k) => `${k}=${process.env[k]}`);
-    const run = spawnSync(
-      root ? 'timeout' : 'sudo',
-      [
-        ...(root ? [] : ['-n', 'timeout']),
-        '--kill-after=3s',
-        '120s',
-        'unshare',
-        '--mount',
-        '--propagation',
-        'private',
-        '--fork',
-        '--kill-child',
-        ...(root
-          ? []
-          : [
-              'setpriv',
-              `--reuid=${process.getuid()}`,
-              `--regid=${process.getgid()}`,
-              '--init-groups',
-            ]),
-        'env',
-        ...env,
-        process.execPath,
-        '--input-type=module',
-        '-e',
-        `await (${inNamespace.toString()})(${JSON.stringify(dir)})`,
-      ],
-      { encoding: 'utf8', timeout: 130000, maxBuffer: 4 * 1024 * 1024 }
-    );
-    const lines = (run.stdout ?? '')
-      .split('\n')
-      .filter((line) => line.startsWith('HAR-STREAM-PROBE '));
-    for (const line of lines) console.log(line);
-    if (run.status !== 0 || !lines.length)
-      console.log(
-        `${prefix} ${lines.length || run.status === 124 ? 'error="namespace helper interrupted"' : 'skipped reason=namespace-helper-produced-no-probe-lines'} status=${run.status} signal=${run.signal} code=${run.error?.code ?? 'none'}`
-      );
-  } catch {
-    console.log(`${prefix} error="tmpfs setup failed"`);
-  } finally {
-    if (dir) {
+    const binary = await executable();
+    if (!binary) return;
+    let dir;
+    try {
       try {
-        rmdirSync(dir);
-      } catch {
-        console.log(`${prefix} error="temporary directory cleanup failed"`);
+        dir = mkdtempSync(path.join(tmpdir(), 'har-enospc-'));
+      } catch (e) {
+        skipped('tmpfs,rlimit_fsize', 'mkdtemp', e.code);
+      }
+      if (dir && !(await attempt('tmpfs', dir, binary))) await attempt('rlimit_fsize', dir, binary);
+    } finally {
+      try {
+        await attempt('injected', dir ?? ':memory:', binary);
+      } finally {
+        if (dir) clean(dir);
       }
     }
+  } catch (e) {
+    skipped('probe', 'wrapper', e.code ?? e.name);
   }
 });

@@ -15,7 +15,7 @@ mod disk {
     fn line(label: &str, phase: &str, observation: Value) {
         println!(
             "HAR-STREAM-PROBE {}",
-            json!({"probe":"enospc", "case":label, "phase":phase, "observation":observation})
+            json!({"probe":"enospc", "kind":"tmpfs", "case":label, "phase":phase, "observation":observation})
         );
     }
 
@@ -59,7 +59,7 @@ mod disk {
     }
 
     fn error(e: io::Error) -> Value {
-        json!({"kind":format!("{:?}", e.kind()), "rawOsError":e.raw_os_error(), "message":e.to_string(), "storageFull":e.kind()==io::ErrorKind::StorageFull})
+        json!({"kind":format!("{:?}", e.kind()), "rawOsError":e.raw_os_error(), "message":e.to_string(), "storageFull":e.kind()==io::ErrorKind::StorageFull, "fileTooLarge":e.kind()==io::ErrorKind::FileTooLarge})
     }
 
     fn outcome<T>(r: io::Result<T>) -> Value {
@@ -69,26 +69,107 @@ mod disk {
         }
     }
 
-    fn writes(file: &mut File, cap: u64) -> Value {
+    fn write_blocks(writer: &mut impl Write, cap: u64) -> Value {
         let mut bytes = 0;
         let mut short = Vec::new();
         while bytes < cap {
-            match file.write(&BLOCK) {
+            let count = (cap - bytes).min(BLOCK.len() as u64) as usize;
+            match writer.write(&BLOCK[..count]) {
                 Ok(0) => {
                     return json!({"bytesWritten":bytes, "shortCounts":short, "zeroWrite":true})
                 }
                 Ok(n) => {
                     bytes += n as u64;
-                    if n < BLOCK.len() {
+                    if n < count {
                         short.push(n);
                     }
                 }
                 Err(e) => {
-                    return json!({"bytesWritten":bytes, "shortCounts":short, "offsetAtFailure":file.stream_position().ok(), "lengthAtFailure":file.metadata().ok().map(|m| m.len()), "failure":error(e)})
+                    return json!({"bytesWritten":bytes, "shortCounts":short, "handling":"stop-on-first-write-error", "failure":error(e)})
                 }
             }
         }
         json!({"bytesWritten":bytes, "shortCounts":short, "reachedCap":true})
+    }
+
+    fn writes(file: &mut File, cap: u64) -> Value {
+        let mut result = write_blocks(file, cap);
+        if result.get("failure").is_some() {
+            result["offsetAtFailure"] = json!(file.stream_position().ok());
+            result["lengthAtFailure"] = json!(file.metadata().ok().map(|m| m.len()));
+        }
+        result
+    }
+
+    const FAILURE_AT: usize = BLOCK.len() + 1;
+    const WRITE_CAP: u64 = 2 * BLOCK.len() as u64;
+
+    struct FailAfter {
+        remaining: usize,
+        errno: i32,
+    }
+
+    impl Write for FailAfter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.remaining == 0 {
+                return Err(io::Error::from_raw_os_error(self.errno));
+            }
+            let n = self.remaining.min(buf.len());
+            self.remaining -= n;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    pub fn injected() {
+        for (name, errno) in [
+            ("ENOSPC", libc::ENOSPC),
+            ("EFBIG", libc::EFBIG),
+            ("EDQUOT", libc::EDQUOT),
+        ] {
+            let mut writer = FailAfter {
+                remaining: FAILURE_AT,
+                errno,
+            };
+            println!(
+                "HAR-STREAM-PROBE {}",
+                json!({"probe":"enospc", "kind":"injected", "errno":name, "injectAt":FAILURE_AT, "result":write_blocks(&mut writer, WRITE_CAP)})
+            );
+        }
+    }
+
+    pub fn rlimit(dir: &Path) -> io::Result<()> {
+        let mut limit = MaybeUninit::uninit();
+        if unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, limit.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let limit = unsafe { limit.assume_init() };
+        if limit.rlim_cur != FAILURE_AT as libc::rlim_t || fs::read_dir(dir)?.next().is_some() {
+            return Err(io::Error::other(
+                "requires a 65537-byte soft limit and an empty directory",
+            ));
+        }
+        if unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) } == libc::SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
+        let path = dir.join("fill");
+        File::create_new(dir.join("rename-from"))?;
+        let mut file = File::create_new(&path)?;
+        let write = writes(&mut file, WRITE_CAP);
+        drop(file);
+        let delete = outcome(fs::remove_file(path));
+        let rename = outcome(fs::rename(dir.join("rename-from"), dir.join("rename-to")));
+        let small = outcome(
+            File::create_new(dir.join("small")).and_then(|mut f| f.write_all(&BLOCK[..4096])),
+        );
+        println!(
+            "HAR-STREAM-PROBE {}",
+            json!({"probe":"enospc", "kind":"rlimit_fsize", "limit":limit.rlim_cur, "write":write, "delete":delete, "rename":rename, "create4KiB":small})
+        );
+        Ok(())
     }
 
     struct Trial<'a> {
@@ -175,7 +256,7 @@ mod disk {
     pub fn run(dir: &Path) -> io::Result<()> {
         let volume = File::open(dir)?;
         if !limited(&volume)? || fs::read_dir(dir)?.next().is_some() {
-            println!("HAR-STREAM-PROBE probe=enospc skipped reason=not-empty-dedicated-8MiB-tmpfs");
+            println!("HAR-STREAM-PROBE probe=enospc kind=tmpfs skipped reason=not-empty-dedicated-8MiB-tmpfs");
             return Ok(());
         }
         line(
@@ -215,13 +296,29 @@ fn har_enospc_probe() {
     let Some(directory) = env::var_os("HAR_ENOSPC_PROBE_DIR") else {
         return;
     };
+    let Ok(kind) = env::var("HAR_ENOSPC_PROBE_KIND") else {
+        return;
+    };
     #[cfg(unix)]
-    if let Err(e) = disk::run(std::path::Path::new(&directory)) {
-        println!("HAR-STREAM-PROBE probe=enospc error={e}");
+    {
+        let dir = std::path::Path::new(&directory);
+        let result = match kind.as_str() {
+            "tmpfs" => disk::run(dir),
+            "rlimit_fsize" => disk::rlimit(dir),
+            "injected" => return disk::injected(),
+            _ => return,
+        };
+        if let Err(e) = result {
+            println!(
+                "HAR-STREAM-PROBE probe=enospc kind={kind} skipped reason={:?} rawOsError={:?}",
+                e.to_string(),
+                e.raw_os_error()
+            );
+        }
     }
     #[cfg(not(unix))]
     {
-        let _ = directory;
-        println!("HAR-STREAM-PROBE probe=enospc skipped reason=requires-tmpfs");
+        let _ = (directory, kind);
+        println!("HAR-STREAM-PROBE probe=enospc skipped reason=requires-unix");
     }
 }
