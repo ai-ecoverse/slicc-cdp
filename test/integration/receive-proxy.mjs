@@ -1,8 +1,15 @@
 import net from 'node:net';
 
 export const MESSAGE_LIMIT = 12 * 1024 * 1024;
-export const MESSAGES_LIMIT = 150000;
-export const BYTES_LIMIT = 128 * 1024 * 1024;
+export const OLD_MESSAGES_LIMIT = 150000;
+export const OLD_BYTES_LIMIT = 128 * 1024 * 1024;
+
+export function limitsFor(mib) {
+  return {
+    bytes: mib * 1024 * 1024,
+    messages: Math.max(1, Math.floor((OLD_MESSAGES_LIMIT * mib) / 128)),
+  };
+}
 
 export function frameHeader(length, opcode = 1) {
   if (length < 126) return Buffer.from([0x80 | opcode, length]);

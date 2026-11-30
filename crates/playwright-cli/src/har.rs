@@ -27,6 +27,26 @@ const RECHECKS: usize = 4;
 const UNVERIFIED: &str = "har-start: bodies are not embedded on this platform because private output cannot be verified\n";
 
 const PRIVATE_OUTPUT: bool = cfg!(any(unix, target_os = "wasi"));
+const RECEIVE_LIMIT_RANGE: &str = "har-start: --receive-limit-mib must be a whole number of MiB from 1 to 1048576\n";
+const RECEIVE_LIMIT_ONCE: &str = "har-start: --receive-limit-mib may be given at most once\n";
+
+fn receive_limit_mib(values: &[&str]) -> Result<Option<u64>, &'static str> {
+    let value = match values {
+        [] => return Ok(None),
+        [value] => *value,
+        _ => return Err(RECEIVE_LIMIT_ONCE),
+    };
+    let canonical = !value.is_empty() && !value.starts_with('0') && value.bytes().all(|byte| byte.is_ascii_digit());
+    let parsed = canonical.then(|| value.parse::<u64>().ok()).flatten();
+    parsed.filter(|mib| (1..=crate::net::RECEIVE_LIMIT_MAX_MIB).contains(mib)).map(Some).ok_or(RECEIVE_LIMIT_RANGE)
+}
+
+pub fn receive_limits(invocation: &Invocation) -> Result<Option<crate::net::ReceiveLimits>, String> {
+    match receive_limit_mib(&invocation.repeated("receive-limit-mib"))? {
+        None => Ok(None),
+        Some(mib) => crate::net::ReceiveLimits::from_mib(mib).map(Some).ok_or_else(|| RECEIVE_LIMIT_RANGE.to_string()),
+    }
+}
 
 fn content_mode(invocation: &Invocation, private_output: bool) -> (bool, bool) {
     let requested = invocation.flags.get("content").is_some_and(|value| value == "embed");
@@ -60,6 +80,9 @@ pub fn precheck(invocation: &Invocation) -> Option<String> {
     }
     if let Err(message) = FilterSet::parse(invocation) {
         return Some(message.into());
+    }
+    if let Err(message) = receive_limits(invocation) {
+        return Some(message);
     }
     if invocation.flags.get("include-credentials").is_some_and(|value| !matches!(value.as_str(), "true" | "false")) { return Some("har-start: --include-credentials must be true or false\n".into()) }
     if command == "record" {
@@ -231,7 +254,6 @@ fn attach(cdp: &mut Cdp, state: &Session, target: &str) -> Result<String, String
 }
 
 fn guard_attach(cdp: &mut Cdp, state: &Session, target: &str) -> Result<String, String> {
-    cdp.limit_requests(REQUEST_LIMIT);
     let session = cdp::attach(cdp, target)?;
     if let Some(proof) = state.created_blanks.get(target) { cdp.restore_created_blank(target, proof); }
     Ok(session)
@@ -410,7 +432,6 @@ impl Holder {
         loop {
             if cdp.receive_limit().is_some() { return Ok("receive-limit".into()) }
             if self.absorb(cdp)? { return Ok("closed".into()) }
-            if cdp.request_limit_reached() { return Ok("limit".into()) }
             if let Err(mpsc::TryRecvError::Disconnected) = input() { return Ok("stdin".into()) }
             if self.stop_requested() { return Ok("stop".into()) }
             if beat.elapsed() >= Duration::from_secs(1) { self.beat()?; beat = Instant::now(); }
@@ -431,7 +452,6 @@ impl Holder {
                 self.set_paused(cdp, true)?;
             }
             if cdp.receive_limit().is_some() { return Ok("receive-limit".into()) }
-            if cdp.request_limit_reached() { return Ok("limit".into()) }
             if Instant::now() >= retry {
                 if self.session.is_none() { self.reattach(cdp, state, endpoint)?; }
                 if self.recheck(cdp)? { return Ok("closed".into()) }
@@ -446,7 +466,6 @@ impl Holder {
         let budget = cdp.receive_budget().unwrap_or_default();
         if budget.limited().is_some() { return Err(crate::net::RECEIVE_LIMITED.to_string()) }
         let previous = Rc::new(RefCell::new(Some(std::mem::replace(cdp, Cdp::connect_with(endpoint, budget)?))));
-        if let Some(old) = previous.borrow().as_ref() { cdp.share_request_limit(old); }
         let pumped = Rc::clone(&previous);
         cdp.set_waiter(Some(Box::new(move |_: &Cdp| {
             if let Some(previous) = pumped.borrow_mut().as_mut() { drain(previous); }
@@ -501,7 +520,6 @@ impl Holder {
             if event["method"] == "Target.targetDestroyed" && event["params"]["targetId"] == self.target {
                 return Ok(true);
             }
-            if cdp.request_limit_reached() && !cdp.request_admitted(&event) { continue }
             let session = event["sessionId"].as_str();
             if !self.owns(cdp, session) { continue }
             let worker = session.is_some_and(|session| cdp.har_owns(session));
@@ -685,8 +703,6 @@ impl Holder {
     }
 }
 
-const REQUEST_LIMIT: usize = 10_000;
-
 fn save(
     path: &Path,
     entries: &[Value],
@@ -724,16 +740,20 @@ fn acknowledged(value: &Value) -> Output {
     output
 }
 
-fn limit_warning() -> String {
-    format!("har-start: the recording ended because it reached the limit of {},{:03} requests\n", REQUEST_LIMIT / 1000, REQUEST_LIMIT % 1000)
+fn grouped(count: u64) -> String {
+    let digits = count.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 { out.push(',') }
+        out.push(digit);
+    }
+    out
 }
 
 fn receive_limit_warning(limit: &crate::net::ReceiveLimit) -> String {
     let reached = match limit.dimension {
         crate::net::Dimension::MessageSize => format!("{} MiB per message", limit.limit >> 20),
-        crate::net::Dimension::Messages => {
-            format!("{},{:03} messages", limit.limit / 1000, limit.limit % 1000)
-        }
+        crate::net::Dimension::Messages => format!("{} messages", grouped(limit.limit)),
         crate::net::Dimension::Bytes => format!("{} MiB", limit.limit >> 20),
     };
     format!("har-start: the recording ended because the browser connection reached its receive limit ({reached})\n")
@@ -774,9 +794,6 @@ impl Holder {
         if let Some(limit) = cdp.receive_limit() {
             eprint!("{}", receive_limit_warning(&limit));
             reason = "receive-limit".into();
-        } else if cdp.request_limit_reached() {
-            eprint!("{}", limit_warning());
-            reason = "limit".into();
         }
         (reason, captured, forced)
     }
@@ -934,10 +951,7 @@ mod tests {
 
     #[test]
     fn a_receive_limit_warning_names_the_breached_dimension_in_one_line() {
-        use crate::net::{
-            Dimension, ReceiveLimit, RECEIVE_BYTES_LIMIT, RECEIVE_MESSAGES_LIMIT,
-            RECEIVE_MESSAGE_LIMIT,
-        };
+        use crate::net::{Dimension, ReceiveLimit, RECEIVE_MESSAGE_LIMIT};
         let warning = |dimension, limit| {
             receive_limit_warning(&ReceiveLimit {
                 dimension,
@@ -951,11 +965,11 @@ mod tests {
             format!("{prefix} (12 MiB per message)\n")
         );
         assert_eq!(
-            warning(Dimension::Messages, RECEIVE_MESSAGES_LIMIT),
+            warning(Dimension::Messages, 150_000),
             format!("{prefix} (150,000 messages)\n")
         );
         assert_eq!(
-            warning(Dimension::Bytes, RECEIVE_BYTES_LIMIT),
+            warning(Dimension::Bytes, 128 * 1024 * 1024),
             format!("{prefix} (128 MiB)\n")
         );
     }
@@ -1147,79 +1161,10 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    const CONCLUDE_CHILD: &str = "SLICC_HAR_CONCLUDE_CHILD";
     const CONCLUDE_PAYLOAD: &str = "conclude-payload ";
 
     fn destroyed(event: &&Value) -> bool {
         event["method"] == "Target.targetDestroyed" && event["params"]["targetId"] == "fixture-page"
-    }
-
-    fn concluded_with_an_unread_destruction_after_the_limit() -> Value {
-        let root = std::env::temp_dir().join(format!("slicc-har-conclude-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
-        fs::create_dir_all(&root).unwrap();
-        let path = root.join("traffic.har");
-        let state = Rc::new(RefCell::new((Vec::new(), std::collections::VecDeque::new())));
-        let mut cdp = crate::document_client::client(Box::new(Browser(Rc::clone(&state))), "S");
-        cdp.limit_requests(2);
-        let mut holder = Holder {
-            files: Files { record: root.join("record.har.json"), stop: root.join("record.har.stop") }, id: "rec-1".into(), target: "fixture-page".into(), session: Some("S".into()),
-            path: path.clone(), main_frame: "F".into(), seen: cdp.events().len(), paused: false, generation: 0, entries: Vec::new(), walls: Vec::new(),
-            pending: BTreeMap::new(), failed: BTreeMap::new(), held: Vec::new(), denied: BTreeSet::new(), persisted: 0, announced: false, embed: false, withheld: false, minimal: false, credentials: false, filter: FilterSet::default(),
-        };
-        let url = |id: &str| format!("https://example.test/api/{id}");
-        let events = [
-            json!({"method":"Network.requestWillBeSent","sessionId":"S","params":{"requestId":"R1","loaderId":"L","frameId":"F","documentURL":"https://example.test/","type":"XHR","timestamp":1.0,"wallTime":1.0,"request":{"url":url("R1"),"method":"GET","headers":{}}}}),
-            json!({"method":"Network.responseReceived","sessionId":"S","params":{"requestId":"R1","loaderId":"L","frameId":"F","type":"XHR","timestamp":1.5,"response":{"url":url("R1"),"status":200,"headers":{},"mimeType":"text/plain"}}}),
-            json!({"method":"Network.loadingFinished","sessionId":"S","params":{"requestId":"R1","timestamp":2.0,"encodedDataLength":1}}),
-            json!({"method":"Network.requestWillBeSent","sessionId":"S","params":{"requestId":"R2","loaderId":"L","frameId":"F","documentURL":"https://example.test/","type":"XHR","timestamp":3.0,"wallTime":3.0,"request":{"url":url("R2"),"method":"GET","headers":{}}}}),
-        ];
-        state.borrow_mut().1.extend(events.iter().map(Value::to_string));
-        drain(&mut cdp);
-        assert!(cdp.request_limit_reached());
-        assert_eq!(holder.absorb(&mut cdp), Ok(false));
-        assert_eq!(holder.entries.len(), 1);
-        assert_eq!(holder.seen, cdp.events().len());
-        assert!(cdp.events().iter().any(|event| event["params"]["requestId"] == "R2"));
-        assert!(state.borrow().1.is_empty());
-        state.borrow_mut().1.push_back(json!({"method":"Target.targetDestroyed","params":{"targetId":"fixture-page"}}).to_string());
-        let mut input: crate::holder_input::Input = Box::new(|| Err(mpsc::TryRecvError::Empty));
-        let observed = holder.watch(&mut cdp, &Session::default(), "", &mut input);
-        assert_eq!(observed, Ok("limit".to_string()));
-        assert_eq!(state.borrow().1.len(), 1);
-        assert!(!cdp.events().iter().any(|event| destroyed(&event)));
-        holder
-            .end_until(&mut cdp, observed, teardown_deadline(), |_| Ok(()))
-            .unwrap();
-        assert_eq!(cdp.events().iter().filter(destroyed).count(), 1);
-        assert_eq!(holder.seen, cdp.events().len());
-        let stopped = read(&completion(&holder.files, &holder.id)).unwrap();
-        assert_eq!(stopped, json!({"event":"stopped","recordingId":"rec-1","tab":"fixture-page","path":path,"entries":1,"reason":"limit","state":"stopped"}));
-        assert_eq!(read(&path).unwrap()["log"]["entries"].as_array().unwrap().len(), 1);
-        fs::remove_dir_all(root).unwrap();
-        stopped
-    }
-
-    #[test]
-    fn a_destruction_unread_when_conclude_starts_with_the_limit_latched_keeps_reason_limit_one_warning_and_the_stopped_payload() {
-        const NAME: &str = "har::tests::a_destruction_unread_when_conclude_starts_with_the_limit_latched_keeps_reason_limit_one_warning_and_the_stopped_payload";
-        if std::env::var_os(CONCLUDE_CHILD).is_some() {
-            println!("{CONCLUDE_PAYLOAD}{}", concluded_with_an_unread_destruction_after_the_limit());
-            return;
-        }
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
-            .env(CONCLUDE_CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&child.stdout);
-        let stderr = String::from_utf8_lossy(&child.stderr);
-        assert!(child.status.success(), "{stdout}{stderr}");
-        assert!(stdout.contains("test result: ok. 1 passed;"), "{stdout}");
-        assert_eq!(stderr, limit_warning());
-        assert_eq!(stderr.lines().count(), 1, "{stderr}");
-        let payload: Value = serde_json::from_str(stdout.lines().find_map(|line| line.split_once(CONCLUDE_PAYLOAD).map(|(_, rest)| rest)).unwrap()).unwrap();
-        assert_eq!((&payload["event"], &payload["reason"], &payload["state"], &payload["entries"]), (&json!("stopped"), &json!("limit"), &json!("stopped"), &json!(1)));
-        assert!(payload.get("error").is_none(), "{payload}");
     }
 
     fn oversized() -> Vec<u8> {
@@ -1555,6 +1500,10 @@ mod tests {
 
     mod filter_test {
         include!("har/filter_test.rs");
+    }
+
+    mod receive_limit_flag_test {
+        include!("har/receive_limit_flag_test.rs");
     }
 
     include!("har/teardown_test.rs");

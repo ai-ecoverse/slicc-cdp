@@ -9,11 +9,6 @@ fn assert_recording_ending(name: &str, reason: &str, warning: &str) {
         match reason {
             "stop" => fs::write(&holder.files.stop, &holder.id).unwrap(),
             "stdin" => input = Box::new(|| Err(mpsc::TryRecvError::Disconnected)),
-            "limit" => {
-                cdp.limit_requests(1);
-                queue(&peer, &exchange("CAP")[..1]);
-                cdp.pump(Instant::now()).unwrap();
-            }
             "closed" => {
                 queue(
                     &peer,
@@ -70,11 +65,6 @@ fn recording_ending_stop() {
 #[test]
 fn recording_ending_stdin() {
     assert_recording_ending("recording_ending_stdin", "stdin", "");
-}
-
-#[test]
-fn recording_ending_limit() {
-    assert_recording_ending("recording_ending_limit", "limit", &limit_warning());
 }
 
 #[test]

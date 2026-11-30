@@ -211,20 +211,6 @@ fn admission_precedes_pending_and_body_reads() {
 }
 
 #[test]
-fn excluded_ids_still_reach_the_cap() {
-    let root = scratch("filter-cap");
-    let (mut cdp, peer) = capped_client(Vec::new());
-    let mut holder = holding(&root.0, &cdp, true);
-    holder.filter = filters(&["--filter=!**"]);
-    cdp.limit_requests(2);
-    for id in ["first", "second"] {
-        feed(&mut holder, &mut cdp, &peer, &exchange(id)[..1]);
-        assert!(holder.pending.is_empty());
-        assert_eq!(cdp.request_limit_reached(), id == "second");
-    }
-}
-
-#[test]
 fn redirects_skip_only_the_excluded_middle_hop() {
     let root = scratch("filter-redirect");
     let (mut cdp, peer) = capped_client(Vec::new());

@@ -1221,8 +1221,9 @@ fn read_chunked_capped(
 }
 
 pub const RECEIVE_MESSAGE_LIMIT: u64 = 12 * 1024 * 1024;
-pub const RECEIVE_MESSAGES_LIMIT: u64 = 150_000;
-pub const RECEIVE_BYTES_LIMIT: u64 = 128 * 1024 * 1024;
+pub const RECEIVE_LIMIT_MAX_MIB: u64 = 1024 * 1024;
+const MESSAGES_PER_SCALE: u64 = 150_000;
+const SCALE_MIB: u64 = 128;
 pub const TEARDOWN_CLOSED: &str = "websocket closed: recording teardown ended\n";
 pub const HAR_TEARDOWN: Duration = Duration::from_secs(5);
 pub const RECEIVE_LIMITED: &str =
@@ -1245,8 +1246,24 @@ pub struct ReceiveLimit {
     pub limit: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReceiveLimits {
+    pub messages: u64,
+    pub bytes: u64,
+}
+
+impl ReceiveLimits {
+    pub fn from_mib(mib: u64) -> Option<Self> {
+        Some(Self {
+            messages: (MESSAGES_PER_SCALE.checked_mul(mib)? / SCALE_MIB).max(1),
+            bytes: mib.checked_mul(1024 * 1024)?,
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 struct Charges {
+    limits: Option<ReceiveLimits>,
     deadline: Option<Instant>,
     disposed: bool,
     bytes: u64,
@@ -1258,6 +1275,17 @@ struct Charges {
 pub struct ReceiveBudget(std::rc::Rc<std::cell::RefCell<Charges>>);
 
 impl ReceiveBudget {
+    pub fn new(limits: ReceiveLimits) -> Self {
+        Self(std::rc::Rc::new(std::cell::RefCell::new(Charges {
+            limits: Some(limits),
+            ..Charges::default()
+        })))
+    }
+
+    pub fn limits(&self) -> Option<ReceiveLimits> {
+        self.0.borrow().limits
+    }
+
     pub fn limited(&self) -> Option<ReceiveLimit> {
         self.0.borrow().limited
     }
@@ -1319,10 +1347,10 @@ impl ReceiveBudget {
         let size = message.map_or(0, |(_, assembled)| assembled.saturating_add(len));
         let breach = if size > RECEIVE_MESSAGE_LIMIT {
             Some((Dimension::MessageSize, size, RECEIVE_MESSAGE_LIMIT))
-        } else if messages > RECEIVE_MESSAGES_LIMIT {
-            Some((Dimension::Messages, messages, RECEIVE_MESSAGES_LIMIT))
-        } else if bytes > RECEIVE_BYTES_LIMIT {
-            Some((Dimension::Bytes, bytes, RECEIVE_BYTES_LIMIT))
+        } else if let Some(limit) = charges.limits.filter(|limits| messages > limits.messages) {
+            Some((Dimension::Messages, messages, limit.messages))
+        } else if let Some(limit) = charges.limits.filter(|limits| bytes > limits.bytes) {
+            Some((Dimension::Bytes, bytes, limit.bytes))
         } else {
             None
         };
