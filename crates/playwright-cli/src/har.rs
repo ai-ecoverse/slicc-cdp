@@ -16,6 +16,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod credential;
+mod setup;
+
+use setup::hold_inner;
 
 const NONE: &str = "har-stop: no HAR recording in progress\n";
 const ALREADY: &str = "har-start: a HAR recording is already in progress\n";
@@ -98,7 +101,10 @@ fn atomic_session(path: &Path, value: &Value) -> Result<(), String> {
 }
 
 fn live(value: &Value) -> bool {
-    value["state"] == "recording" && value["beat"].as_u64().is_some_and(|beat| now_ms().saturating_sub(beat) <= 5000)
+    matches!(value["state"].as_str(), Some("starting" | "recording"))
+        && value["beat"]
+            .as_u64()
+            .is_some_and(|beat| now_ms().saturating_sub(beat) <= 5000)
 }
 
 fn completion(files: &Files, id: &str) -> PathBuf {
@@ -188,91 +194,9 @@ fn stop_inner(invocation: &Invocation) -> Output {
 }
 
 pub fn hold(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, endpoint: &str) -> Output {
-    let mut output = hold_inner(cdp, state, invocation, endpoint);
+    let mut output = hold_inner(cdp, state, invocation, endpoint, Holder::stop_requested);
     if output.code != 0 { output.stderr = clean_error(&output.stderr); }
     output
-}
-
-fn hold_inner(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, endpoint: &str) -> Output {
-    let files = match files(invocation) { Ok(files) => files, Err(message) => return refused(cdp, None, &message, |_| {}) };
-    if read(&files.record).is_some_and(|value| recent(&files, &value)) { return refused(cdp, None, ALREADY, |_| {}) }
-    let alias = invocation.command.as_deref() == Some("record");
-    let target = if alias {
-        browser::create_target(cdp, state, "about:blank", true).map(|opened| opened.id)
-    } else {
-        browser::list_pages(cdp).and_then(|pages| resolve_target(cdp, invocation, state, &pages, false))
-    };
-    let target = match latched(target, cdp) {
-        Ok(target) => target,
-        Err(message) => return refused(cdp, None, &message, |_| {}),
-    };
-    let session = match attach(cdp, state, &target) {
-        Ok(session) => session,
-        Err((session, message)) => return refused(cdp, session.as_deref(), &message, |_| {}),
-    };
-    let id = format!("rec-{}-{}", now_ms(), &cdp_client::hash::sha256_hex(format!("{target}:{session}:{:?}", SystemTime::now()).as_bytes())[..12]);
-    let close_alias = |cdp: &mut Cdp| {
-        if alias {
-            let _ = browser::close_target(cdp, &target);
-            state.owned.retain(|owned| owned != &target);
-            state.created_blanks.remove(&target);
-        }
-    };
-    let path = if alias {
-        match session::recording_har(&id) {
-            Some(path) => path,
-            None => {
-                return refused(
-                    cdp,
-                    Some(&session),
-                    "session: user config dir is not absolute\n",
-                    close_alias,
-                )
-            }
-        }
-    } else {
-        let path = PathBuf::from(&invocation.positionals[0]);
-        if path.is_absolute() { path } else { invocation.cwd.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_default().join(path) }
-    };
-    let (embed, withheld) = production_mode(invocation);
-    let mut holder = Holder {
-        files, id, target: target.clone(), session: Some(session), path, main_frame: String::new(), seen: cdp.events().len(), paused: true, generation: 0,
-        entries: Vec::new(), walls: Vec::new(), pending: BTreeMap::new(), failed: BTreeMap::new(), held: Vec::new(), denied: BTreeSet::new(),
-        persisted: 0,
-        announced: false,
-        embed,
-        withheld,
-        minimal: invocation.flags.get("mode").is_some_and(|value| value == "minimal"),
-        credentials: invocation.flags.get("include-credentials").is_some_and(|value| value == "true"),
-        filter: invocation.flags.get("filter").or_else(|| invocation.flags.get("url-filter")).and_then(|pattern| Glob::parse(pattern).ok()),
-    };
-    holder.paused = holder.verify(cdp).is_none();
-    if cdp.receive_limit().is_some() {
-        return refused(
-            cdp,
-            holder.session.as_deref(),
-            crate::net::RECEIVE_LIMITED,
-            close_alias,
-        );
-    }
-    let _lease = match Lease::claim(&holder.files.record, read(&holder.files.record).is_some_and(|value| recent(&holder.files, &value))) {
-        Ok(lease) => lease,
-        Err(message) => return refused(cdp, holder.session.as_deref(), &message, close_alias),
-    };
-    let result = holder.run(cdp, state, endpoint, if alias { invocation.positionals.first().map(String::as_str) } else { None });
-    let mut latest = session::load_in(state.session_name.as_deref(), state.cwd.as_deref());
-    latest.endpoint = state.endpoint.clone();
-    latest.provenance = state.provenance.clone();
-    latest.current = Some(target.clone());
-    if alias {
-        session::note_owned(&mut latest, &target);
-        if let Some(proof) = state.created_blanks.get(&target) { latest.created_blanks.insert(target, proof.clone()); }
-    }
-    *state = latest;
-    match result {
-        Ok(()) => Output::ok(""),
-        Err(message) => Output::err(message),
-    }
 }
 
 fn latched<T>(result: Result<T, String>, cdp: &Cdp) -> Result<T, String> {
@@ -282,20 +206,6 @@ fn latched<T>(result: Result<T, String>, cdp: &Cdp) -> Result<T, String> {
 
 fn teardown_deadline() -> Instant {
     Instant::now() + crate::net::HAR_TEARDOWN
-}
-
-fn refused(
-    cdp: &mut Cdp,
-    session: Option<&str>,
-    message: &str,
-    cleanup: impl FnOnce(&mut Cdp),
-) -> Output {
-    let deadline = cdp.begin_teardown(teardown_deadline());
-    if let Some(session) = session {
-        cdp.har_stop_until(session, deadline);
-    }
-    teardown_until(cdp, session, deadline, cleanup);
-    Output::err(if cdp.receive_limit().is_some() { crate::net::RECEIVE_LIMITED } else { message })
 }
 
 fn teardown_until(
@@ -315,30 +225,29 @@ fn teardown_until(
     forced
 }
 
-fn attach(
-    cdp: &mut Cdp,
-    state: &Session,
-    target: &str,
-) -> Result<String, (Option<String>, String)> {
+fn attach(cdp: &mut Cdp, state: &Session, target: &str) -> Result<String, String> {
+    let session = guard_attach(cdp, state, target)?;
+    enable(cdp, &session)?;
+    Ok(session)
+}
+
+fn guard_attach(cdp: &mut Cdp, state: &Session, target: &str) -> Result<String, String> {
     cdp.limit_requests(REQUEST_LIMIT);
-    let session = cdp::attach(cdp, target).map_err(|message| (None, message))?;
+    let session = cdp::attach(cdp, target)?;
     if let Some(proof) = state.created_blanks.get(target) { cdp.restore_created_blank(target, proof); }
+    Ok(session)
+}
+
+fn enable(cdp: &mut Cdp, session: &str) -> Result<(), String> {
     for method in ["Page.enable", "Network.enable"] {
-        if let Err(message) = cdp.call(method, json!({}), Some(&session)) {
-            return Err((Some(session), message));
-        }
+        cdp.call(method, json!({}), Some(session))?;
     }
-    cdp.set_decider(&session, Some(Box::new(|paused| {
+    cdp.set_decider(session, Some(Box::new(|paused| {
         if paused.status.is_some() { cdp_client::fetch::Decision::ContinueResponse(Default::default()) }
         else { cdp_client::fetch::Decision::default() }
     })));
-    if let Err(message) = cdp.call("Fetch.enable", json!({"patterns":[{"urlPattern":"*","requestStage":"Response"}]}), Some(&session)) {
-        return Err((Some(session), message));
-    }
-    if let Err(message) = latched(cdp.har_auto_attach(&session), cdp) {
-        return Err((Some(session), message));
-    }
-    Ok(session)
+    cdp.call("Fetch.enable", json!({"patterns":[{"urlPattern":"*","requestStage":"Response"}]}), Some(session))?;
+    latched(cdp.har_auto_attach(session), cdp)
 }
 
 struct Pending {
@@ -409,18 +318,14 @@ impl Holder {
         atomic_session(&self.files.record, &json!({"state":"recording","recordingId":self.id,"beat":now_ms(),"path":self.path,"tab":self.target}))
     }
 
-    fn run(&mut self, cdp: &mut Cdp, state: &Session, endpoint: &str, url: Option<&str>) -> Result<(), String> {
-        let mut input = match self.start(cdp) {
-            Ok(input) => input,
-            Err(message) => {
-                let cleanup = refused(cdp, self.session.as_deref(), &message, |_| {});
-                return Err(if self.announced {
-                    message
-                } else {
-                    cleanup.stderr
-                });
-            }
-        };
+    fn capture(
+        &mut self,
+        cdp: &mut Cdp,
+        state: &Session,
+        endpoint: &str,
+        url: Option<&str>,
+        mut input: crate::holder_input::Input,
+    ) -> Result<(), String> {
         let observed = (|| {
             if let Some(url) = url {
                 cdp.call("Page.navigate", json!({"url":url}), self.session.as_deref())?;
@@ -432,10 +337,7 @@ impl Holder {
 
     fn start(&mut self, cdp: &Cdp) -> Result<crate::holder_input::Input, String> {
         self.beat()?;
-        if let Err(message) = self.checkpoint(cdp) {
-            clear(&self.files, &self.id);
-            return Err(message);
-        }
+        self.checkpoint(cdp)?;
         let input = crate::holder_input::input()?;
         self.announced = true;
         announce(
@@ -511,7 +413,7 @@ impl Holder {
             if self.absorb(cdp)? { return Ok("closed".into()) }
             if cdp.request_limit_reached() { return Ok("limit".into()) }
             if let Err(mpsc::TryRecvError::Disconnected) = input() { return Ok("stdin".into()) }
-            if fs::read_to_string(&self.files.stop).is_ok_and(|id| id == self.id) { return Ok("stop".into()) }
+            if self.stop_requested() { return Ok("stop".into()) }
             if beat.elapsed() >= Duration::from_secs(1) { self.beat()?; beat = Instant::now(); }
             if self.session.as_deref().is_some_and(|session| cdp.content_blocked(session) || cdp.is_protected_target(&self.target)) {
                 if self.absorb(cdp)? { return Ok("closed".into()) }
@@ -1637,6 +1539,7 @@ mod tests {
     }
 
     include!("har/teardown_test.rs");
+    include!("har/setup_test.rs");
     include!("har/ending_status_test.rs");
 
     struct Upstream {

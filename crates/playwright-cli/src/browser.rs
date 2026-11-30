@@ -92,6 +92,16 @@ pub fn create_target(
     url: &str,
     foreground: bool,
 ) -> Result<OpenedTab, String> {
+    create_target_tracking(cdp, state, url, foreground, |_| {})
+}
+
+pub(crate) fn create_target_tracking(
+    cdp: &mut Cdp,
+    state: &mut Session,
+    url: &str,
+    foreground: bool,
+    created: impl FnOnce(&str),
+) -> Result<OpenedTab, String> {
     let blank = url.eq_ignore_ascii_case("about:blank");
     let result = cdp.call(
         "Target.createTarget",
@@ -106,6 +116,7 @@ pub fn create_target(
         .and_then(|v| v.as_str())
         .ok_or_else(|| "Target.createTarget returned no targetId\n".to_string())?
         .to_string();
+    created(&target_id);
     if foreground {
         let _ = cdp.call("Target.activateTarget", json!({ "targetId": target_id }), None);
     }

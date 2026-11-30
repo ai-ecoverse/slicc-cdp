@@ -64,7 +64,11 @@ impl Transport for Scripted {
     }
 }
 
-fn scripted(inner: Box<dyn Transport>, session: &str, capped: bool) -> Box<dyn Transport> {
+pub(crate) fn scripted(
+    inner: Box<dyn Transport>,
+    session: &str,
+    capped: bool,
+) -> Box<dyn Transport> {
     Box::new(Scripted {
         inner,
         capped,
