@@ -168,7 +168,7 @@ fn protected_tab_type_target_is_listed_redacted_and_attach_refused() {
 }
 
 #[test]
-fn protected_oopif_raw_id_attach_is_refused_and_target_info_is_redacted() {
+fn protected_oopif_raw_id_attach_is_refused_and_target_info_is_hidden() {
     const MARK: &str = "OOPIF_LOCK_MARK";
     let parent = json!({
         "targetId": "PARENT",
@@ -204,21 +204,14 @@ fn protected_oopif_raw_id_attach_is_refused_and_target_info_is_redacted() {
         cdp.absorb(json!({ "method": method, "params": params }));
         for event in &cdp.events()[before..] {
             assert!(!event.to_string().contains(MARK), "{method}: {event}");
-            if let Some(info) = event.pointer("/params/targetInfo") {
-                assert_eq!(info["url"], "https://seven.sliccy.ai");
-                assert_eq!(info["title"], "https://seven.sliccy.ai");
-            }
+            assert_ne!(event.pointer("/params/targetInfo/targetId"), Some(&json!("OOPIF")));
         }
     }
     assert!(cdp.is_protected_target("OOPIF"));
     let listed = cdp.call(&get_targets, json!({ "filter": [{}] }), None).unwrap();
     assert!(!listed.to_string().contains(MARK), "{listed}");
-    let info = listed_info(&listed, "OOPIF").expect("protected OOPIF stays listed redacted");
-    assert_eq!(info["url"], "https://seven.sliccy.ai");
-    assert_eq!(info["title"], "https://seven.sliccy.ai");
-    let detail = cdp.call(&get_info, json!({ "targetId": "OOPIF" }), None).unwrap();
-    assert_eq!(detail["targetInfo"]["url"], "https://seven.sliccy.ai");
-    assert!(!detail.to_string().contains(MARK), "{detail}");
+    assert!(listed_info(&listed, "OOPIF").is_none());
+    assert!(cdp.call(&get_info, json!({ "targetId": "OOPIF" }), None).is_err());
     let refused = cdp
         .call(&attach, json!({ "targetId": "OOPIF", "flatten": true }), None)
         .unwrap_err();

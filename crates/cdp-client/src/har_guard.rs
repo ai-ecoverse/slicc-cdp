@@ -1,4 +1,4 @@
-use super::{Cdp, Listing, OPTIONAL_STEP};
+use super::{Cdp, OPTIONAL_STEP};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -174,55 +174,23 @@ impl Cdp {
     }
 
     fn har_refused_info(&self, owner: &str, info: &Value) -> bool {
-        let url = info.get("url").and_then(Value::as_str).unwrap_or("");
-        if url.is_empty() {
+        if self.har_worker_own_protected(info) {
             return true;
         }
-        let creator_protected = self.content_blocked(owner)
+        self.content_blocked(owner)
             || self.session_subtree_protected(owner)
-            || self.session_target(owner).is_some_and(|target| {
-                self.is_protected_target(&target)
-                    || self.abandoned.contains(&target)
-                    || self.targets.get(&target).is_some_and(|creator| {
-                        self.info_protected(creator, &[]) || self.iframe_ancestor_protected(creator, &Listing::NONE)
-                    })
-            })
-            || !self.own_origin_info(info)
-                && info
-                    .get("openerId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|opener| {
-                        self.protected_targets.contains(opener)
-                            || self.targets.get(opener).is_some_and(|creator| {
-                                self.info_protected(creator, &[]) || self.iframe_ancestor_protected(creator, &Listing::NONE)
-                            })
-                    });
-        if let Ok(parsed) = url::Url::parse(url) {
-            match parsed.scheme() {
-                "data" => return creator_protected,
-                "blob" => return creator_protected || self.guard.url(url),
-                _ => {}
-            }
-        }
-        if creator_protected {
-            return true;
-        }
-        self.guard.url(url)
-            || self.guard.extension_frame(url)
-            || self.guard.error_page_url(url)
-            || self.guard.target(url, false, crate::protected::Opener::Unknown)
-            || self.worker_opener_protected(info, &Listing::NONE)
-            || url::Url::parse(url).is_err()
+            || self.session_target(owner).is_some_and(|target| self.is_protected_target(&target) || self.abandoned.contains(&target))
     }
 
     fn har_worker_own_protected(&self, info: &Value) -> bool {
         let url = info.get("url").and_then(Value::as_str).unwrap_or("");
         url.is_empty()
-            || self.info_protected(info, &[])
+            || info.get("targetId").and_then(Value::as_str).is_none_or(|id| self.protected_targets.contains(id) || self.abandoned.contains(id))
+            || self.info_protected(info)
             || self.guard.url(url)
             || self.guard.extension_frame(url)
             || self.guard.error_page_url(url)
-            || self.guard.target(url, false, crate::protected::Opener::Unknown)
+            || self.guard.target(url, false, crate::protected::Opener::None)
             || url::Url::parse(url).is_err()
     }
 

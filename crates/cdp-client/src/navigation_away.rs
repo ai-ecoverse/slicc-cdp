@@ -58,7 +58,7 @@ impl Cdp {
             return Ok(false);
         }
         let current = info.get("url").and_then(Value::as_str).unwrap_or("");
-        if !self.info_protected(info, &[]) && !self.guard.error_page_url(current)
+        if !self.info_protected(info) && !self.guard.error_page_url(current)
             && !self.documents.get(target).is_some_and(|doc| self.sealed(doc)) { return Ok(false) }
         self.targets.insert(target.to_string(), info.clone());
         self.protect_target(target);
@@ -124,7 +124,6 @@ impl Cdp {
             }
         })();
         let detached = self.connected().and_then(|_| self.raw_call("Target.detachFromTarget", json!({"sessionId":session}), None, DOCUMENT_CHECK));
-        self.guard_sessions.remove(&session);
         self.blocked.insert(session.clone());
         let frame = navigated?;
         detached?;

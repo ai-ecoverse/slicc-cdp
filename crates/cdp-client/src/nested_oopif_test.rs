@@ -4,6 +4,7 @@ struct NestBrowser {
     sessions: std::collections::BTreeMap<String, String>,
     attaches: usize,
     once: std::collections::BTreeMap<String, Value>,
+    resources: std::collections::BTreeMap<String, Value>,
 }
 
 struct NestBackend {
@@ -30,10 +31,22 @@ fn nest_origin(url: &str) -> String {
     }
 }
 
-fn nest_resource(node: &Value) -> Value {
-    let mut out = json!({ "frame": node["frame"], "resources": [] });
+fn nest_resource(node: &Value, extra: &std::collections::BTreeMap<String, Value>) -> Value {
+    let id = node["frame"]["id"].as_str().unwrap_or("");
+    let mut out = match extra.get(id) {
+        Some(more) => {
+            let mut out = more.clone();
+            let mut frame = node["frame"].clone();
+            if let (Some(frame), Some(add)) = (frame.as_object_mut(), more.get("frame").and_then(Value::as_object)) {
+                frame.extend(add.clone());
+            }
+            out["frame"] = frame;
+            out
+        }
+        None => json!({ "frame": node["frame"], "resources": [] }),
+    };
     if let Some(children) = node.get("childFrames").and_then(Value::as_array) {
-        out["childFrames"] = Value::Array(children.iter().map(nest_resource).collect());
+        out["childFrames"] = Value::Array(children.iter().map(|child| nest_resource(child, extra)).collect());
     }
     out
 }
@@ -67,6 +80,9 @@ impl Transport for NestBackend {
                 let child = format!("S{}-{target}", browser.attaches);
                 browser.sessions.insert(child.clone(), target.clone());
                 let info = browser.infos.iter().find(|info| info["targetId"] == target.as_str()).cloned().unwrap_or(json!({}));
+                if info["url"] == "about:blank" {
+                    self.inbox.push_back(json!({ "method":"Target.targetInfoChanged", "params":{"targetInfo": info} }).to_string());
+                }
                 self.inbox.push_back(json!({ "method": "Target.attachedToTarget", "params": { "sessionId": child, "targetInfo": info, "waitingForDebugger": false } }).to_string());
                 json!({ "sessionId": child })
             }
@@ -99,7 +115,7 @@ impl Transport for NestBackend {
             },
             "Page.getResourceTree" => {
                 let tree = browser.trees.get(&owner).cloned().unwrap_or(json!({ "frameTree": { "frame": {} } }));
-                json!({ "frameTree": nest_resource(&tree["frameTree"]) })
+                json!({ "frameTree": nest_resource(&tree["frameTree"], &browser.resources) })
             }
             "Runtime.enable" => {
                 if let Some(frame) = browser.trees.get(&owner).map(|tree| tree["frameTree"]["frame"].clone()) {
@@ -118,8 +134,32 @@ impl Transport for NestBackend {
                 }
                 json!({})
             }
+            "Runtime.evaluate" if call["params"]["expression"] == "location.href" => json!({ "result": { "type": "string", "value": browser.trees.get(&owner).and_then(|tree| tree.pointer("/frameTree/frame/url")) } }),
             "Runtime.evaluate" => json!({ "result": { "type": "string", "value": "ok" } }),
+            "DOM.getDocument" if call["params"]["pierce"] == true => {
+                let tree = browser.trees.get(&owner).cloned().unwrap_or(json!({}));
+                let children: Vec<Value> = tree["frameTree"]["childFrames"].as_array().cloned().unwrap_or_default().iter().enumerate().map(|(index, child)| {
+                    let frame = &child["frame"];
+                    json!({ "nodeId": 10 + index, "backendNodeId": 10 + index, "nodeName": "IFRAME", "frameId": frame["id"], "contentDocument": {
+                        "nodeId": 100 + index, "backendNodeId": 100 + index, "nodeName": "#document", "documentURL": frame["url"],
+                        "children": [{ "nodeId": 200 + index, "backendNodeId": 200 + index, "nodeName": "#text", "nodeValue": frame["name"] }] } })
+                }).collect();
+                json!({ "root": { "nodeId": 1, "backendNodeId": 1, "nodeName": "#document", "documentURL": tree["frameTree"]["frame"]["url"], "children": children } })
+            }
             "DOM.getDocument" => json!({ "root": { "nodeId": 1, "backendNodeId": 1, "nodeName": "HTML" } }),
+            "DOMSnapshot.captureSnapshot" => {
+                let tree = browser.trees.get(&owner).cloned().unwrap_or(json!({}));
+                let mut frames = vec![tree["frameTree"]["frame"].clone()];
+                frames.extend(tree["frameTree"]["childFrames"].as_array().cloned().unwrap_or_default().iter().map(|child| child["frame"].clone()));
+                let mut strings = Vec::new();
+                let mut documents = Vec::new();
+                for frame in frames {
+                    let at = strings.len();
+                    strings.extend([frame["id"].clone(), frame["url"].clone(), json!(frame["name"].as_str().unwrap_or(""))]);
+                    documents.push(json!({ "frameId": at, "documentURL": at + 1, "title": at + 2, "baseURL": at + 1, "nodes": { "nodeName": [at + 2], "nodeValue": [at + 2] }, "layout": { "nodeIndex": [], "styles": [], "text": [at + 2] }, "textBoxes": {} }));
+                }
+                json!({ "documents": documents, "strings": strings })
+            }
             "Page.captureScreenshot" => json!({ "data": "pixels" }),
             _ => json!({}),
         };
@@ -173,6 +213,7 @@ fn nest_browser(levels: &[NestLevel]) -> (Cdp, std::rc::Rc<std::cell::RefCell<Ne
         sessions: std::collections::BTreeMap::new(),
         attaches: 0,
         once: std::collections::BTreeMap::new(),
+        resources: std::collections::BTreeMap::new(),
     }));
     let cdp = Cdp::from_transport(Box::new(NestBackend { inbox: VecDeque::new(), browser: browser.clone() }));
     (cdp, browser)
@@ -313,13 +354,13 @@ fn nested_oopif_ordinary_three_level_oopif_chain_stays_drivable() {
 }
 
 #[test]
-fn nested_oopif_protected_mid_keeps_ordinary_grandchild_refused() {
+fn nested_oopif_protected_mid_locks_content_but_not_the_grandchild_target() {
     for mid in [NEST_SEVEN, NEST_VAULT] {
         let levels = nest_chain(NEST_TOP, mid, NEST_INNER);
         let (mut cdp, browser) = nest_browser(&levels);
         nest_attach_all(&mut cdp, &browser, &levels);
         let inner = nest_use(&mut cdp, &browser, "INNER");
-        nest_all_refused(&inner, mid);
+        nest_live_refused(&inner, mid);
     }
 }
 
@@ -335,20 +376,83 @@ fn nested_oopif_protected_grandchild_under_ordinary_mid_stays_refused() {
 }
 
 #[test]
-fn nested_oopif_protected_top_keeps_ordinary_nested_chain_refused() {
+fn round1_protected_top_refuses_its_session_not_the_ordinary_child_sessions() {
     for top in [NEST_SEVEN, NEST_VAULT] {
         let levels = nest_chain(top, NEST_MID, NEST_INNER);
         let (mut cdp, browser) = nest_browser(&levels);
+        if top == NEST_VAULT {
+            for info in &mut browser.borrow_mut().infos[1..] {
+                info["parentId"] = info.as_object_mut().unwrap().remove("parentFrameId").unwrap();
+            }
+        }
         nest_attach_all(&mut cdp, &browser, &levels);
-        for target in ["MID", "INNER"] {
-            let used = nest_use(&mut cdp, &browser, target);
-            nest_all_refused(&used, top);
+        let page = nest_use(&mut cdp, &browser, "TOP");
+        nest_all_refused(&page, top);
+        for (target, expected) in [("MID", NEST_MID), ("INNER", NEST_INNER)] {
+            let session = crate::cdp::attach(&mut cdp, target).unwrap();
+            let href = cdp.call("Runtime.evaluate", json!({"expression":"location.href","returnByValue":true}), Some(&session)).unwrap();
+            assert_eq!(href["result"]["value"], expected);
+            nest_all_admitted(&nest_use(&mut cdp, &browser, target), top);
         }
     }
 }
 
 #[test]
-fn nested_oopif_unguarded_mid_leaves_grandchild_unverified() {
+fn round1_sandboxed_srcdoc_target_of_a_protected_page_has_its_own_document() {
+    for origin in ["null", "://"] {
+        let levels = [nest_level("TOP", "page", "TOP", "", NEST_SEVEN), nest_level("MID", "iframe", "MID", "TOP", "about:srcdoc")];
+        let (mut cdp, browser) = nest_browser(&levels);
+        {
+            let mut state = browser.borrow_mut();
+            state.infos[1]["parentId"] = json!("TOP");
+            state.trees.get_mut("MID").unwrap()["frameTree"]["frame"]["securityOrigin"] = json!(origin);
+        }
+        let session = crate::cdp::attach(&mut cdp, "MID").unwrap();
+        let result = cdp.call("Runtime.evaluate", json!({"expression":"location.href","returnByValue":true}), Some(&session));
+        assert_eq!(result.unwrap_or_else(|e| panic!("{origin}: {e}"))["result"]["value"], "about:srcdoc");
+    }
+}
+
+#[test]
+fn round1_contradictory_parent_target_cannot_select_an_unrelated_protected_top() {
+    let mut levels = nest_chain(NEST_TOP, NEST_VAULT, NEST_INNER);
+    levels.push(nest_level("OTHER", "page", "OTHER", "", NEST_SEVEN));
+    let (mut cdp, browser) = nest_browser(&levels);
+    browser.borrow_mut().infos[2]["parentId"] = json!("OTHER");
+    let session = crate::cdp::attach(&mut cdp, "INNER").unwrap();
+    assert!(cdp.verify_page_scope(Some(&session)).is_err());
+}
+
+#[test]
+fn round1_discover_once_can_enable_and_navigate_the_existing_blank_tab() {
+    let levels = [nest_level("TOP", "page", "TOP", "", "about:blank")];
+    let (mut cdp, _) = nest_browser(&levels);
+    cdp.call("Target.setDiscoverTargets", json!({"discover":true}), None).unwrap();
+    cdp.call("Target.getTargets", json!({}), None).unwrap();
+    let session = crate::cdp::attach(&mut cdp, "TOP").unwrap();
+    for method in ["Page.enable", "Network.enable", "Runtime.enable"] {
+        cdp.call(method, json!({}), Some(&session)).unwrap_or_else(|e| panic!("{method}: {e}; private={} blocked={} protected={}", cdp.guard_sessions.contains(&session), cdp.blocked.contains(&session), cdp.is_protected_target("TOP")));
+    }
+    cdp.call("Page.navigate", json!({"url":NEST_TOP}), Some(&session)).unwrap();
+}
+
+#[test]
+fn round1_target_discovery_omits_the_protected_middle_not_the_ordinary_page() {
+    let levels = nest_chain(NEST_TOP, NEST_VAULT, NEST_INNER);
+    let (mut cdp, _) = nest_browser(&levels);
+    let list = cdp.call("Target.getTargets", json!({}), None).unwrap();
+    let ids = list["targetInfos"].as_array().unwrap().iter().map(|info| info["targetId"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(ids, ["TOP", "INNER"]);
+    assert!(cdp.call("Target.getTargetInfo", json!({"targetId":"MID"}), None).is_err());
+    for method in ["Target.targetCreated", "Target.targetInfoChanged"] {
+        cdp.absorb(json!({"method":method,"params":{"targetInfo":nest_info(&levels[1])}}));
+        assert!(!cdp.events().iter().any(|event| event["params"]["targetInfo"]["targetId"] == "MID"));
+    }
+    assert!(cdp.call("Target.attachToTarget", json!({"targetId":"MID","flatten":true}), None).is_err());
+}
+
+#[test]
+fn nested_oopif_unguarded_mid_leaves_the_grandchild_readable() {
     let levels = vec![
         nest_level("TOP", "page", "TOP", "", NEST_TOP),
         nest_level("MID", "iframe", "MIDF", "TOP", NEST_MID),
@@ -365,17 +469,17 @@ fn nested_oopif_unguarded_mid_leaves_grandchild_unverified() {
     assert!(!cdp.guards.contains_key("MID"), "mid must stay unguarded for this shape");
     cdp.page_scope_owners.insert("MIDF".into(), "TOP".into());
     let inner = nest_use(&mut cdp, &browser, "INNER");
-    assert!(inner.sessions > 0 || attached.is_err());
-    nest_all_refused(&inner, "unbound mid frame");
+    assert!(attached.is_ok(), "an unknown mid must not hold the grandchild: {attached:?}");
+    nest_all_admitted(&inner, "unbound mid frame");
 }
 
 #[test]
-fn nested_oopif_mid_guard_lost_with_stale_page_scope_owner_refuses() {
+fn nested_oopif_mid_guard_lost_with_stale_page_scope_owner_leaves_the_grandchild_readable() {
     let (mut cdp, browser, _) = nest_ordinary_attached();
     cdp.guards.remove("MID");
     cdp.page_scope_owners.insert("MID".into(), "TOP".into());
     let inner = nest_use(&mut cdp, &browser, "INNER");
-    nest_live_refused(&inner, "mid without its own guard");
+    nest_all_admitted(&inner, "mid without its own guard");
 }
 
 #[test]
@@ -387,11 +491,11 @@ fn nested_oopif_mid_root_that_does_not_match_the_parent_frame_refuses() {
 }
 
 #[test]
-fn nested_oopif_mid_root_without_parent_refuses() {
+fn nested_oopif_mid_root_without_parent_leaves_the_grandchild_readable() {
     let (mut cdp, browser, _) = nest_ordinary_attached();
     browser.borrow_mut().trees.insert("MID".into(), nest_tree(&nest_level("MID", "iframe", "MID", "", NEST_MID)));
     let inner = nest_use(&mut cdp, &browser, "INNER");
-    nest_live_refused(&inner, "mid root claims to be a top frame");
+    nest_all_admitted(&inner, "mid root claims to be a top frame");
 }
 
 #[test]
@@ -467,7 +571,7 @@ fn nested_oopif_iframe_chain_deeper_than_the_bound_refuses() {
 }
 
 #[test]
-fn nested_oopif_level_that_turns_protected_after_the_proof_voids_it() {
+fn nested_oopif_level_that_turns_protected_after_the_proof_voids_only_its_own_proof() {
     for (target, kind, parent) in [("TOP", "page", ""), ("MID", "iframe", "TOP"), ("INNER", "iframe", "MID")] {
         for url in [NEST_SEVEN, NEST_VAULT, "chrome-extension://abcdefghijklmnopabcdefghijklmnop/frame.html"] {
             if target == "TOP" && url.starts_with("chrome-extension:") {
@@ -476,13 +580,17 @@ fn nested_oopif_level_that_turns_protected_after_the_proof_voids_it() {
             let (mut cdp, browser, _) = nest_ordinary_attached();
             nest_set(&browser, nest_level(target, kind, target, parent, url));
             let silent = nest_use(&mut cdp, &browser, "INNER");
-            nest_live_refused(&silent, &format!("{target} silently became {url}"));
+            if target == "TOP" {
+                nest_all_admitted(&silent, &format!("ordinary grandchild of {url}"));
+            } else {
+                nest_live_refused(&silent, &format!("{target} silently became {url}"));
+            }
         }
     }
 }
 
 #[test]
-fn nested_oopif_mid_navigation_to_seven_cuts_the_grandchild() {
+fn nested_oopif_mid_navigation_to_seven_leaves_the_grandchild_readable() {
     let (mut cdp, browser, _) = nest_ordinary_attached();
     let seven = nest_level("MID", "iframe", "MID", "TOP", NEST_SEVEN);
     nest_set(&browser, seven);
@@ -491,10 +599,11 @@ fn nested_oopif_mid_navigation_to_seven_cuts_the_grandchild() {
     cdp.absorb(json!({ "method": "Page.frameNavigated", "sessionId": mid_guard, "params": { "frame": nest_tree(&seven)["frameTree"]["frame"], "type": "Navigation" } }));
     nest_pump(&mut cdp);
     let announced = nest_use(&mut cdp, &browser, "INNER");
-    nest_all_refused(&announced, "announced late protect");
+    nest_live_refused(&announced, "announced late protect");
+    assert!(cdp.target_protected("MID", false).unwrap(), "the mid itself stays protected");
     nest_set(&browser, nest_level("MID", "iframe", "MID", "TOP", NEST_MID));
     let back = nest_use(&mut cdp, &browser, "INNER");
-    nest_all_refused(&back, "a cut grandchild stays cut when the mid looks ordinary again");
+    nest_live_refused(&back, "the latched mid keeps the pixels withheld when it looks ordinary again");
 }
 
 struct FlowBrowser {
@@ -895,51 +1004,54 @@ fn sibling_oopif_survives_when_another_sibling_is_destroyed() {
     assert!(!flow.cdp.is_protected_target("SIBLING"));
 }
 
-fn nest_latched_inner_unverified(latch: impl FnOnce(&mut Cdp)) {
+fn nest_latched_mid_leaves_inner_readable(latch: impl FnOnce(&mut Cdp)) {
     let (mut cdp, browser, _) = nest_ordinary_attached();
     latch(&mut cdp);
+    let mid = cdp.targets.get("MID").cloned().unwrap();
+    let before = cdp.info_protected(&mid);
     let inner = nest_client_sessions(&cdp, &browser, "INNER");
     assert!(!inner.is_empty());
     assert!(inner.iter().all(|session| !cdp.session_blocked(session)), "the latch case must not go through a blocked session");
-    assert!(cdp.document_state_for("INNER", true, None).is_none(), "an ordinary re-read must not wash the mid latch");
+    assert!(cdp.document_state_for("INNER", true, None).is_some(), "the ordinary grandchild is judged by its own origin, not by the mid");
+    assert_eq!(cdp.info_protected(&mid), before, "reading the grandchild must not wash the mid verdict");
 }
 
 #[test]
-fn nested_oopif_mid_protected_latch_voids_the_proof() {
-    nest_latched_inner_unverified(|cdp| { cdp.protected_targets.insert("MID".into()); });
+fn nested_oopif_mid_protected_latch_leaves_the_grandchild_readable() {
+    nest_latched_mid_leaves_inner_readable(|cdp| { cdp.protected_targets.insert("MID".into()); });
 }
 
 #[test]
-fn nested_oopif_mid_kept_url_latch_voids_the_proof() {
-    nest_latched_inner_unverified(|cdp| { cdp.kept_url_latch.insert("MID".into()); });
+fn nested_oopif_mid_kept_url_latch_leaves_the_grandchild_readable() {
+    nest_latched_mid_leaves_inner_readable(|cdp| { cdp.kept_url_latch.insert("MID".into()); });
 }
 
 #[test]
-fn nested_oopif_mid_navigating_voids_the_proof() {
-    nest_latched_inner_unverified(|cdp| { cdp.documents.get_mut("MID").unwrap().navigating = true; });
+fn nested_oopif_mid_navigating_leaves_the_grandchild_readable() {
+    nest_latched_mid_leaves_inner_readable(|cdp| { cdp.documents.get_mut("MID").unwrap().navigating = true; });
 }
 
 #[test]
-fn nested_oopif_mid_previous_voids_the_proof() {
-    nest_latched_inner_unverified(|cdp| { cdp.documents.get_mut("MID").unwrap().previous = true; });
+fn nested_oopif_mid_previous_leaves_the_grandchild_readable() {
+    nest_latched_mid_leaves_inner_readable(|cdp| { cdp.documents.get_mut("MID").unwrap().previous = true; });
 }
 
 fn nest_mid_document(change: impl FnOnce(&mut super::MainDocument)) {
-    nest_latched_inner_unverified(|cdp| change(cdp.documents.get_mut("MID").unwrap()));
+    nest_latched_mid_leaves_inner_readable(|cdp| change(cdp.documents.get_mut("MID").unwrap()));
 }
 
 #[test]
-fn nested_oopif_mid_document_url_on_seven_voids_the_proof() {
+fn nested_oopif_mid_document_url_on_seven_leaves_the_grandchild_readable() {
     nest_mid_document(|doc| doc.url = NEST_SEVEN.into());
 }
 
 #[test]
-fn nested_oopif_mid_document_origin_on_seven_voids_the_proof() {
+fn nested_oopif_mid_document_origin_on_seven_leaves_the_grandchild_readable() {
     nest_mid_document(|doc| doc.origin = "https://seven.sliccy.ai".into());
 }
 
 #[test]
-fn nested_oopif_mid_masked_error_document_voids_the_proof() {
+fn nested_oopif_mid_masked_error_document_leaves_the_grandchild_readable() {
     nest_mid_document(|doc| {
         doc.url = "chrome-error://chromewebdata/".into();
         doc.origin = "://".into();
@@ -948,7 +1060,7 @@ fn nested_oopif_mid_masked_error_document_voids_the_proof() {
 }
 
 #[test]
-fn nested_oopif_mid_ordinary_error_document_voids_the_proof() {
+fn nested_oopif_mid_ordinary_error_document_leaves_the_grandchild_readable() {
     nest_mid_document(|doc| {
         doc.url = "chrome-error://chromewebdata/".into();
         doc.origin = "://".into();
@@ -957,13 +1069,13 @@ fn nested_oopif_mid_ordinary_error_document_voids_the_proof() {
 }
 
 #[test]
-fn nested_oopif_mid_fresh_read_on_seven_voids_the_proof_even_if_the_next_read_is_ordinary() {
+fn nested_oopif_mid_fresh_read_on_seven_leaves_the_grandchild_readable() {
     for url in [NEST_SEVEN, "https://seven.sliccy.ai/login", NEST_VAULT, "chrome-error://chromewebdata/", "chrome-extension://abcdefghijklmnopabcdefghijklmnop/frame.html"] {
         let (mut cdp, browser, _) = nest_ordinary_attached();
         browser.borrow_mut().once.insert("MID".into(), nest_tree(&nest_level("MID", "iframe", "MID", "TOP", url)));
         let inner = nest_client_sessions(&cdp, &browser, "INNER");
         assert!(inner.iter().all(|session| !cdp.session_blocked(session)));
-        assert!(cdp.document_state_for("INNER", true, None).is_none(), "a {url} read of the mid must void the proof");
+        assert!(cdp.document_state_for("INNER", true, None).is_some(), "a {url} read of the mid must not void the grandchild's own proof");
         assert!(browser.borrow().once.is_empty(), "the proof must have read the mid tree");
     }
 }
@@ -981,16 +1093,16 @@ fn nest_navigating_unreachable(url: &str) {
     assert!(!cdp.protected_targets.contains("MID"));
     let inner = nest_client_sessions(&cdp, &browser, "INNER");
     assert!(!inner.is_empty() && inner.iter().all(|session| !cdp.session_blocked(session)));
-    assert!(cdp.document_state_for("INNER", true, None).is_none(), "a mid whose unreachable URL is on seven must void the proof");
+    assert!(cdp.document_state_for("INNER", true, None).is_some(), "a mid whose unreachable URL is on seven must not void the grandchild's own proof");
 }
 
 #[test]
-fn nested_oopif_mid_navigating_with_protected_unreachable_voids_the_proof() {
+fn nested_oopif_mid_navigating_with_protected_unreachable_leaves_the_grandchild_readable() {
     nest_navigating_unreachable(NEST_MID);
 }
 
 #[test]
-fn nested_oopif_mid_navigating_from_empty_url_with_protected_unreachable_voids_the_proof() {
+fn nested_oopif_mid_navigating_from_empty_url_with_protected_unreachable_leaves_the_grandchild_readable() {
     nest_navigating_unreachable("");
 }
 
@@ -1003,10 +1115,41 @@ fn nest_middle_trees(browser: &std::rc::Rc<std::cell::RefCell<NestBrowser>>, mid
     browser.trees.insert("TOP".into(), json!({ "frameTree": { "frame": top_frame, "childFrames": [{ "frame": mid_frame.clone(), "childFrames": [{ "frame": inner_frame.clone() }] }] } }));
     browser.trees.insert("MID".into(), json!({ "frameTree": { "frame": mid_frame, "childFrames": [{ "frame": inner_frame.clone() }] } }));
     browser.trees.insert("INNER".into(), json!({ "frameTree": { "frame": inner_frame } }));
+    browser.resources.insert("MID".into(), json!({
+        "frame": {
+            "secureContextType": "Secure",
+            "crossOriginIsolatedContextType": "NotIsolated",
+            "domainAndRegistry": "midregistry.test",
+            "securityDetails": { "protocol": "TLS 1.3", "subjectName": "midsubject", "issuer": "midissuer", "validFrom": 1, "validTo": 2 },
+        },
+        "resources": [
+            { "url": "https://cdn.neutral.test/midres/app.js", "type": "Script", "mimeType": "text/javascript", "contentSize": 4242 },
+            { "url": format!("{mid_origin}/midres/style.css"), "type": "Stylesheet", "mimeType": "text/css", "contentSize": 4343 },
+        ],
+    }));
 }
 
 fn nest_middle_leaks(text: &str, mid: &str) -> bool {
-    text.contains(mid) || text.contains("midname") || text.contains("unique-MID")
+    text.contains(mid) || text.contains("midname") || text.contains("unique-MID") || text.contains("midres") || text.contains("midsubject") || text.contains("midissuer") || text.contains("midregistry")
+}
+
+fn nest_tree_node<'a>(node: &'a Value, id: &str) -> Option<&'a Value> {
+    if node["frame"]["id"] == id {
+        return Some(node);
+    }
+    node.get("childFrames")?.as_array()?.iter().find_map(|child| nest_tree_node(child, id))
+}
+
+fn nest_middle_placeholder(reply: &Value, mid: &str) -> bool {
+    let Some(node) = nest_tree_node(&reply["frameTree"], "MID") else {
+        return false;
+    };
+    let origin = nest_origin(mid);
+    let frame = &node["frame"];
+    let bare = |value: &Value| value.as_str().is_none_or(|text| text.is_empty() || text == origin);
+    node.get("resources").is_none_or(|resources| resources.as_array().is_some_and(Vec::is_empty))
+        && frame.get("securityDetails").is_none_or(|details| details.is_null() || details.as_object().is_some_and(serde_json::Map::is_empty))
+        && frame.as_object().is_some_and(|map| map.iter().all(|(key, value)| matches!(key.as_str(), "id" | "parentId" | "loaderId") || bare(value)))
 }
 
 fn nest_middle_probe(mid: &'static str, inner: &'static str, inner_origin: &str) -> Vec<(&'static str, bool)> {
@@ -1029,7 +1172,24 @@ fn nest_middle_probe(mid: &'static str, inner: &'static str, inner_origin: &str)
     assert!(!nest_middle_leaks(&text, mid), "{mid} {inner} resource tree leaks the middle: {text}");
     facts.push(("top resource tree answered", tree.is_ok()));
     facts.push(("middle origin in top resource tree", text.contains(&nest_origin(mid))));
+    facts.push(("middle is a bare-origin placeholder without resources in top resource tree", tree.as_ref().is_ok_and(|reply| nest_middle_placeholder(reply, mid))));
     facts.push(("grandchild in top resource tree", text.contains("\"INNER\"")));
+    let mut answered = true;
+    for (method, params) in [
+        ("Runtime.evaluate", json!({ "expression": "document.title", "returnByValue": true })),
+        ("DOM.getDocument", json!({ "depth": -1, "pierce": true })),
+        ("DOMSnapshot.captureSnapshot", json!({ "computedStyles": [] })),
+    ] {
+        let reply = cdp.call(method, params, Some(&top));
+        let text = reply.as_ref().map(Value::to_string).unwrap_or_default();
+        assert!(!nest_middle_leaks(&text, mid), "{mid} {inner} top {method} leaks the middle: {text}");
+        answered &= reply.is_err_and(|error| error.starts_with("slicc: refused:"));
+    }
+    facts.push(("top session content refused", answered));
+    let ax = cdp.call("Accessibility.getFullAXTree", json!({}), Some(&top));
+    facts.push(("top session unscoped accessibility refused while the middle is in the page", ax.is_err_and(|error| error.starts_with("slicc: refused:"))));
+    let input = cdp.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": 1, "y": 1 }), Some(&top));
+    facts.push(("top session input refused while the middle is in the page", input.is_err_and(|error| error.starts_with("slicc: refused:"))));
     let attach = cdp.call("Target.attachToTarget", json!({ "targetId": "MID", "flatten": true }), None);
     assert!(attach.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")), "{mid} {inner} middle attach: {attach:?}");
     let info = cdp.call("Target.getTargetInfo", json!({ "targetId": "MID" }), None);
@@ -1042,14 +1202,26 @@ fn nest_middle_probe(mid: &'static str, inner: &'static str, inner_origin: &str)
     let attach = cdp.call("Target.attachToTarget", json!({ "targetId": "INNER", "flatten": true }), None);
     facts.push(("grandchild attach admitted", attach.is_ok()));
     let used = nest_use(&mut cdp, &browser, "INNER");
-    facts.push(("grandchild session reads admitted", used.sessions > 0 && used.results.iter().all(|(_, result)| result.is_ok())));
+    facts.push(("grandchild session content refused", used.sessions > 0 && used.results.iter().all(|(_, result)| result.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")))));
+    facts.push(("grandchild pixels withheld while the middle is in the page", used.results.iter().any(|(what, result)| what == "screenshot" && result.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")))));
     facts.push(("top page protected before middle events", cdp.is_protected_target("TOP")));
+    {
+        let mut browser = browser.borrow_mut();
+        for tree in browser.trees.values_mut() {
+            *tree = serde_json::from_str(&tree.to_string().replace("\"L-MID\"", "\"L2-MID\"").replace("\"L-INNER\"", "\"L2-INNER\"")).unwrap();
+        }
+    }
     let before = cdp.events().len();
     for (frame, parent, url, origin, name) in [("MID", "TOP", mid, nest_origin(mid), "midname"), ("INNER", "MID", inner, inner_origin.to_string(), "innername")] {
         cdp.absorb(json!({ "method": "Page.frameAttached", "sessionId": top, "params": { "frameId": frame, "parentFrameId": parent } }));
         cdp.absorb(json!({ "method": "Page.frameNavigated", "sessionId": top, "params": { "frame": { "id": frame, "parentId": parent, "url": url, "securityOrigin": origin, "name": name, "loaderId": format!("L2-{frame}") } } }));
         cdp.absorb(json!({ "method": "Runtime.executionContextCreated", "sessionId": top, "params": { "context": { "id": 90, "uniqueId": format!("unique-{frame}"), "origin": origin, "name": name, "auxData": { "frameId": frame, "isDefault": true, "type": "default" } } } }));
     }
+    for (request, url) in [("R-MID-1", "https://cdn.neutral.test/midres/app.js".to_string()), ("R-MID-2", format!("{}/midres/style.css", nest_origin(mid)))] {
+        cdp.absorb(json!({ "method": "Network.requestWillBeSent", "sessionId": top, "params": { "requestId": request, "loaderId": "L2-MID", "frameId": "MID", "documentURL": mid, "type": "Script", "request": { "url": url, "method": "GET", "headers": {} } } }));
+        cdp.absorb(json!({ "method": "Network.responseReceived", "sessionId": top, "params": { "requestId": request, "loaderId": "L2-MID", "frameId": "MID", "type": "Script", "response": { "url": url, "status": 200, "headers": {}, "mimeType": "text/javascript", "securityDetails": { "protocol": "TLS 1.3", "subjectName": "midsubject", "issuer": "midissuer" } } } }));
+    }
+
     nest_pump(&mut cdp);
     let events = serde_json::to_string(&cdp.events()[before..]).unwrap();
     assert!(!nest_middle_leaks(&events, mid), "{mid} {inner} top-session events leak the middle: {events}");
@@ -1060,7 +1232,7 @@ fn nest_middle_probe(mid: &'static str, inner: &'static str, inner_origin: &str)
     assert!(!nest_middle_leaks(&all, mid), "{mid} {inner} client events leak the middle: {all}");
     facts.push(("top page latched after in-process middle events", cdp.is_protected_target("TOP")));
     let used = nest_use(&mut cdp, &browser, "INNER");
-    facts.push(("grandchild session reads admitted after middle events", used.sessions > 0 && used.results.iter().all(|(_, result)| result.is_ok())));
+    facts.push(("grandchild session content refused after middle events", used.sessions > 0 && used.results.iter().all(|(_, result)| result.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")))));
     facts
 }
 
@@ -1069,23 +1241,27 @@ fn a_protected_middle_frame_never_leaks_through_its_ordinary_top_or_grandchild()
     for mid in [NEST_SEVEN, NEST_VAULT] {
         for (inner, origin) in [(NEST_INNER, "http://plain.guard.test"), ("about:srcdoc", "null")] {
             let facts = nest_middle_probe(mid, inner, origin);
-            let ordinary = inner == NEST_INNER;
             let want = vec![
                 ("top frame tree answered", true),
                 ("middle origin in top frame tree", true),
                 ("grandchild in top frame tree", true),
                 ("top resource tree answered", true),
                 ("middle origin in top resource tree", true),
+                ("middle is a bare-origin placeholder without resources in top resource tree", true),
                 ("grandchild in top resource tree", true),
-                ("grandchild listed", ordinary),
-                ("grandchild attach admitted", ordinary),
-                ("grandchild session reads admitted", false),
+                ("top session content refused", true),
+                ("top session unscoped accessibility refused while the middle is in the page", true),
+                ("top session input refused while the middle is in the page", true),
+                ("grandchild listed", true),
+                ("grandchild attach admitted", true),
+                ("grandchild session content refused", true),
+                ("grandchild pixels withheld while the middle is in the page", true),
                 ("top page protected before middle events", false),
-                ("grandchild frame event on top session", false),
-                ("grandchild context on top session", false),
+                ("grandchild frame event on top session", true),
+                ("grandchild context on top session", true),
                 ("middle origin in top session events", false),
-                ("top page latched after in-process middle events", true),
-                ("grandchild session reads admitted after middle events", false),
+                ("top page latched after in-process middle events", false),
+                ("grandchild session content refused after middle events", true),
             ];
             assert_eq!(facts, want, "{mid} {inner}");
         }

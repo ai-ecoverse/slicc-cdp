@@ -41,6 +41,67 @@ export function diagnosticValue(value, key = '') {
   return value;
 }
 
+async function report(mismatch, summary) {
+  try {
+    await mismatch(summary);
+  } catch {}
+}
+
+export function observeNestedExtensionDetail(send, mismatch) {
+  return async (method, params, sessionId) => {
+    if (method !== 'Target.getTargetInfo') return send(method, params, sessionId);
+    try {
+      return await send(method, params, sessionId);
+    } catch (error) {
+      const code = error?.cdp?.code;
+      const message = typeof error?.message === 'string' ? error.message : '';
+      const category = message.includes("can't keep seven's origin out")
+        ? 'abandoned'
+        : message.startsWith('slicc: refused:')
+          ? 'guard-refusal'
+          : message.startsWith('Target.getTargetInfo:')
+            ? 'backend-error'
+            : 'transport-error';
+      await report(mismatch, {
+        method,
+        stage: 'error',
+        ...(Number.isInteger(code) ? { code } : {}),
+        category,
+      });
+      throw error;
+    }
+  };
+}
+
+export function observeErrorFrameSnapshot(send, mismatch) {
+  return async (method, params, sessionId) => {
+    if (method !== 'DOM.getDocument' || params?.depth !== 1) return send(method, params, sessionId);
+    try {
+      const result = await send(method, params, sessionId);
+      if (result?.root?.nodeName !== '#document')
+        await report(mismatch, {
+          method,
+          stage: 'reply',
+          root: !!result?.root,
+          document: false,
+          category: 'unexpected-root',
+        });
+      return result;
+    } catch (error) {
+      const code = error?.cdp?.code;
+      await report(mismatch, {
+        method,
+        stage: 'error',
+        root: false,
+        document: false,
+        ...(Number.isInteger(code) ? { code } : {}),
+        category: 'protocol-error',
+      });
+      throw error;
+    }
+  };
+}
+
 export async function guardDiagnostics(wsUrl, metadata) {
   const record = { ...metadata, calls: [], events: [], wire: [], bridge: [], snapshots: [] };
   const methods = new Map();

@@ -177,6 +177,30 @@ const head = ['- generic [active] [ref=e1]:', '  - heading "Top" [level=1] [ref=
 
 const bound = (fake, target) => fake.calls.filter((call) => call.target === target);
 
+test('native frames list a same-process Seven child by bare origin, not a withheld target ID', async () => {
+  const seven = remote('SEVEN', 'https://seven.sliccy.ai/os/?k=SECRET#inbox');
+  const withheld = remote('WITHHELD-TARGET', 'https://vault.sliccy.ai/private');
+  withheld.tree.frame.id = 'UNLISTED-FRAME';
+  await drive(nativeRunner, ['SEVEN'], [withheld], async (run, fake) => {
+    fake.targets.find((target) => target.targetId === 'TAB1').childFrames = [seven.tree];
+    const frames = await run(['frames']);
+    assert.match(
+      frames.stdout,
+      /^.*\[child\] frameId=SEVEN parentFrameId=TAB1 - https:\/\/seven\.sliccy\.ai$/m
+    );
+    assert.doesNotMatch(
+      frames.stdout + frames.stderr,
+      /WITHHELD-TARGET|UNLISTED-FRAME|SECRET|inbox|vault/
+    );
+    assert.ok(
+      !fake.calls.some(
+        (call) =>
+          call.method === 'Target.attachToTarget' && call.params.targetId === withheld.targetId
+      )
+    );
+  });
+});
+
 for (const [label, start] of [
   ['native', nativeRunner],
   ['wasi', wasiRunner],
@@ -261,32 +285,51 @@ for (const [label, start] of [
 
   test(`${label} snapshot refuses a page containing a protected cross-origin iframe`, async () => {
     const seven = remote('SEVEN', 'https://seven.sliccy.ai/os/?k=SECRET#inbox');
+    const inner = remote('INNER', child);
+    inner.parentFrameId = inner.tree.frame.parentId = 'SEVEN';
     await drive(
       start,
       ['SEVEN', 'XO'],
-      [seven, remote('XO', child)],
+      [inner, seven, remote('XO', child)],
       async (run, fake, attempt) => {
         const snapshot = await attempt(['snapshot']);
         assert.notEqual(snapshot.code, 0);
         assert.match(snapshot.stderr, /slicc: refused:/);
         assert.equal(snapshot.stdout, '');
         const frames = await run(['frames']);
-        assert.match(
-          frames.stdout,
-          /\[child\] frameId=SEVEN parentFrameId=TAB1 - https:\/\/seven\.sliccy\.ai\n/
-        );
+        assert.doesNotMatch(frames.stdout, /\bframeId=SEVEN\b|seven\.sliccy\.ai/);
         assert.match(frames.stdout, /\[child\] frameId=XO parentFrameId=TAB1 - /);
+        assert.match(frames.stdout, /\[child\] frameId=INNER parentFrameId=SEVEN - /);
+        const mark = fake.calls.length;
+        const scoped = await attempt(['eval', '--frame=INNER', 'document.title']);
+        assert.notEqual(scoped.code, 0);
+        assert.match(scoped.stderr, /slicc: refused:/);
+        assert.equal(scoped.stdout, '');
+        assert.deepEqual(
+          fake.calls
+            .slice(mark)
+            .filter(
+              (call) =>
+                call.method === 'Page.createIsolatedWorld' && call.params.frameId === 'INNER'
+            )
+            .map((call) => call.target),
+          ['INNER']
+        );
         const chosen = await attempt(['snapshot', '--frame=SEVEN']);
         assert.notEqual(chosen.code, 0);
         const evaluated = await attempt(['eval', '--frame=SEVEN', 'document.body.innerText']);
         assert.notEqual(evaluated.code, 0);
-        for (const output of [snapshot, frames, chosen, evaluated]) {
-          assert.doesNotMatch(output.stdout + output.stderr, /SECRET|SEVEN_CONTENT|\/os\/|inbox/);
+        for (const output of [snapshot, frames, scoped, chosen, evaluated]) {
+          assert.doesNotMatch(
+            (output.stdout + output.stderr).replace('parentFrameId=SEVEN - ', ''),
+            /\bSEVEN\b|SECRET|SEVEN_CONTENT|\/os\/|inbox|\bS\d+\b/
+          );
         }
-        assert.deepEqual(bound(fake, 'SEVEN'), []);
+        assert.deepEqual(bound(fake, seven.targetId), []);
         assert.deepEqual(
           fake.calls.filter(
-            (call) => call.method === 'Target.attachToTarget' && call.params.targetId === 'SEVEN'
+            (call) =>
+              call.method === 'Target.attachToTarget' && call.params.targetId === seven.targetId
           ),
           []
         );
@@ -310,7 +353,15 @@ for (const [label, start] of [
           fake.calls.filter((call) => call.params?.frameId === 'GHOST'),
           []
         );
-        assert.deepEqual(bound(fake, 'BLANK'), []);
+        for (const target of ['BLANK', 'UNVERIFIED']) {
+          assert.deepEqual(
+            bound(fake, target).filter(
+              (call) => !['Page.enable', 'Page.getFrameTree'].includes(call.method)
+            ),
+            [],
+            target
+          );
+        }
         assert.deepEqual(
           bound(fake, 'UNVERIFIED').filter((call) =>
             ['Page.createIsolatedWorld', 'Runtime.evaluate', 'DOM.describeNode'].includes(

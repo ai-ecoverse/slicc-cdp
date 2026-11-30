@@ -15,6 +15,8 @@ struct ScopeBrowser {
     tree_error_with_unknown: bool,
     tree_error_with_protected_child: bool,
     silent_tree: bool,
+    private_attach_timeout: Option<i64>,
+    private_enable_failure: bool,
     hang_tree_after: Option<u32>,
     inventory_delay: Option<Duration>,
     mid_tree_iframe: Option<Value>,
@@ -41,6 +43,14 @@ impl Transport for ScopeTransport {
         let call: Value = serde_json::from_str(text).unwrap();
         let mut browser = self.browser.borrow_mut();
         let method = call["method"].as_str().unwrap();
+        if method == "Target.attachToTarget" && browser.private_attach_timeout.is_some() {
+            browser.private_attach_timeout = call["id"].as_i64();
+            return Ok(());
+        }
+        if method == "Page.enable" && browser.private_enable_failure {
+            self.inbox.push_back(json!({"id":call["id"],"error":{"message":"not enabled"}}).to_string());
+            return Ok(());
+        }
         if method == "Target.getTargets" && call["params"].get("filter").is_some() {
             if let Some(delay) = browser.inventory_delay { std::thread::sleep(delay); }
             browser.inventories += 1;
@@ -319,6 +329,8 @@ fn configured(
         tree_error_with_unknown: false,
         tree_error_with_protected_child: false,
         silent_tree: false,
+        private_attach_timeout: None,
+        private_enable_failure: false,
         hang_tree_after: None,
         inventory_delay: None,
         mid_tree_iframe: None,
@@ -541,6 +553,33 @@ fn a_protected_iframe_appearing_during_the_check_is_refused() {
     let message = cdp.call("DOM.describeNode", json!({ "nodeId": 1 }), Some(&session)).unwrap_err();
     assert_eq!(message, format!("{}\n", cdp.guard.refusal()));
     assert!(!browser.borrow().forwarded.iter().any(|method| method == "DOM.describeNode"));
+    assert!(cdp.call("DOM.getDocument", json!({}), Some(&session)).is_err());
+    assert!(!browser.borrow().forwarded.iter().any(|method| method == "DOM.getDocument"));
+}
+
+#[test]
+fn g2_private_metadata_sessions_stay_private_through_detach_ack() {
+    for timeout in [false, true] {
+        let (mut cdp, session, browser) = client(0, None, false);
+        let before = cdp.events().len();
+        browser.borrow_mut().iframes.push(iframe("META", "https://ordinary.test/child"));
+        if timeout { browser.borrow_mut().private_attach_timeout = Some(0); }
+        else { browser.borrow_mut().private_enable_failure = true; }
+        assert!(cdp.verify_page_scope_state(Some(&session)).is_err());
+        if timeout {
+            let id = browser.borrow().private_attach_timeout.unwrap();
+            cdp.absorb(json!({"id":id,"result":{"sessionId":"late-metadata"}}));
+        }
+        let (ack, private) = cdp.detaching.iter().next().map(|(ack, id)| (*ack,id.clone())).expect("metadata detach requested");
+        cdp.absorb(json!({"method":"Target.detachedFromTarget","params":{"sessionId":private,"targetId":"META"}}));
+        assert!(cdp.guard_sessions.contains(&private));
+        assert!(cdp.admit("Page.enable", &json!({}), Some(&private)).is_err());
+        cdp.absorb(json!({"id":ack,"result":{}}));
+        assert!(!cdp.guard_sessions.contains(&private));
+        assert!(cdp.blocked.contains(&private) && !cdp.detached_ordinary.contains(&private));
+        cdp.absorb(json!({"method":"Target.detachedFromTarget","params":{"sessionId":private,"targetId":"META"}}));
+        assert!(!cdp.events()[before..].iter().any(|value| value["params"]["sessionId"] == private));
+    }
 }
 
 #[test]

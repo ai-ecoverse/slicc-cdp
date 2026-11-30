@@ -3,6 +3,9 @@ use super::Cdp;
 use super::OPTIONAL_STEP;
 use serde_json::{json, Value};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FramePlacement { WithheldOwnOrigin, Unverified }
+
 const MAX_TREE_DEPTH: usize = 64;
 const MAX_TREE_NODES: usize = 4096;
 
@@ -59,19 +62,48 @@ impl Cdp {
         Self::document_frame(&tree["frameTree"], frame).cloned().ok_or_else(|| self.refusal())
     }
 
+    pub fn eval_attach_placement(&mut self, session: &str, id: &str, parent: &str, loader: &str) -> Result<FramePlacement, String> {
+        if [id, parent, loader].iter().any(|text| text.is_empty()) || self.content_blocked(session) { return Ok(FramePlacement::Unverified) }
+        let epoch = self.frame_epoch;
+        let target = self.session_target(session).ok_or_else(|| self.refusal())?;
+        let guard = self.guards.get(&target).cloned().ok_or_else(|| self.refusal())?;
+        let tree = self.raw_call("Page.getFrameTree", json!({}), Some(&guard), super::DOCUMENT_CHECK)?;
+        if epoch != self.frame_epoch || self.content_blocked(session) || self.guards.get(&target) != Some(&guard) { return Ok(FramePlacement::Unverified) }
+        let Some(frame) = Self::document_frame(&tree["frameTree"], id) else { return Ok(FramePlacement::Unverified) };
+        let url = frame["url"].as_str().unwrap_or("");
+        let origin = frame["securityOrigin"].as_str().unwrap_or("");
+        Ok(if frame["parentId"] == parent && frame["loaderId"] == loader && frame["unreachableUrl"].as_str().unwrap_or("").is_empty()
+            && !self.guard.error_page_url(url) && !Self::chrome_error(url) && !self.guard.extension_frame(url)
+            && url::Url::parse(origin).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) && self.guard.url(origin) { FramePlacement::WithheldOwnOrigin } else { FramePlacement::Unverified })
+    }
+
+    pub fn eval_attach_target_placement(&mut self, target: &str, parent: &str) -> Result<FramePlacement, String> {
+        let Some(doc) = self.documents.get(target) else { return Ok(FramePlacement::Unverified) };
+        if parent.is_empty() || target.is_empty() || doc.navigating || doc.frame_id.is_empty() || doc.loader_id.is_empty() || !doc.unreachable_url.is_empty()
+            || !self.guard.url(&doc.origin) || self.guard.error_page_url(&doc.url) || Self::chrome_error(&doc.url) { return Ok(FramePlacement::Unverified) }
+        let Some(guard) = self.guards.get(target).cloned() else { return Ok(FramePlacement::Unverified) };
+        let (id, loader, origin) = (doc.frame_id.clone(), doc.loader_id.clone(), doc.origin.clone());
+        let epoch = self.frame_epoch;
+        let info = self.raw_call("Target.getTargetInfo", json!({"targetId":target}), None, super::DOCUMENT_CHECK)?;
+        let info = &info["targetInfo"];
+        if info["targetId"] != target || info["type"] != "iframe" || info["parentFrameId"] != parent { return Ok(FramePlacement::Unverified) }
+        let tree = self.raw_call("Page.getFrameTree", json!({}), Some(&guard), super::DOCUMENT_CHECK)?;
+        let root = &tree["frameTree"]["frame"];
+        Ok(if self.frame_epoch == epoch && self.guards.get(target) == Some(&guard) && root["id"] == id && root["parentId"] == parent && root["loaderId"] == loader
+            && root["securityOrigin"] == origin && url::Url::parse(&origin).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+            && root["url"].as_str().is_some_and(|url| !url.is_empty() && !self.guard.error_page_url(url) && !Self::chrome_error(url) && !self.guard.extension_frame(url))
+            && root.get("unreachableUrl").is_none_or(|value| value.as_str() == Some("")) { FramePlacement::WithheldOwnOrigin } else { FramePlacement::Unverified })
+    }
+
     pub fn eval_attach_cross_origin_available(&mut self) -> bool {
         !self.document_route_attested()
     }
 
     fn document_frame_refusal(&self, frame: &Value) -> Option<&'static str> {
-        self.frame_refusal(frame, true)
-    }
-
-    fn frame_refusal(&self, frame: &Value, own: bool) -> Option<&'static str> {
         let text = |key: &str| frame.get(key).and_then(Value::as_str).unwrap_or("");
         if text("url").is_empty() { return Some("empty document URL"); }
         let Ok(url) = url::Url::parse(text("url")) else { return Some("unknown document URL"); };
-        if own && (self.guard.url(text("url")) || self.guard.url(text("securityOrigin"))) { return Some("protected document"); }
+        if self.guard.url(text("url")) || self.guard.url(text("securityOrigin")) { return Some("protected document"); }
         if !matches!(url.scheme(), "http" | "https") { return Some("non-HTTP document"); }
         if url.origin().ascii_serialization() != text("securityOrigin") { return Some("document origin mismatch"); }
         if text("id").is_empty() { return Some("missing frame id"); }
@@ -89,7 +121,6 @@ impl Cdp {
             let current = &node["frame"];
             let id = current.get("id").and_then(Value::as_str).unwrap_or("");
             if frame.is_none_or(|frame| frame == id) { return cdp.document_frame_verified(current) && !cdp.frame_protected(id); }
-            if cdp.frame_refusal(current, false).is_some() { return false; }
             node.get("childFrames").and_then(Value::as_array).is_some_and(|children| children.iter().any(|child| find(cdp, child, frame)))
         }
         tree.get("frameTree").is_some_and(|node| tree_bounded(node) && find(self, node, frame))

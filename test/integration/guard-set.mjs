@@ -13,7 +13,11 @@ import { requireChrome } from './chrome-policy.mjs';
 import { acquire, cleanup, cleanupGrace, deadline, normalizeError } from './cleanup.mjs';
 import { recordedClient, requireRedirectRegistration } from './guard-c2-support.mjs';
 import { guarded, observer } from './guard-client.mjs';
-import { guardDiagnostics } from './guard-diagnostics.mjs';
+import {
+  guardDiagnostics,
+  observeErrorFrameSnapshot,
+  observeNestedExtensionDetail,
+} from './guard-diagnostics.mjs';
 import { browserArgs, browserStartup, origins } from './guard-fixture.mjs';
 import { inboundClients } from './inbound-clients.mjs';
 import { describeLoad, watchLoad } from './load.mjs';
@@ -506,6 +510,15 @@ export async function runPartition(t, id) {
             );
           } catch (error) {
             await cleanup([() => trace?.close()], error);
+          }
+          if (vector.id === 'C8.iframe-error' || vector.id === 'C9.frame-nested') {
+            const observe =
+              vector.id === 'C8.iframe-error'
+                ? observeErrorFrameSnapshot
+                : observeNestedExtensionDetail;
+            client.send = observe(client.send, (reply) => {
+              process.stdout.write(`${JSON.stringify(reply)}\n`);
+            });
           }
           if (trace) {
             trace.wrap(client);

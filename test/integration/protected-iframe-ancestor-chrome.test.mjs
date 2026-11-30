@@ -59,7 +59,7 @@ async function until(read, accept, label) {
   throw new Error(label);
 }
 
-test('Chrome: a protected page srcdoc child stays refused and its cross-site child is an unknown tab', {
+test('Chrome: the sandboxed srcdoc child and the cross-site child of a protected page are ordinary unknown tabs', {
   timeout: 180000,
 }, async () => {
   const server = await site();
@@ -121,14 +121,10 @@ test('Chrome: a protected page srcdoc child stays refused and its cross-site chi
       );
     }
     for (const child of children) {
-      const srcdoc = child.url === 'about:srcdoc';
-      const refusal = srcdoc ? /slicc: refused:/ : new RegExp(`Unknown tab "${child.targetId}"`);
+      const refusal = new RegExp(`Unknown tab "${child.targetId}"`);
       const frames = await runner.playwright(['frames', '--tab', child.targetId], cwd);
       assert.notEqual(frames.code, 0, child.url);
       assert.match(frames.stderr, refusal);
-      if (srcdoc) {
-        assert.doesNotMatch(frames.stdout + frames.stderr, new RegExp(child.targetId));
-      }
       assert.doesNotMatch(frames.stdout + frames.stderr, /srcdoc-secret|cross-secret/);
       const evalResult = await runner.playwright(
         ['eval', '--tab', child.targetId, 'document.documentElement.outerHTML'],
@@ -152,7 +148,7 @@ test('Chrome: a protected page srcdoc child stays refused and its cross-site chi
     const srcdocChild = children.find((child) => child.url === 'about:srcdoc');
     const har = await runner.playwright(['har-start', '--tab', srcdocChild.targetId, harFile], cwd);
     assert.notEqual(har.code, 0);
-    assert.match(har.stderr, /slicc: refused:/);
+    assert.match(har.stderr, new RegExp(`Unknown tab "${srcdocChild.targetId}"`));
     assert.doesNotMatch(har.stdout + har.stderr, /srcdoc-secret|cross-secret|foreign\.test/);
   } finally {
     await settle(raw?.close?.());

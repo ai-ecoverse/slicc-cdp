@@ -42,7 +42,6 @@ test('cross-frame reads fail closed for protected or unverified frame trees', as
     [{ ...child(), childFrames: [child('about:srcdoc', 'https://protected.test')] }],
     [child('', 'https://example.test')],
     [child('https://example.test/child', '')],
-    [child('https://example.test/child', 'null')],
     [{ frame: { id: 'UNKNOWN' } }],
     [{ frame: { url: 'https://example.test/child', securityOrigin: 'https://example.test' } }],
     [{ ...child(), childFrames: {} }],
@@ -104,7 +103,12 @@ test('verified ordinary frame trees remain readable', async () => {
   deep.frame.id = 'DEEP';
   deep.frame.parentId = 'CHILD';
   deep.frame.loaderId = 'LDEEP';
-  for (const childFrames of [[], [child()], [{ ...child(), childFrames: [deep] }]]) {
+  for (const childFrames of [
+    [],
+    [child()],
+    [child('https://example.test/child', 'null')],
+    [{ ...child(), childFrames: [deep] }],
+  ]) {
     await fixture({ childFrames }, async (client, sessionId, calls) => {
       for (const [method, params] of reads) {
         const before = calls.length;

@@ -69,17 +69,14 @@ fn a_listed_origin_latch_holds_after_a_later_navigation() {
 #[test]
 fn a_listed_origin_page_is_not_a_closable_tab_and_its_verdict_is_kept() {
     for url in LISTED_PATHS {
-        let (mut cdp, _, info, _) = listed_probe(url);
+        let (mut cdp, _, _, _) = listed_probe(url);
         assert_eq!(cdp.closable_tab("T"), Some(false), "{url}");
-        let info = info.borrow().clone();
-        assert!(cdp.targets.verdicts(&info, &cdp.guard).kept, "{url}");
         assert!(super::kept_document(&cdp.guard, url), "{url}");
     }
     for url in ["https://seven.sliccy.ai/", "https://www.sliccy.ai/", "https://example.test/"] {
-        let (mut cdp, _, info, _) = listed_probe(url);
+        let (mut cdp, _, _, _) = listed_probe(url);
         assert_eq!(cdp.closable_tab("T"), Some(true), "{url}");
-        let info = info.borrow().clone();
-        assert!(!cdp.targets.verdicts(&info, &cdp.guard).kept, "{url}");
+        assert!(!super::kept_document(&cdp.guard, url), "{url}");
     }
 }
 

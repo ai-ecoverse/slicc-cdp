@@ -292,7 +292,7 @@ fn a_protected_tab_can_be_closed_but_not_reached() {
 fn a_protected_tab_found_only_by_id_can_be_closed() {
     let (mut cdp, sent) = tabs_client();
     cdp.protect_target("P");
-    assert!(!cdp.targets.contains_key("P"));
+    assert!(!cdp.targets.get("P").is_some());
     assert_eq!(cdp.call("Target.closeTarget", json!({"targetId":"P"}), None).unwrap(), json!({"success":true}));
     assert!(forwarded(&sent, "Target.closeTarget", "P"));
     assert!(cdp.call("Target.attachToTarget", json!({"targetId":"P","flatten":true}), None).unwrap_err().starts_with("slicc: refused:"));
@@ -774,16 +774,16 @@ fn a_kept_protected_document_followed_by_a_blank_without_own_proof_or_opener_kee
 }
 
 #[test]
-fn a_blank_after_a_kept_protected_document_inherits_that_previous_document() {
+fn a_blank_after_a_kept_protected_document_is_judged_by_its_own_origin_while_close_stays_kept() {
     let url = "https://vault.sliccy.ai/app?k=SECRET";
-    let (mut cdp, _, info, frame) = close_probe(url);
+    let (mut cdp, sent, info, frame) = close_probe(url);
     cdp.session_targets.insert("S".into(), "T".into());
     cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"F","url":url,"securityOrigin":origin_of(url),"loaderId":"L0"}}}));
     cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"F","url":"about:blank","securityOrigin":"://","loaderId":"L1"}}}));
     *info.borrow_mut() = json!({"targetId":"T","type":"page","url":"about:blank","title":""});
     *frame.borrow_mut() = json!({"id":"F","url":"about:blank","securityOrigin":"://","loaderId":"L1"});
-    assert!(cdp.protected_targets.contains("T"));
-    assert!(cdp.target_protected("T", false).unwrap());
+    assert!(!cdp.target_protected("T", false).unwrap());
+    refuse_close(&mut cdp, &sent, "blank after a kept protected document");
 }
 
 #[test]

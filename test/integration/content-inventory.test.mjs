@@ -8,8 +8,14 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const literals = (text) =>
   [...text.matchAll(/"([A-Z][A-Za-z0-9]*\.[a-zA-Z][a-zA-Z0-9]*)"/g)].map((match) => match[1]);
 const events = new Set([
+  'Accessibility.nodesUpdated',
   'Audits.issueAdded',
   'CSS.styleSheetAdded',
+  'CSS.styleSheetChanged',
+  'CSS.styleSheetRemoved',
+  'DOM.attributeModified',
+  'DOM.childNodeInserted',
+  'DOM.childNodeRemoved',
   'DOM.documentUpdated',
   'DOMStorage.domStorageItemAdded',
   'DOMStorage.domStorageItemUpdated',
@@ -32,6 +38,10 @@ const events = new Set([
   'Network.responseReceivedExtraInfo',
   'Network.webSocketCreated',
   'Network.webSocketWillSendHandshakeRequest',
+  'Page.documentOpened',
+  'Page.domContentEventFired',
+  'Page.downloadWillBegin',
+  'Page.fileChooserOpened',
   'Page.frameAttached',
   'Page.frameDetached',
   'Page.frameNavigated',
@@ -135,6 +145,116 @@ test('every Rust CLI and client method has an explicit content policy', async ()
   ]) {
     assert.ok(events.has(event), event);
     assert.ok(!classified.has(event), event);
+  }
+  const scripted = {
+    'fetch.rs': {
+      sent: ['Target.getTargetInfo', 'Target.attachToTarget', 'Page.getFrameTree', 'Fetch.enable'],
+      events: ['Fetch.requestPaused'],
+    },
+    'frame_listing.rs': { sent: ['Target.getTargets', 'Page.getFrameTree'], events: [] },
+    'notice_session_test.rs': {
+      sent: [
+        'Target.getTargetInfo',
+        'Target.attachToTarget',
+        'Page.getFrameTree',
+        'Target.detachFromTarget',
+      ],
+      events: [
+        'Target.targetCreated',
+        'Target.targetInfoChanged',
+        'Target.attachedToTarget',
+        'Target.detachedFromTarget',
+        'Target.targetDestroyed',
+        'Page.frameNavigated',
+      ],
+    },
+    'origin_revision_test.rs': {
+      sent: [
+        'Target.setDiscoverTargets',
+        'Target.getTargets',
+        'Target.getTargetInfo',
+        'Target.attachToTarget',
+        'Target.detachFromTarget',
+        'Page.getFrameTree',
+        'Fetch.disable',
+      ],
+      events: [
+        'Target.targetCreated',
+        'Target.targetInfoChanged',
+        'Target.attachedToTarget',
+        'Target.detachedFromTarget',
+        'Target.targetDestroyed',
+        'Page.frameNavigated',
+      ],
+    },
+    'extension_frame_test.rs': {
+      sent: ['Target.getTargets', 'Target.getTargetInfo', 'Target.attachToTarget'],
+      events: ['Target.targetInfoChanged'],
+    },
+    'iframe_ancestor_test.rs': {
+      sent: [
+        'Target.getTargets',
+        'Target.getTargetInfo',
+        'Target.attachToTarget',
+        'Page.getFrameTree',
+        'Runtime.evaluate',
+      ],
+      events: [
+        'Target.targetCreated',
+        'Target.targetInfoChanged',
+        'Target.attachedToTarget',
+        'Target.detachedFromTarget',
+        'Target.targetDestroyed',
+        'Page.frameNavigated',
+        'Page.loadEventFired',
+      ],
+    },
+    'page_scope_retry_test.rs': {
+      sent: ['Target.attachToTarget', 'Page.enable', 'DOM.getDocument'],
+      events: ['Target.detachedFromTarget'],
+    },
+    'unplaceable_test.rs': {
+      sent: [
+        'Page.getFrameTree',
+        'Page.createIsolatedWorld',
+        'DOM.getDocument',
+        'Runtime.evaluate',
+        'Accessibility.getFullAXTree',
+        'Page.captureScreenshot',
+      ],
+      events: ['Log.entryAdded'],
+    },
+    'nested_oopif_test.rs': {
+      sent: [
+        'Target.setDiscoverTargets',
+        'Target.getTargets',
+        'Target.getTargetInfo',
+        'Target.attachToTarget',
+        'Page.getFrameTree',
+        'Page.navigate',
+        'Page.enable',
+        'Network.enable',
+        'Runtime.enable',
+        'Runtime.evaluate',
+      ],
+      events: ['Target.attachedToTarget', 'Target.targetCreated', 'Target.targetInfoChanged'],
+    },
+    'frame_carrier_test.rs': {
+      sent: ['Page.getFrameTree', 'Page.getResourceTree'],
+      events: ['Page.frameAttached', 'Page.frameNavigated', 'Runtime.executionContextCreated'],
+    },
+  };
+  for (const [file, { sent, events: scriptedEvents }] of Object.entries(scripted)) {
+    const text = await readFile(path.join(root, 'crates/cdp-client/src', file), 'utf8');
+    const found = new Set(literals(text));
+    for (const method of sent) {
+      assert.ok(found.has(method), `${file} scripts ${method}`);
+      assert.ok(classified.has(method), `${file}: ${method} is classified`);
+    }
+    for (const event of scriptedEvents) {
+      assert.ok(found.has(event), `${file} scripts ${event}`);
+      assert.ok(events.has(event) && !classified.has(event), `${file}: ${event} is an event`);
+    }
   }
   assert.ok(used.has('Runtime.evaluate'));
   assert.ok(used.has('Fetch.fulfillRequest'));

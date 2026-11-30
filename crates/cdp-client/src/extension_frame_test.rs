@@ -136,10 +136,8 @@ fn invalid_engine_keeps_extension_exemptions_from_opening_the_page() {
     assert_eq!(cdp.extension_frames["T"], ["EXT"]);
     let listed = cdp.call("Target.getTargets", json!({}), None).unwrap();
     assert!(listed["targetInfos"].as_array().unwrap().iter().any(|t| t["targetId"] == "T"));
-    cdp.page_scope_owners.insert("unbound".into(), "T".into());
     cdp.protect_origins(&["not an origin"]);
     browser.borrow_mut().calls.clear();
-    assert!(!cdp.unbound_protected_iframe_shadows_owner("unbound", &[extension_frame_target()]));
     assert_eq!(cdp.extension_gate("DOM.getDocument", "T").unwrap_err(), "slicc: refused: invalid protection rules");
     assert!(cdp.call("DOM.getDocument", json!({}), Some(&session)).unwrap_err().starts_with("slicc: refused:"));
     assert!(!browser.borrow().calls.iter().any(|c| c["method"] == "DOM.getDocument"));
@@ -272,8 +270,13 @@ fn extension_frame_stays_unattachable_and_redacted() {
     let (mut cdp, session, _) = extension_frame_client(true, false);
     assert!(cdp.call("Target.attachToTarget", json!({"targetId":"EXT","flatten":true}), None).is_err());
     assert!(cdp.call("Target.setAutoAttach", json!({"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}), Some(&session)).is_err());
-    for (method, params) in [("Target.getTargets", json!({})), ("Target.getTargetInfo", json!({"targetId":"EXT"}))] {
-        let result = cdp.call(method, params, None).unwrap().to_string();
-        assert!(!result.contains("private") && !result.contains("frame.html"), "{result}");
-    }
+    let list = cdp.call("Target.getTargets", json!({}), None).unwrap();
+    let listed = list["targetInfos"].as_array().unwrap().iter().find(|info| info["targetId"] == "EXT").unwrap();
+    let detail = cdp.call("Target.getTargetInfo", json!({"targetId":"EXT"}), None).unwrap();
+    assert_eq!(listed, &detail["targetInfo"]);
+    cdp.absorb(json!({"method":"Target.targetInfoChanged","params":{"targetInfo":extension_frame_target()}}));
+    let notice = cdp.events().last().unwrap();
+    assert_eq!(notice["method"], "Target.targetInfoChanged");
+    assert_eq!(&notice["params"]["targetInfo"], listed);
+    assert!(!listed.to_string().contains("private") && !listed.to_string().contains("frame.html"));
 }

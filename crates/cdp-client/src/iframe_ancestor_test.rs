@@ -144,7 +144,7 @@ fn fixture_with(case: Case, child_origin: Option<&str>) -> Cdp {
         json!({ "frameTree": { "frame": { "id": "PARENT", "url": case.parent_url, "securityOrigin": origin, "loaderId": "P" } } })
     };
     trees.insert("PARENT".into(), parent_tree);
-    trees.insert("CHILD".into(), json!({ "frameTree": { "frame": { "id": "CHILD", "parentId": case.parent_frame, "url": case.child_url, "securityOrigin": child_origin.unwrap_or(if case.child_url.starts_with("about:") { "://" } else { "https://ordinary.test" }), "loaderId": "C" } } }));
+    trees.insert("CHILD".into(), json!({ "frameTree": { "frame": { "id": "CHILD", "parentId": case.parent_frame, "url": case.child_url, "securityOrigin": child_origin.unwrap_or(if case.child_url.starts_with("about:") { origin } else { "https://ordinary.test" }), "loaderId": "C" } } }));
     trees.insert("ORDINARY".into(), json!({ "frameTree": { "frame": { "id": "ORDINARY", "url": "https://ordinary.test/", "securityOrigin": "https://ordinary.test", "loaderId": "O" } } }));
     trees.insert("ORDINARY-CHILD".into(), json!({ "frameTree": { "frame": { "id": "ORDINARY-CHILD", "parentId": "ORDINARY", "url": "https://foreign.test/cross", "securityOrigin": "https://foreign.test", "loaderId": "F" } } }));
     let browser = Rc::new(RefCell::new(AncestorBrowser {
@@ -269,8 +269,9 @@ fn protected_parent_iframe_children_are_delivered_in_discovery_events() {
             let delivered = events[before..].iter().any(|event| {
                 event["method"] == method && event.pointer("/params/targetInfo/targetId") == Some(&json!("CHILD"))
             });
+            let leaked = events[before..].iter().any(|event| event.pointer("/params/targetInfo/url") == Some(&json!(case.child_url)));
             if case.child_url.starts_with("about:") {
-                assert!(!delivered, "{} still delivered {} for {}", case.name, method, case.child_url);
+                assert!(!leaked && !delivered, "{} must hide {} for {}", case.name, method, case.child_url);
             } else {
                 assert!(delivered, "{} dropped {} for {}", case.name, method, case.child_url);
             }
@@ -1172,16 +1173,20 @@ fn opener_frame_only_worker_stays_when_frame_turns_protected() {
 }
 
 #[test]
-fn get_target_info_answers_an_own_origin_iframe_and_refuses_a_srcdoc_of_a_protected_parent() {
+fn get_target_info_answers_an_ordinary_iframe_and_refuses_a_srcdoc_reporting_a_protected_origin() {
     for case in cases() {
         let mut cdp = fixture(case);
         let listed = cdp.call("Target.getTargets", json!({}), None).unwrap();
-        let shown = listed["targetInfos"].as_array().unwrap().iter().any(|info| info["targetId"] == "CHILD");
+        let shown = listed["targetInfos"].as_array().unwrap().iter().find(|info| info["targetId"] == "CHILD").cloned();
         let info = cdp.call("Target.getTargetInfo", json!({"targetId":"CHILD"}), None);
         if case.child_url == "about:srcdoc" {
-            assert!(!shown, "{}", case.name);
-            assert!(info.as_ref().is_err_and(|err| err.starts_with("slicc: refused:")), "{} info must refuse: {info:?}", case.name);
+            assert!(shown.is_none(), "{} is hidden", case.name);
+            assert!(info.is_err(), "{} info is refused: {info:?}", case.name);
+            assert!(cdp.is_protected_target("CHILD"), "{} is protected by its own reported origin", case.name);
+            let attach = cdp.call("Target.attachToTarget", json!({"targetId":"CHILD","flatten":true}), None);
+            assert!(attach.as_ref().is_err_and(|err| err.starts_with("slicc: refused:")), "{}: {attach:?}", case.name);
         } else {
+            let shown = shown.is_some();
             assert!(shown, "{}", case.name);
             assert!(info.as_ref().is_ok_and(|info| info["targetInfo"]["url"] == case.child_url), "{} info is answered: {info:?}", case.name);
         }
@@ -1984,8 +1989,8 @@ fn extension_iframe_does_not_shadow_ordinary_page_scope_owner() {
     browser.borrow_mut().infos = vec![page.clone(), ext.clone(), nested.clone()];
     let info = cdp.call("Target.getTargetInfo", json!({"targetId":"NESTED-EXT"}), None);
     assert!(info.is_ok(), "extension nested getTargetInfo must not refuse as unresolved: {info:?}");
-    let listed = info.unwrap();
-    assert_eq!(listed["targetInfo"]["targetId"], "NESTED-EXT");
+    assert_eq!(info.unwrap()["targetInfo"]["targetId"], "NESTED-EXT");
+    assert_eq!(cdp.page_scope_owner("EXT-FRAME").as_deref(), Some("PAGE"));
 }
 
 #[test]
@@ -2017,25 +2022,25 @@ fn har_release_worker_detach_is_not_ok_while_chrome_holds_session() {
 }
 
 #[test]
-fn iframe_blank_soft_attach_refuses_when_reported_url_is_not_blank() {
-    let page = json!({"targetId":"PAGE","type":"page","url":"https://ordinary.test/","browserContextId":"CTX"});
-    let child = json!({"targetId":"IF","type":"iframe","url":"https://foreign.test/reported","parentFrameId":"FRAME","browserContextId":"CTX"});
-    let (mut cdp, browser, _) = logging_browser(vec![page.clone(), child.clone()]);
-    browser.borrow_mut().trees.insert("PAGE".into(), json!({
-        "frameTree":{"frame":{"id":"FRAME","url":"https://ordinary.test/","securityOrigin":"https://ordinary.test","loaderId":"L"}}
-    }));
-    let page_attach = cdp.call("Target.attachToTarget", json!({"targetId":"PAGE","flatten":true}), None).unwrap();
-    let page_session = page_attach["sessionId"].as_str().unwrap().to_string();
-    let _ = cdp.call("Page.getFrameTree", json!({}), Some(&page_session));
-    cdp.page_scope_owners.insert("FRAME".into(), "PAGE".into());
-    browser.borrow_mut().trees.insert("IF".into(), json!({
-        "frameTree":{"frame":{"id":"IF","parentId":"FRAME","url":"about:blank","securityOrigin":"://","loaderId":"LB"}}
-    }));
-    let attach = cdp.call("Target.attachToTarget", json!({"targetId":"IF","flatten":true}), None);
-    assert!(
-        attach.as_ref().is_err_and(|message| message.starts_with("slicc: refused:")),
-        "blank iframe soft-read must require a matching blank reported url (mutation would admit): {attach:?}"
-    );
+fn an_opaque_blank_iframe_is_judged_by_its_reported_url_and_own_origin_only() {
+    for (reported, refused) in [("https://foreign.test/reported", false), ("https://seven.sliccy.ai/os/", true), ("https://vault.sliccy.ai/app/", true)] {
+        let page = json!({"targetId":"PAGE","type":"page","url":"https://ordinary.test/","browserContextId":"CTX"});
+        let child = json!({"targetId":"IF","type":"iframe","url":reported,"parentFrameId":"FRAME","browserContextId":"CTX"});
+        let (mut cdp, browser, _) = logging_browser(vec![page.clone(), child.clone()]);
+        browser.borrow_mut().trees.insert("PAGE".into(), json!({
+            "frameTree":{"frame":{"id":"FRAME","url":"https://ordinary.test/","securityOrigin":"https://ordinary.test","loaderId":"L"}}
+        }));
+        let page_attach = cdp.call("Target.attachToTarget", json!({"targetId":"PAGE","flatten":true}), None).unwrap();
+        let page_session = page_attach["sessionId"].as_str().unwrap().to_string();
+        let _ = cdp.call("Page.getFrameTree", json!({}), Some(&page_session));
+        cdp.page_scope_owners.insert("FRAME".into(), "PAGE".into());
+        browser.borrow_mut().trees.insert("IF".into(), json!({
+            "frameTree":{"frame":{"id":"IF","parentId":"FRAME","url":"about:blank","securityOrigin":"://","loaderId":"LB"}}
+        }));
+        let attach = cdp.call("Target.attachToTarget", json!({"targetId":"IF","flatten":true}), None);
+        assert_eq!(attach.as_ref().is_err_and(|message| message.starts_with("slicc: refused:")), refused, "{reported}: {attach:?}");
+        assert_eq!(attach.is_ok(), !refused, "{reported}");
+    }
 }
 
 fn own_listed_info(cdp: &mut Cdp, target: &str) -> Option<Value> {
@@ -2048,16 +2053,13 @@ fn own_protected_iframe_under_an_ordinary_page(url: &str) {
     let frame = json!({"targetId":"OWN","type":"iframe","url":url,"title":"OWNTITLE","parentFrameId":"PAGE","browserContextId":"CTX"});
     let (mut cdp, _, sent) = logging_browser(vec![page.clone(), frame.clone()]);
     cdp.targets.insert("PAGE".into(), page);
-    let shown = own_listed_info(&mut cdp, "OWN").expect("an own-protected target is listed redacted before any attach").to_string();
-    assert!(!shown.contains("OWNTITLE") && !shown.contains(url), "{url}: {shown}");
-    let info = cdp.call("Target.getTargetInfo", json!({"targetId":"OWN"}), None).expect("getTargetInfo answers redacted").to_string();
-    assert!(!info.contains("OWNTITLE") && !info.contains(url), "{url}: {info}");
+    assert!(own_listed_info(&mut cdp, "OWN").is_none());
+    assert!(cdp.call("Target.getTargetInfo", json!({"targetId":"OWN"}), None).is_err());
     let attach = cdp.call("Target.attachToTarget", json!({"targetId":"OWN","flatten":true}), None);
     assert!(attach.as_ref().is_err_and(|err| err.starts_with("slicc: refused")), "{url}: {attach:?}");
     assert!(cdp.is_protected_target("OWN"), "{url} latches by its own url");
     assert!(!sent.borrow().iter().any(|command| command["method"] == "Target.attachToTarget" && command["params"]["targetId"] == "OWN"), "{url}: attach is not sent");
-    let shown = own_listed_info(&mut cdp, "OWN").expect("still listed redacted after the refusal").to_string();
-    assert!(!shown.contains("OWNTITLE") && !shown.contains(url), "{url}: {shown}");
+    assert!(own_listed_info(&mut cdp, "OWN").is_none());
 }
 
 #[test]
@@ -2142,24 +2144,57 @@ fn dedicated_and_service_workers_of_a_seven_page_are_admitted_by_their_own_url()
 }
 
 #[test]
-fn a_blank_child_follows_its_protected_parent_and_stays_ordinary_under_an_ordinary_one() {
+fn a_blank_child_is_judged_by_its_own_reported_origin_not_by_its_parent() {
     for parent_url in ["https://seven.sliccy.ai/os/", "https://vault.sliccy.ai/app/", "https://ordinary.test/"] {
+        for reported in ["inherited", "://"] {
         let page = json!({"targetId":"PAGE","type":"page","url":parent_url,"browserContextId":"CTX"});
-        let blank = json!({"targetId":"BLANK","type":"iframe","url":"about:blank","title":"","parentFrameId":"PAGE","openerId":"PAGE","browserContextId":"CTX"});
-        let (mut cdp, _, _) = logging_browser(vec![page.clone(), blank.clone()]);
+        let blank = json!({"targetId":"BLANK","type":"iframe","url":"about:blank","title":"BLANKCHILDTITLE","parentFrameId":"PAGE","openerId":"PAGE","browserContextId":"CTX"});
+        let (mut cdp, browser, _) = logging_browser(vec![page.clone(), blank.clone()]);
+        let origin = if reported == "inherited" { url::Url::parse(parent_url).unwrap().origin().ascii_serialization() } else { reported.to_string() };
+        browser.borrow_mut().trees.insert("BLANK".into(), json!({"frameTree":{"frame":{"id":"BLANK","parentId":"PAGE","url":"about:blank","securityOrigin":origin,"loaderId":"LB"}}}));
         cdp.targets.insert("PAGE".into(), page);
+        let before = cdp.events().len();
         cdp.absorb(json!({"method":"Target.targetCreated","params":{"targetInfo":blank}}));
+        let created = serde_json::to_string(&cdp.events()[before..]).unwrap();
         let attach = cdp.call("Target.attachToTarget", json!({"targetId":"BLANK","flatten":true}), None);
-        if parent_url.starts_with("https://ordinary.test") {
+        let parent_url = format!("{parent_url} reporting {origin}");
+        if !cdp.guard.url(&origin) {
             assert!(own_listed_info(&mut cdp, "BLANK").is_some(), "{parent_url}");
             let session = attach.as_ref().ok().and_then(|value| value["sessionId"].as_str()).unwrap_or("").to_string();
             assert!(!session.is_empty(), "{parent_url}: {attach:?}");
             assert!(!cdp.blocked.contains(&session), "{parent_url}");
             assert!(!cdp.is_protected_target("BLANK"), "{parent_url}");
         } else {
+            assert!(!created.contains("BLANKCHILDTITLE"), "{parent_url}: {created}");
             assert!(attach.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")), "{parent_url}: {attach:?}");
-            assert!(cdp.target_protected("BLANK", false).unwrap(), "{parent_url}: a blank child inherits its protected parent");
+            assert!(cdp.target_protected("BLANK", false).unwrap(), "{parent_url}: a blank child reporting a protected origin is protected");
         }
+        }
+    }
+}
+
+#[test]
+fn an_inheriting_child_reporting_a_protected_origin_is_protected_by_that_origin_alone_under_any_parent() {
+    for parent in ["https://ordinary.test/", "https://seven.sliccy.ai/os/"] {
+    for url in ["about:srcdoc", "about:blank"] {
+        for origin in ["https://seven.sliccy.ai", "https://vault.sliccy.ai"] {
+            let page = json!({"targetId":"PAGE","type":"page","url":parent,"browserContextId":"CTX"});
+            let child = json!({"targetId":"KID","type":"iframe","url":url,"title":"KIDTITLE","parentFrameId":"PAGE","browserContextId":"CTX"});
+            let (mut cdp, browser, _) = logging_browser(vec![page.clone(), child.clone()]);
+            browser.borrow_mut().trees.insert("KID".into(), json!({"frameTree":{"frame":{"id":"KID","parentId":"PAGE","url":url,"securityOrigin":origin,"loaderId":"LK"}}}));
+            cdp.targets.insert("PAGE".into(), page);
+            let before = cdp.events().len();
+            cdp.absorb(json!({"method":"Target.targetCreated","params":{"targetInfo":child}}));
+            let created = serde_json::to_string(&cdp.events()[before..]).unwrap();
+            assert!(!created.contains("KIDTITLE"), "{url} {origin}: {created}");
+            let listed = cdp.call("Target.getTargets", json!({}), None).unwrap().to_string();
+            assert!(!listed.contains("KIDTITLE"), "{url} {origin}: {listed}");
+            let attach = cdp.call("Target.attachToTarget", json!({"targetId":"KID","flatten":true}), None);
+            assert!(attach.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")), "{url} {origin}: {attach:?}");
+            assert!(cdp.is_protected_target("KID"), "{url} {origin}");
+            assert_eq!(cdp.is_protected_target("PAGE"), parent.contains("seven"), "{url} {origin}: the page is judged by its own url");
+        }
+    }
     }
 }
 
@@ -2189,13 +2224,19 @@ fn a_blank_document_whose_own_live_origin_is_seven_or_vault_is_protected_at_targ
         for origin in ["https://seven.sliccy.ai", "https://vault.sliccy.ai"] {
             let (mut cdp, sent) = blank_with_live_origin(kind, origin);
             assert!(cdp.target_protected("BLANK", false).unwrap(), "{kind} {origin}");
-            let shown = own_listed_info(&mut cdp, "BLANK").expect("listed redacted").to_string();
-            assert!(!shown.contains("BLANKTITLE"), "{kind} {origin}: {shown}");
-            let info = cdp.call("Target.getTargetInfo", json!({"targetId":"BLANK"}), None).expect("redacted info").to_string();
-            assert!(!info.contains("BLANKTITLE"), "{kind} {origin}: {info}");
+            let shown = own_listed_info(&mut cdp, "BLANK");
+            let info = cdp.call("Target.getTargetInfo", json!({"targetId":"BLANK"}), None);
+            if kind == "page" {
+                assert!(!shown.unwrap().to_string().contains("BLANKTITLE"));
+                assert!(!info.unwrap().to_string().contains("BLANKTITLE"));
+            } else { assert!(shown.is_none() && info.is_err()); }
+            let mark = sent.borrow().len();
             let attach = cdp.call("Target.attachToTarget", json!({"targetId":"BLANK","flatten":true}), None);
             assert!(attach.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")), "{kind} {origin}: {attach:?}");
-            assert!(!sent.borrow().iter().any(|command| command["method"] == "Target.attachToTarget" && command["params"]["targetId"] == "BLANK"), "{kind} {origin}");
+            let calls = sent.borrow();
+            let private_reads = calls[mark..].iter().filter(|call| call["method"] == "Page.getFrameTree").count();
+            let attaches = calls[mark..].iter().filter(|call| call["method"] == "Target.attachToTarget" && call["params"]["targetId"] == "BLANK").count();
+            assert_eq!(attaches, private_reads, "every attach is a fresh private check: {kind} {origin}");
             assert!(cdp.is_protected_target("BLANK"), "{kind} {origin}");
         }
     }
@@ -2215,45 +2256,47 @@ fn a_blank_popup_whose_own_live_origin_is_ordinary_or_unknown_stays_ordinary() {
         }
     }
     let (mut cdp, _, _) = logging_browser(vec![json!({"targetId":"BLANK","type":"page","url":"about:blank","title":"BLANKTITLE","openerId":"SEVEN","browserContextId":"CTX"})]);
-    assert!(cdp.target_protected("BLANK", false).unwrap(), "an unresolved opener still protects a blank popup");
+    assert!(!cdp.target_protected("BLANK", false).unwrap(), "an unresolved opener no longer protects a blank popup whose own origin is not protected");
 }
 
 #[test]
-fn a_sandboxed_srcdoc_iframe_under_a_protected_parent_stays_protected_and_refuses_content_on_its_session() {
+fn a_sandboxed_srcdoc_iframe_under_a_protected_parent_is_ordinary_listed_and_attachable() {
     for case in cases().into_iter().filter(|case| case.child_url == "about:srcdoc") {
         let mut cdp = fixture_with(case, Some("null"));
-        assert!(cdp.target_protected("CHILD", false).unwrap(), "{}", case.name);
-        let child = json!({ "targetId": "CHILD", "type": "iframe", "url": case.child_url, "parentFrameId": case.parent_frame, "browserContextId": "CTX" });
-        cdp.absorb(json!({ "method": "Target.attachedToTarget", "params": { "sessionId": "AUTO-CHILD", "targetInfo": child, "waitingForDebugger": false } }));
-        cdp.absorb(json!({ "method": "Page.frameNavigated", "sessionId": "AUTO-CHILD", "params": { "frame": { "id": "CHILD", "parentId": case.parent_frame, "url": case.child_url, "securityOrigin": "null", "loaderId": "C" } } }));
+        assert!(!cdp.target_protected("CHILD", false).unwrap(), "{}", case.name);
+        let listed = own_listed_info(&mut cdp, "CHILD").unwrap_or_else(|| panic!("{} is listed", case.name));
+        assert_eq!(listed["url"], json!(case.child_url), "{}", case.name);
+        let attach = cdp.call("Target.attachToTarget", json!({"targetId":"CHILD","flatten":true}), None);
+        let session = attach.as_ref().unwrap_or_else(|error| panic!("{}: {error}", case.name))["sessionId"].as_str().unwrap().to_string();
+        assert!(!cdp.session_blocked(&session) && !cdp.is_protected_target("CHILD"), "{}", case.name);
         for (method, params) in [
-            ("Runtime.evaluate", json!({ "expression": "document.documentElement.outerHTML", "returnByValue": true })),
-            ("Page.addScriptToEvaluateOnNewDocument", json!({ "source": "window.__pwned=1" })),
-            ("DOM.getDocument", json!({})),
+            ("Network.enable", json!({})),
+            ("Fetch.enable", json!({ "patterns": [{ "urlPattern": "*" }] })),
         ] {
-            let result = cdp.call(method, params, Some("AUTO-CHILD"));
-            assert!(result.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")), "{} {method}: {result:?}", case.name);
+            let result = cdp.call(method, params, Some(&session));
+            assert!(result.is_ok(), "{} {method}: {result:?}", case.name);
         }
+        assert!(!cdp.is_protected_target("CHILD") && !cdp.session_blocked(&session), "{}", case.name);
     }
 }
 
 #[test]
-fn an_opener_protects_only_the_documents_that_inherit_its_origin() {
+fn an_opener_protects_only_the_documents_whose_reported_origin_is_its_own() {
     for opener_url in ["https://seven.sliccy.ai/os/", "https://vault.sliccy.ai/app/"] {
         let opener = json!({"targetId":"OPENER","type":"page","url":opener_url,"browserContextId":"CTX"});
         let blank = json!({"targetId":"BLANKPOP","type":"page","url":"about:blank","title":"BLANKTITLE","openerId":"OPENER","browserContextId":"CTX"});
         let data = json!({"targetId":"DATAWORKER","type":"worker","url":"data:text/javascript,1","openerId":"OPENER","browserContextId":"CTX"});
         let own = json!({"targetId":"OWNPOP","type":"page","url":"https://ordinary.test/popup","openerId":"OPENER","browserContextId":"CTX"});
         let worker = json!({"targetId":"OWNWORKER","type":"worker","url":"https://ordinary.test/worker.js","openerId":"OPENER","browserContextId":"CTX"});
-        let (mut cdp, _, _) = logging_browser(vec![opener.clone(), blank, data, own, worker]);
+        let (mut cdp, browser, _) = logging_browser(vec![opener.clone(), blank, data, own, worker]);
+        let origin = url::Url::parse(opener_url).unwrap().origin().ascii_serialization();
+        browser.borrow_mut().trees.insert("BLANKPOP".into(), json!({"frameTree":{"frame":{"id":"BLANKPOP","url":"about:blank","securityOrigin":origin,"loaderId":"LB"}}}));
         cdp.targets.insert("OPENER".into(), opener);
         cdp.protect_target("OPENER");
-        for id in ["BLANKPOP", "DATAWORKER"] {
-            let attach = cdp.call("Target.attachToTarget", json!({"targetId":id,"flatten":true}), None);
-            assert!(attach.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")), "{opener_url} {id}: {attach:?}");
-            assert!(cdp.is_protected_target(id) || cdp.target_protected(id, false).unwrap(), "{opener_url} {id}");
-        }
-        for id in ["OWNPOP", "OWNWORKER"] {
+        let attach = cdp.call("Target.attachToTarget", json!({"targetId":"BLANKPOP","flatten":true}), None);
+        assert!(attach.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")), "{opener_url} BLANKPOP: {attach:?}");
+        assert!(cdp.is_protected_target("BLANKPOP") || cdp.target_protected("BLANKPOP", false).unwrap(), "{opener_url} BLANKPOP");
+        for id in ["DATAWORKER", "OWNPOP", "OWNWORKER"] {
             let attach = cdp.call("Target.attachToTarget", json!({"targetId":id,"flatten":true}), None);
             let session = attach.as_ref().unwrap_or_else(|error| panic!("{opener_url} {id}: {error}"))["sessionId"].as_str().unwrap().to_string();
             assert!(!cdp.session_blocked(&session) && !cdp.is_protected_target(id), "{opener_url} {id}");
@@ -2262,17 +2305,18 @@ fn an_opener_protects_only_the_documents_that_inherit_its_origin() {
 }
 
 #[test]
-fn an_inheriting_iframe_with_an_unresolved_parent_keeps_the_hold() {
+fn an_inheriting_iframe_with_an_unresolved_parent_is_delivered_listed_and_attachable() {
     for url in ["about:blank", "about:srcdoc", "data:text/html,x"] {
-        let child = json!({"targetId":"CHILD","type":"iframe","url":url,"title":"","parentFrameId":"NOWHERE","browserContextId":"CTX"});
+        let child = json!({"targetId":"CHILD","type":"iframe","url":url,"title":"CHILDTITLE","parentFrameId":"NOWHERE","browserContextId":"CTX"});
         let (mut cdp, _, _) = logging_browser(vec![child.clone()]);
         let before = cdp.events().len();
         cdp.absorb(json!({"method":"Target.targetCreated","params":{"targetInfo":child.clone()}}));
-        let delivered = cdp.events()[before..].iter().any(|event| event["method"] == "Target.targetCreated");
-        let listed = own_listed_info(&mut cdp, "CHILD").is_some();
+        let delivered = cdp.events()[before..].iter().any(|event| event["method"] == "Target.targetCreated" && event["params"]["targetInfo"]["title"] == "CHILDTITLE");
+        let listed = own_listed_info(&mut cdp, "CHILD").is_some_and(|info| info["title"] == "CHILDTITLE");
         let attach = cdp.call("Target.attachToTarget", json!({"targetId":"CHILD","flatten":true}), None);
-        assert!(!delivered && !listed, "{url} delivered={delivered} listed={listed}");
-        assert!(attach.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")), "{url}: {attach:?}");
+        assert!(delivered && listed, "{url} delivered={delivered} listed={listed}");
+        let session = attach.as_ref().unwrap_or_else(|error| panic!("{url}: {error}"))["sessionId"].as_str().unwrap().to_string();
+        assert!(!cdp.session_blocked(&session) && !cdp.is_protected_target("CHILD"), "{url}");
     }
 }
 
@@ -2281,7 +2325,9 @@ fn a_fresh_client_never_shows_the_title_of_a_blank_popup_opened_by_a_protected_p
     for opener_url in ["https://seven.sliccy.ai/os/", "https://vault.sliccy.ai/app/"] {
         let opener = json!({"targetId":"OPENER","type":"page","url":opener_url,"title":"opener","browserContextId":"CTX"});
         let popup = json!({"targetId":"POPUP","type":"page","url":"about:blank","title":"PRIVATE_POPUP_TITLE_1016","openerId":"OPENER","browserContextId":"CTX"});
-        let (mut cdp, _, _) = logging_browser(vec![opener.clone(), popup.clone()]);
+        let (mut cdp, browser, _) = logging_browser(vec![opener.clone(), popup.clone()]);
+        let origin = url::Url::parse(opener_url).unwrap().origin().ascii_serialization();
+        browser.borrow_mut().trees.insert("POPUP".into(), json!({"frameTree":{"frame":{"id":"POPUP","url":"about:blank","securityOrigin":origin,"loaderId":"LP"}}}));
         let listed = cdp.call("Target.getTargets", json!({}), None).unwrap().to_string();
         assert!(!listed.contains("PRIVATE_POPUP_TITLE_1016"), "{opener_url} listing: {listed}");
         let info = cdp.call("Target.getTargetInfo", json!({"targetId":"POPUP"}), None);
@@ -2294,5 +2340,376 @@ fn a_fresh_client_never_shows_the_title_of_a_blank_popup_opened_by_a_protected_p
         let attach = cdp.call("Target.attachToTarget", json!({"targetId":"POPUP","flatten":true}), None);
         assert!(attach.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")), "{opener_url}: {attach:?}");
         assert!(cdp.target_protected("POPUP", false).unwrap(), "{opener_url}");
+    }
+}
+
+#[test]
+fn a_blank_popup_of_a_protected_page_is_ordinary_when_the_origin_probe_cannot_answer() {
+    let opener = json!({"targetId":"OPENER","type":"page","url":"https://seven.sliccy.ai/os/","title":"opener","browserContextId":"CTX"});
+    let popup = json!({"targetId":"POPUP","type":"page","url":"about:blank","title":"POPUPTITLE","openerId":"OPENER","browserContextId":"CTX"});
+    let (mut cdp, browser, sent) = logging_browser(vec![opener, popup]);
+    browser.borrow_mut().trees.insert("POPUP".into(), json!({}));
+    let listed = cdp.call("Target.getTargets", json!({}), None).unwrap().to_string();
+    assert!(sent.borrow().iter().any(|call| call["method"] == "Page.getFrameTree" && call["sessionId"].as_str().is_some_and(|session| session.ends_with("-POPUP"))), "the popup's own origin is probed");
+    assert!(listed.contains("POPUPTITLE"), "an unanswered probe leaves the popup ordinary: {listed}");
+    assert!(!cdp.target_protected("POPUP", false).unwrap());
+    let attach = cdp.call("Target.attachToTarget", json!({"targetId":"POPUP","flatten":true}), None);
+    assert!(attach.is_ok() || attach.as_ref().is_err_and(|error| error == crate::cdp::UNVERIFIED), "{attach:?}");
+    assert!(!cdp.is_protected_target("POPUP"), "an unreadable popup is not latched protected");
+}
+
+#[test]
+fn a_blank_popup_probe_binds_its_proven_root_to_the_target_and_retries_after_a_failed_read() {
+    for opener_url in ["https://seven.sliccy.ai/os/", "https://vault.sliccy.ai/app/"] {
+        let origin = url::Url::parse(opener_url).unwrap().origin().ascii_serialization();
+        let popup = json!({"targetId":"POPUP","type":"page","url":"about:blank","title":"PRIVATE_ROOT_TITLE_1020","browserContextId":"CTX"});
+        let (mut cdp, browser, _) = logging_browser(vec![popup.clone()]);
+        browser.borrow_mut().trees.insert("POPUP".into(), json!({"frameTree":{"frame":{"id":"ROOTFRAME","url":"about:blank","securityOrigin":origin,"loaderId":"LP"}}}));
+        let listed = cdp.call("Target.getTargets", json!({}), None).unwrap().to_string();
+        assert!(!listed.contains("PRIVATE_ROOT_TITLE_1020"), "{opener_url} root id differs: {listed}");
+        assert!(cdp.target_protected("POPUP", false).unwrap(), "{opener_url}");
+
+        let (mut cdp, browser, _) = logging_browser(vec![popup.clone()]);
+        browser.borrow_mut().trees.insert("POPUP".into(), json!({}));
+        let first = cdp.call("Target.getTargets", json!({}), None).unwrap().to_string();
+        assert!(first.contains("PRIVATE_ROOT_TITLE_1020"), "{opener_url} an unreadable popup is ordinary: {first}");
+        browser.borrow_mut().trees.insert("POPUP".into(), json!({"frameTree":{"frame":{"id":"POPUP","url":"about:blank","securityOrigin":origin,"loaderId":"LP"}}}));
+        let before = cdp.events().len();
+        cdp.absorb(json!({"method":"Target.targetInfoChanged","params":{"targetInfo":popup.clone()}}));
+        let events = serde_json::to_string(&cdp.events()[before..]).unwrap();
+        let listed = cdp.call("Target.getTargets", json!({}), None).unwrap().to_string();
+        assert!(!events.contains("PRIVATE_ROOT_TITLE_1020") && !listed.contains("PRIVATE_ROOT_TITLE_1020"), "{opener_url} a failed probe is retried: {events} {listed}");
+    }
+}
+
+#[test]
+fn g2_probe_binds_its_root_without_a_loader() {
+    let info = json!({"targetId":"P","type":"page","url":"about:blank"});
+    let (mut cdp, browser, _) = logging_browser(vec![info.clone()]);
+    for (loader, origin, expected) in [("L1", "https://ordinary.test", false), ("", "https://vault.sliccy.ai", true), ("L2", "https://ordinary.test", false)] {
+        browser.borrow_mut().trees.insert("P".into(), json!({"frameTree":{"frame":{"id":"F","url":"about:blank","loaderId":loader,"securityOrigin":origin}}}));
+        cdp.probe_origin(&info);
+        assert_eq!(cdp.info_protected(&info), expected);
+    }
+}
+
+#[test]
+fn g2r6_ordinary_lifecycle_delivery_needs_no_page_read() {
+    let info = json!({"targetId":"P","type":"page","url":"https://ordinary.test/"});
+    let (mut cdp, _, sent) = logging_browser(vec![info.clone()]);
+    cdp.targets.insert("P".into(), info);
+    cdp.session_targets.insert("S".into(), "P".into());
+    cdp.absorb(json!({"sessionId":"S","method":"Page.loadEventFired","params":{"timestamp":1.0}}));
+    assert!(cdp.events().iter().any(|event| event["method"] == "Page.loadEventFired"));
+    assert!(sent.borrow().is_empty());
+}
+
+#[test]
+fn g2r5_unanswered_origin_read_retains_positive() {
+    let info = json!({"targetId":"P","type":"page","url":"about:blank"});
+    let (mut cdp, browser, _) = logging_browser(vec![info.clone()]);
+    browser.borrow_mut().trees.insert("P".into(), json!({"frameTree":{"frame":{"id":"ROOT","url":"about:blank","securityOrigin":"https://vault.sliccy.ai"}}}));
+    cdp.probe_origin(&info);
+    assert!(cdp.info_protected(&info));
+    browser.borrow_mut().trees.insert("P".into(), json!({}));
+    cdp.absorb(json!({"method":"Target.targetInfoChanged","params":{"targetInfo":info}}));
+    assert!(cdp.info_protected(&info));
+    let observed = &cdp.probed_roots["P"];
+    assert_eq!(observed.frame, "ROOT");
+    assert_eq!(observed.origin, "https://vault.sliccy.ai");
+    assert!(!cdp.info_protected(&json!({"targetId":"OTHER","type":"page","url":"https://ordinary.test"})));
+}
+
+#[test]
+fn a_failed_target_info_refresh_retains_the_own_root_verdict() {
+    let info = json!({"targetId":"P","type":"page","url":"about:blank"});
+    let (mut cdp, browser, _) = logging_browser(vec![info.clone()]);
+    browser.borrow_mut().trees.insert("P".into(), json!({"frameTree":{"frame":{"id":"ROOT","url":"about:blank","securityOrigin":"https://vault.sliccy.ai","loaderId":"L"}}}));
+    cdp.probe_origin(&info);
+    browser.borrow_mut().infos.clear();
+    assert!(cdp.target_protected("P", true).unwrap());
+}
+
+#[test]
+fn direct_judgment_and_discovery_share_a_recorded_own_frame_origin() {
+    let info = json!({"targetId":"CHILD","type":"iframe","url":"https://ordinary.test/child"});
+    let (mut cdp, _, _) = logging_browser(vec![info.clone()]);
+    cdp.targets.insert("CHILD".into(), info.clone());
+    cdp.note_iframe_own_frame("CHILD", "ROOT");
+    cdp.record_tree_frame("ROOT", "https://ordinary.test/child", "https://vault.sliccy.ai");
+    cdp.record_tree_frame("ROOT", "https://ordinary.test/child", "");
+    assert!(cdp.info_protected(&info));
+    cdp.record_tree_frame("ROOT", "https://ordinary.test/next", "https://ordinary.test");
+    assert!(!cdp.target_protected("CHILD", true).unwrap());
+    cdp.record_tree_frame("ROOT", "https://ordinary.test/child", "https://vault.sliccy.ai");
+    assert!(cdp.target_protected("CHILD", true).unwrap());
+}
+
+#[test]
+fn g2r5_probed_origin_requires_fresh_close_evidence() {
+    let info = json!({"targetId":"P","type":"page","url":"about:blank"});
+    let (mut cdp, browser, _) = logging_browser(vec![info.clone()]);
+    browser.borrow_mut().trees.insert("P".into(), json!({"frameTree":{"frame":{"id":"ROOT","url":"about:blank","securityOrigin":"https://vault.sliccy.ai"}}}));
+    cdp.probe_origin(&info);
+    browser.borrow_mut().trees.insert("P".into(), json!({}));
+    assert_ne!(cdp.closable_tab("P"), Some(true));
+}
+
+#[test]
+fn a_parent_edge_only_refuses_classification_when_it_forms_a_cycle() {
+    let (mut cdp, _, _) = logging_browser(Vec::new());
+    let child = json!({"type":"iframe","targetId":"C","parentFrameId":"P","url":"https://ordinary.test/"});
+    assert!(!cdp.iframe_cycle(&child));
+    cdp.targets.insert("P".into(), json!({"type":"iframe","targetId":"P","parentFrameId":"C"}));
+    assert!(cdp.iframe_cycle(&child));
+}
+
+#[test]
+fn round1_unrelated_target_notices_update_state_during_a_probe() {
+    let (mut cdp, _, _) = logging_browser(Vec::new());
+    cdp.origin_probing = true;
+    cdp.probing.insert("PROBE".into());
+    for (id, url) in [("ORDINARY", "https://ordinary.test/"), ("PRIVATE", "https://vault.sliccy.ai/")] {
+        cdp.absorb(json!({"method":"Target.targetCreated","params":{"targetInfo":{"type":"iframe","targetId":id,"url":url}}}));
+        assert!(cdp.targets.get(id).is_some(), "{id}");
+    }
+    cdp.origin_probing = false;
+    cdp.flush_probe_events();
+    let published = cdp.events().iter().filter_map(|event| event.pointer("/params/targetInfo/targetId").and_then(Value::as_str)).collect::<Vec<_>>();
+    assert_eq!(published, ["ORDINARY"]);
+    assert!(cdp.is_protected_target("PRIVATE"));
+}
+
+#[test]
+fn round1_unrelated_inheriting_notices_wait_for_their_own_probe_or_die_with_the_target() {
+    let blank = |id: &str| json!({"type":"iframe","targetId":id,"url":"about:blank","parentFrameId":"P"});
+    let (mut cdp, browser, _) = logging_browser(vec![blank("ORDINARY"), blank("PROTECTED"), blank("GONE")]);
+    browser.borrow_mut().trees.insert("PROTECTED".into(), json!({"frameTree":{"frame":{"id":"F","url":"about:blank","securityOrigin":"https://vault.sliccy.ai"}}}));
+    cdp.origin_probing = true;
+    cdp.probing.insert("PROBE".into());
+    for id in ["ORDINARY", "PROTECTED", "GONE"] {
+        cdp.absorb(json!({"method":"Target.targetCreated","params":{"targetInfo":blank(id)}}));
+        assert!(cdp.targets.get(id).is_some());
+    }
+    assert!(cdp.events().is_empty());
+    cdp.absorb(json!({"method":"Target.targetDestroyed","params":{"targetId":"GONE"}}));
+    cdp.origin_probing = false;
+    cdp.flush_probe_events();
+    let published = cdp.events().iter().filter_map(|event| event.pointer("/params/targetInfo/targetId").and_then(Value::as_str)).collect::<Vec<_>>();
+    assert_eq!(published, ["ORDINARY"]);
+    assert!(cdp.is_protected_target("PROTECTED") && cdp.targets.get("GONE").is_none());
+}
+
+fn round2_notice(method: &str, info: &Value) -> Value {
+    let mut event = json!({"method":method,"params":{"targetInfo":info}});
+    if method == "Target.attachedToTarget" { event["params"]["sessionId"] = json!("PUBLIC"); }
+    event
+}
+
+fn check_queued_lifetime(method: &str, url: &str, destroy: bool) {
+    let old = json!({"type":"page","targetId":"X","url":"about:blank","title":"retired title","attached":false});
+    let mut current = old.clone();
+    current["url"] = json!(url);
+    current["title"] = json!("current title");
+    current["attached"] = json!(true);
+    let (mut cdp, _, _) = logging_browser(vec![current.clone()]);
+    cdp.origin_probing = true;
+    cdp.probing.insert("OTHER".into());
+    cdp.absorb(round2_notice("Target.targetCreated", &old));
+    if destroy {
+        cdp.absorb(json!({"method":"Target.targetDestroyed","params":{"targetId":"X"}}));
+        cdp.absorb(round2_notice("Target.targetCreated", &current));
+    }
+    cdp.absorb(round2_notice(method, &current));
+    cdp.origin_probing = false;
+    cdp.flush_probe_events();
+    let events = cdp.events();
+    assert_eq!(events.iter().map(|e| e["method"].as_str().unwrap()).collect::<Vec<_>>(), ["Target.targetCreated", method]);
+    for e in events { assert_eq!(e["params"]["targetInfo"], current); }
+}
+
+#[test]
+fn round2_queued_create_then_changed_uses_the_current_info_in_order() {
+    check_queued_lifetime("Target.targetInfoChanged", "https://ordinary.test/next", false);
+    check_queued_lifetime("Target.targetInfoChanged", "about:blank", false);
+}
+
+#[test]
+fn round2_change_after_probe_before_queue_drain_does_not_overtake_creation() {
+    let mut info = json!({"type":"page","targetId":"X","url":"about:blank"});
+    let (mut cdp, _, _) = logging_browser(Vec::new());
+    cdp.checking_page_events = true;
+    cdp.origin_probing = true;
+    cdp.absorb(round2_notice("Target.targetCreated", &info));
+    cdp.origin_probing = false;
+    info["url"] = json!("https://ordinary.test/new");
+    cdp.absorb(round2_notice("Target.targetInfoChanged", &info));
+    cdp.checking_page_events = false;
+    cdp.flush_probe_events();
+    assert_eq!(cdp.events(), &[round2_notice("Target.targetCreated", &info), round2_notice("Target.targetInfoChanged", &info)]);
+}
+
+#[test]
+fn round2_queued_create_then_attached_preserves_creation() {
+    check_queued_lifetime("Target.attachedToTarget", "about:blank", false);
+}
+
+#[test]
+fn round2_queued_create_dies_with_its_target_not_with_its_metadata() {
+    check_queued_lifetime("Target.targetInfoChanged", "https://ordinary.test/new", true);
+}
+
+#[test]
+fn round2_queued_notices_use_current_visibility_and_redaction() {
+    for kind in ["page", "iframe"] {
+        let first = json!({"type":kind,"targetId":"X","url":"about:blank","title":"old title"});
+        let current = json!({"type":kind,"targetId":"X","url":"https://vault.sliccy.ai/doc","title":"new title"});
+        let (mut cdp, _, _) = logging_browser(vec![current.clone()]);
+        cdp.origin_probing = true;
+        cdp.absorb(round2_notice("Target.targetCreated", &first));
+        cdp.absorb(round2_notice("Target.targetInfoChanged", &current));
+        cdp.origin_probing = false;
+        cdp.flush_probe_events();
+        assert_eq!(cdp.events().len(), if kind == "page" { 2 } else { 0 });
+        for event in cdp.events() {
+            assert_eq!(event["params"]["targetInfo"]["title"], "https://vault.sliccy.ai");
+        }
+    }
+}
+
+#[test]
+fn round2_probe_window_attachment_cannot_rewind_current_metadata() {
+    let first = json!({"type":"page","targetId":"X","url":"about:blank","title":"old title"});
+    let current = json!({"type":"page","targetId":"X","url":"https://ordinary.test/new","title":"current title"});
+    let (mut cdp, _, _) = logging_browser(vec![current.clone()]);
+    cdp.origin_probing = true;
+    cdp.probing.insert("X".into());
+    cdp.absorb(round2_notice("Target.attachedToTarget", &first));
+    cdp.absorb(round2_notice("Target.targetInfoChanged", &current));
+    cdp.probing.remove("X");
+    cdp.origin_probing = false;
+    cdp.flush_probe_events();
+    assert_eq!(cdp.events().len(), 2);
+    assert_eq!(cdp.targets.get("X"), Some(&current));
+    for event in cdp.events() { assert_eq!(event["params"]["targetInfo"], current); }
+}
+
+#[test]
+fn round2_creation_destroyed_in_its_own_probe_is_not_announced() {
+    let mut cdp = pending(|call| {
+        if call["method"] == "Target.attachToTarget" {
+            return vec![json!({"method":"Target.targetDestroyed","params":{"targetId":"X"}}),
+                round2_notice("Target.targetCreated", &json!({"type":"page","targetId":"X","url":"https://ordinary.test/new"})),
+                json!({"id":call["id"],"error":{"message":"gone"}})];
+        }
+        vec![json!({"id":call["id"],"result":{}})]
+    });
+    cdp.absorb(round2_notice("Target.targetCreated", &json!({"type":"page","targetId":"X","url":"about:blank"})));
+    assert_eq!(cdp.events().len(), 1, "{:?}", cdp.events());
+    assert_eq!(cdp.events()[0]["method"], "Target.targetCreated");
+    assert_eq!(cdp.events()[0]["params"]["targetInfo"]["url"], "https://ordinary.test/new");
+}
+
+#[test]
+fn round2_attachment_uses_metadata_current_at_its_probe_reply() {
+    let mut cdp = pending(|call| {
+        if call["method"] == "Target.attachToTarget" {
+            return vec![round2_notice("Target.targetInfoChanged", &json!({"type":"page","targetId":"X","url":"https://ordinary.test/new","title":"current"})),
+                json!({"id":call["id"],"error":{"message":"probe unavailable"}})];
+        }
+        vec![json!({"id":call["id"],"result":{}})]
+    });
+    cdp.absorb(round2_notice("Target.attachedToTarget", &json!({"type":"page","targetId":"X","url":"about:blank","title":"stale"})));
+    assert_eq!(cdp.events().len(), 2);
+    for event in cdp.events() { assert_eq!(event["params"]["targetInfo"]["title"], "current"); }
+}
+
+#[test]
+fn round2_discovery_overflow_requires_a_new_connection() {
+    let (mut cdp, _, _) = logging_browser(Vec::new());
+    cdp.origin_probing = true;
+    let info = json!({"type":"page","targetId":"X","url":"about:blank"});
+    for _ in 0..4097 { cdp.absorb(round2_notice("Target.targetInfoChanged", &info)); }
+    cdp.origin_probing = false;
+    assert!(cdp.call("Target.getTargets", json!({}), None).is_err_and(|err| err.contains("overflow")));
+}
+
+fn check_iframe_replacement(destroy: bool) {
+    let protected = json!({"type":"iframe","targetId":"X","url":"https://vault.sliccy.ai/old"});
+    let ordinary = json!({"type":"iframe","targetId":"X","url":"https://ordinary.test/new"});
+    let (mut cdp, _, _) = logging_browser(vec![ordinary.clone()]);
+    cdp.absorb(round2_notice("Target.targetInfoChanged", &protected));
+    cdp.absorb(round2_notice("Target.targetInfoChanged", &protected));
+    assert!(cdp.is_protected_target("X") && cdp.events().is_empty());
+    if destroy {
+        cdp.absorb(json!({"method":"Target.targetDestroyed","params":{"targetId":"X"}}));
+        assert!(!cdp.is_protected_target("X"), "destroyed lifetime retained its latch");
+    }
+    let method = if destroy { "Target.targetCreated" } else { "Target.targetInfoChanged" };
+    cdp.absorb(round2_notice(method, &ordinary));
+    assert!(!cdp.is_protected_target("X"), "ordinary replacement retained its latch");
+    assert_eq!(cdp.events(), &[round2_notice(method, &ordinary)]);
+    assert!(cdp.call("Target.attachToTarget", json!({"targetId":"X","flatten":true}), None).is_ok());
+}
+
+#[test]
+fn round2_error_and_extension_iframes_are_not_web_origin_placeholders() {
+    for url in ["chrome-error://chromewebdata/", "chrome-extension://fixture/frame.html"] {
+        let info = json!({"type":"iframe","targetId":"X","url":url,"title":"private","parentFrameId":"P"});
+        let (mut cdp, _, _) = logging_browser(vec![info.clone()]);
+        cdp.absorb(round2_notice("Target.targetCreated", &info));
+        let listed = cdp.call("Target.getTargets", json!({}), None).unwrap();
+        assert_eq!(listed["targetInfos"][0]["targetId"], "X");
+        assert_ne!(listed["targetInfos"][0]["title"], "private");
+        assert!(cdp.call("Target.getTargetInfo", json!({"targetId":"X"}), None).is_ok());
+    }
+}
+
+#[test]
+fn round2_iframe_notice_only_ordinary_replacement_is_attachable() {
+    check_iframe_replacement(false);
+}
+
+#[test]
+fn round2_destroyed_iframe_latch_does_not_follow_a_reused_id() {
+    check_iframe_replacement(true);
+}
+
+#[test]
+fn g2r5_private_retirement_cannot_publish_a_held_detach() {
+    let (mut cdp, _, _) = logging_browser(Vec::new());
+    cdp.guard_sessions.insert("PRIVATE".into());
+    cdp.settling_attach.set(true);
+    cdp.events.push(json!({"method":"Target.detachedFromTarget","params":{"sessionId":"PRIVATE"}}));
+    cdp.detaching.insert(141, "PRIVATE".into());
+    cdp.detach_reply(141, &json!({"result":{}}));
+    cdp.settle_attach_events(0, "PUBLIC", &Ok(json!({"sessionId":"PUBLIC1"})));
+    assert!(cdp.events.is_empty());
+}
+
+#[test]
+fn g2r5_remote_placement_requires_a_document() {
+    let info = json!({"targetId":"M","type":"iframe","parentFrameId":"P","url":"https://vault.sliccy.ai/"});
+    let (mut cdp, _, _) = logging_browser(vec![info]);
+    cdp.protected_targets.insert("M".into());
+    assert!(matches!(cdp.eval_attach_target_placement("M", "P"), Ok(super::FramePlacement::Unverified)));
+}
+
+#[test]
+fn the_private_origin_probe_session_never_reaches_the_client_in_late_lifecycle_events() {
+    for detach_failures in [0, 1] {
+        let popup = json!({"targetId":"POPUP","type":"page","url":"about:blank","title":"POPUPTITLE","browserContextId":"CTX"});
+        let (mut cdp, browser, sent) = logging_browser(vec![popup.clone()]);
+        browser.borrow_mut().detach_failures = detach_failures;
+        browser.borrow_mut().trees.insert("POPUP".into(), json!({"frameTree":{"frame":{"id":"POPUP","url":"about:blank","securityOrigin":"https://ordinary.test","loaderId":"LP"}}}));
+        cdp.call("Target.getTargets", json!({}), None).unwrap();
+        let probe = sent.borrow().iter().find(|call| call["method"] == "Page.getFrameTree").and_then(|call| call["sessionId"].as_str().map(str::to_string)).expect("probed");
+        let before = cdp.events().len();
+        cdp.absorb(json!({"method":"Target.attachedToTarget","params":{"sessionId":probe,"targetInfo":popup.clone(),"waitingForDebugger":false}}));
+        cdp.absorb(json!({"method":"Target.detachedFromTarget","params":{"sessionId":probe,"targetId":"POPUP"}}));
+        cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":probe,"params":{"frame":{"id":"POPUP","url":"about:blank"}}}));
+        let events = serde_json::to_string(&cdp.events()[before..]).unwrap();
+        assert!(!events.contains(&probe), "detach_failures={detach_failures}: {events}");
+        assert!(cdp.call("Runtime.evaluate", json!({"expression":"1"}), Some(&probe)).is_err(), "detach_failures={detach_failures}");
     }
 }

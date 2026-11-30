@@ -148,13 +148,8 @@ impl Protected {
         self.engine.is_some() && parse(text).and_then(|url| origin_of(&url)).is_some_and(|origin| self.extra.contains(&origin))
     }
 
-    pub(crate) fn hierarchical(&self, text: &str) -> bool {
-        parse(text).is_some_and(|url| {
-            !self.rules.inner_schemes.iter().any(|item| item == url.scheme())
-                && !matches!(url.scheme(), "about" | "data" | "javascript" | "chrome-error")
-                && !self.error_page_url(text)
-                && (url.scheme() == "file" || origin_of(&url).is_some())
-        })
+    pub(crate) fn confirmed_extension_frame(&self, text: &str) -> bool {
+        self.engine.as_ref().is_some_and(|engine| engine.extension_frame(text))
     }
 
     pub fn extension_frame(&self, text: &str) -> bool {
@@ -346,6 +341,13 @@ impl Protected {
         }
         let rest = &url.as_str()[url.scheme().len() + 1..];
         parse(&format!("{}://{rest}", self.rules.about_scheme)).unwrap_or(url)
+    }
+
+    pub(crate) fn bare_inner_origin(&self, text: &str) -> Option<String> {
+        match self.peel(text)?.origin() {
+            tuple @ url::Origin::Tuple(..) => Some(tuple.ascii_serialization()),
+            _ => None,
+        }
     }
 
     pub(crate) fn peel(&self, text: &str) -> Option<Url> {

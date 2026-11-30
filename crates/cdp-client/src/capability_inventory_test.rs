@@ -76,7 +76,7 @@ fn production_cdp_methods_have_a_lifetime_classification() {
                 let guard = fs::read_to_string(root().join("crates/cdp-client/src/cdp.rs")).unwrap();
                 let source = fs::read_to_string(root().join("crates/cdp-client/src/window.rs")).unwrap();
                 assert!(guard.contains("if method == \"Browser.setWindowBounds\" {\n            self.admit_window(params, session_id)?;"));
-                assert!(source.contains("fn admit_window") && source.contains("self.blocked.contains(session) || self.protected_targets.contains(&target)") && source.contains("!= Some(window)") && source.contains("self.document_state_for(&target, true, None)") && source.contains("self.info_protected(own, &infos)"));
+                assert!(source.contains("fn admit_window") && source.contains("self.blocked.contains(session) || self.protected_targets.contains(&target)") && source.contains("!= Some(window)") && source.contains("self.document_state_for(&target, true, None)") && source.contains("self.info_protected(own)"));
                 continue;
             }
             if network_state.contains(method) {
@@ -88,7 +88,7 @@ fn production_cdp_methods_have_a_lifetime_classification() {
                 let source = fs::read_to_string(root().join("crates/cdp-client/src/cdp.rs")).unwrap();
                 assert!(source.contains("shield::persistent_capability(method)") && source.contains("!self.network_state_admitted(method, params, session_id)"));
                 let admitted = source.split("fn network_state_admitted(").nth(1).unwrap().split("fn prepare(").next().unwrap();
-                for part in ["!self.guard_sessions.contains(session)", "!self.blocked.contains(session)", "Some(\"page\")", "!self.info_protected(info, &[])"] {
+                for part in ["!self.guard_sessions.contains(session)", "!self.blocked.contains(session)", "Some(\"page\")", "!self.info_protected(info)"] {
                     assert!(admitted.contains(part), "{part}");
                 }
                 continue;

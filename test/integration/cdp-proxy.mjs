@@ -101,6 +101,8 @@ export async function cdpProxy(
     const browser = net.connect(Number(upstream.port), upstream.hostname);
     sockets.add(browser);
     const held = new Set();
+    const creates = new Set();
+    const created = new Set();
     const slowed = new Map();
     const acked = new Set();
     const injected = new Set();
@@ -133,8 +135,11 @@ export async function cdpProxy(
           observe('client', message, connection);
           inbound?.outbound(message);
         }
+        if (delayGuardAttachMs && message?.method === 'Target.createTarget')
+          creates.add(message.id);
         if (
           delayGuardAttachMs &&
+          created.has(message?.params?.targetId) &&
           !delayed &&
           message?.method === 'Target.attachToTarget' &&
           !message.sessionId
@@ -222,6 +227,8 @@ export async function cdpProxy(
           releases.push(() => toClient(frame.raw));
           continue;
         }
+        if (creates.delete(message?.id) && message?.result?.targetId)
+          created.add(message.result.targetId);
         const barrier = message?.id !== undefined ? responseBarrier(message) : null;
         if (barrier) {
           Promise.resolve(barrier).then(

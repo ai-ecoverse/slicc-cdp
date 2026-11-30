@@ -58,25 +58,24 @@ fn deep_or_wide_frame_trees_are_refused_instead_of_walked() {
 }
 
 #[test]
-fn the_selected_document_is_judged_by_its_own_origin_and_ancestors_stay_verified() {
+fn the_selected_document_is_judged_by_its_own_fields_and_never_by_its_ancestors() {
     let mut cdp = client();
     cdp.protect_origins(&["https://catalog.ordinary.test"]);
     let ordinary = bounds_chain(3);
     assert!(cdp.document_tree_verified(&ordinary, Some("D3")));
     let selected = "/frameTree/childFrames/0/childFrames/0/frame";
     for path in ["/frameTree/frame", "/frameTree/childFrames/0/frame", selected] {
-        for url in ["https://seven.sliccy.ai/", "https://vault.sliccy.ai/", "https://catalog.ordinary.test/", "chrome-extension://extension/page", "chrome-error://chromewebdata/"] {
+        for url in ["https://seven.sliccy.ai/", "https://vault.sliccy.ai/", "https://catalog.ordinary.test/", "chrome-extension://extension/page", "chrome-error://chromewebdata/", "about:srcdoc", "data:text/html,x"] {
             let mut tree = ordinary.clone();
             let frame = tree.pointer_mut(path).unwrap();
             frame["url"] = json!(url);
             frame["securityOrigin"] = json!(url::Url::parse(url).unwrap().origin().ascii_serialization());
-            let own_protected_ancestor = path != selected && url.starts_with("https://");
-            assert_eq!(cdp.document_tree_verified(&tree, Some("D3")), own_protected_ancestor, "{path}: {url}");
+            assert_eq!(cdp.document_tree_verified(&tree, Some("D3")), path != selected, "{path}: {url}");
         }
         for (key, value) in [("url", ""), ("url", "unknown"), ("id", ""), ("loaderId", ""), ("securityOrigin", "https://different.test"), ("unreachableUrl", "https://ordinary.test/")] {
             let mut tree = ordinary.clone();
             tree.pointer_mut(path).unwrap()[key] = json!(value);
-            assert!(!cdp.document_tree_verified(&tree, Some("D3")), "{path}: {key}");
+            assert_eq!(cdp.document_tree_verified(&tree, Some("D3")), path != selected, "{path}: {key}");
         }
     }
     assert!(!cdp.document_tree_verified(&ordinary, Some("missing")));

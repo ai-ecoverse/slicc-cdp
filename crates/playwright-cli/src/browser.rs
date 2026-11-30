@@ -440,35 +440,8 @@ pub fn frame_tree(cdp: &mut Cdp, session: &str) -> Result<Vec<FrameRec>, String>
 
 pub fn page_frames(cdp: &mut Cdp, session: &str) -> Result<Vec<FrameRec>, String> {
     let mut frames = frame_tree(cdp, session)?;
-    let listed = cdp.call("Target.getTargets", json!({}), None)?;
-    let remote = listed
-        .get("targetInfos")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|info| info.get("type").and_then(Value::as_str) == Some("iframe"))
-        .filter_map(|info| {
-            let text = |key: &str| info.get(key).and_then(Value::as_str).filter(|text| !text.is_empty()).map(str::to_string);
-            let id = text("targetId")?;
-            Some(FrameRec { frame_id: id.clone(), parent_frame_id: Some(text("parentFrameId")?), url: text("url").unwrap_or_default(), target: Some(id) })
-        })
-        .collect();
-    link_remote(&mut frames, remote);
+    cdp.link_remote_frames(&mut frames)?;
     Ok(frames)
-}
-
-fn link_remote(frames: &mut Vec<FrameRec>, mut remote: Vec<FrameRec>) {
-    loop {
-        let (linked, rest): (Vec<FrameRec>, Vec<FrameRec>) = remote.into_iter().partition(|frame| {
-            frames.iter().any(|known| frame.parent_frame_id.as_ref() == Some(&known.frame_id))
-                && frames.iter().all(|known| known.frame_id != frame.frame_id)
-        });
-        if linked.is_empty() {
-            return;
-        }
-        frames.extend(linked);
-        remote = rest;
-    }
 }
 
 fn remote_url(guard: &cdp_client::protected::Protected, url: &str) -> bool {

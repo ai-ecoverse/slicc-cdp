@@ -293,10 +293,11 @@ test('eval frames precheck: rejects invalid origins before connecting', async ()
 
 for (const origin of [
   'https://seven.sliccy.ai',
+  'https://vault.sliccy.ai',
   'chrome-extension://extensionid',
   'chrome-error://chromewebdata',
 ]) {
-  test(`eval frames fake: ${origin} child and its descendant stay protected`, async () => {
+  test(`eval frames fake: ${origin} child and its descendant never install on a locked page`, async () => {
     const home = await mkdtemp(path.join(tmpdir(), 'slicc-eval-frame-protected-'));
     const backend = await evalBackend();
     backend.targets.push({
@@ -326,7 +327,10 @@ for (const origin of [
       home
     );
     try {
-      await Promise.race([held.event('refused'), held.event('document-ready')]);
+      await held.event('refused', (event) => event.frameId === 'BLOCKED');
+      if (origin.startsWith('https:')) {
+        await held.event('refused', (event) => event.frameId === 'DESCENDANT');
+      }
       held.child.stdin.end();
       assert.equal((await held.ended).code, 0);
       assert.ok(

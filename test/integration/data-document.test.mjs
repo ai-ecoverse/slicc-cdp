@@ -250,7 +250,7 @@ for (const [label, start] of [
     }
   });
 
-  test(`${label}: on a linked runtime, opaque or protected frames and data: frames under them stay refused`, async () => {
+  test(`${label}: on a linked runtime, frame snapshots require document proof; a data: child does not inherit a sandbox lock`, async () => {
     await overLinkedRelay(start, async (run, fake) => {
       assert.equal((await run(['open', ordinary])).code, 0);
       const tab = fake.targets.at(-1);
@@ -269,19 +269,20 @@ for (const [label, start] of [
           'a data: frame under a sandboxed frame',
           'DATA',
           [child(tab, 'SANDBOXED', ordinary, '://', [data])],
+          1,
         ],
       ];
-      for (const [name, id, childFrames] of cases) {
+      for (const [name, id, childFrames, expectedWorlds = 0] of cases) {
         document(tab, ordinary, opaque(ordinary), childFrames);
         const frame = `${tab.targetId}-${id}`;
         const refused = await run(['snapshot', `--frame=${frame}`]);
         assert.notEqual(refused.code, 0, name);
         assert.match(refused.stderr, REFUSED, name);
-        assert.deepEqual(
+        assert.equal(
           fake.calls.filter(
             (call) => call.method === 'Page.createIsolatedWorld' && call.params.frameId === frame
-          ),
-          [],
+          ).length,
+          expectedWorlds,
           name
         );
       }

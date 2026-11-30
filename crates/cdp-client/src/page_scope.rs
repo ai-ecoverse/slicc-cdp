@@ -49,22 +49,14 @@ impl Cdp {
     }
 
     pub(super) fn verify_page_scope_state(&mut self, session: Option<&str>) -> Result<((String, u64, u64), DocumentState), String> {
-        self.page_scope_state(session, false, None)
+        self.page_scope_state(session, false, false, None)
     }
 
     pub(super) fn verify_page_scope_state_until(&mut self, session: Option<&str>, until: Instant) -> Result<((String, u64, u64), DocumentState), String> {
-        self.page_scope_state(session, false, Some(until))
+        self.page_scope_state(session, false, false, Some(until))
     }
 
-    pub(super) fn verify_runtime_page_scope_state_until(&mut self, session: Option<&str>, until: Instant) -> Result<((String, u64, u64), DocumentState), String> {
-        self.page_scope_state(session, true, Some(until))
-    }
-
-    pub(super) fn page_scope_state(&mut self, session: Option<&str>, refresh_main: bool, saved_deadline: Option<Instant>) -> Result<((String, u64, u64), DocumentState), String> {
-        self.page_scope_state_attempt(session, refresh_main, saved_deadline)
-    }
-
-    fn page_scope_state_attempt(&mut self, session: Option<&str>, refresh_main: bool, saved_deadline: Option<Instant>) -> Result<((String, u64, u64), DocumentState), String> {
+    pub(super) fn page_scope_state(&mut self, session: Option<&str>, refresh_main: bool, selected_only: bool, saved_deadline: Option<Instant>) -> Result<((String, u64, u64), DocumentState), String> {
         #[cfg(test)]
         self.runtime_prepare_probe("scope-selected-session", json!({"target_known":session.and_then(|session| self.session_target(session)).is_some()}));
         let mut target = session.and_then(|session| self.session_target(session)).ok_or_else(|| self.unverified())?;
@@ -81,15 +73,15 @@ impl Cdp {
         let infos = listed.get("targetInfos").and_then(Value::as_array).ok_or_else(|| self.unverified())?;
         let mut selected = infos.iter().find(|info| info.get("targetId").and_then(Value::as_str) == Some(&target)).ok_or_else(|| self.unverified())?;
         if matches!(selected.get("type").and_then(Value::as_str), Some("worker" | "service_worker" | "shared_worker")) {
-            if self.info_protected(selected, infos) { return Err(self.refusal()) }
+            if self.info_protected(selected) { return Err(self.refusal()) }
             target = selected.get("openerId").and_then(Value::as_str).filter(|owner| self.guards.contains_key(*owner)).ok_or_else(|| self.unverified())?.to_string();
             selected = infos.iter().find(|info| info.get("targetId").and_then(Value::as_str) == Some(&target)).ok_or_else(|| self.unverified())?;
-            if self.info_protected(selected, infos) || self.protected_targets.contains(&target) { return Err(self.unverified()) }
+            if self.info_protected(selected) || self.protected_targets.contains(&target) { return Err(self.unverified()) }
         }
         #[cfg(test)]
         self.runtime_prepare_probe("inventory-selected-type", json!({"page":selected.get("type").and_then(Value::as_str) == Some("page"),"iframe":selected.get("type").and_then(Value::as_str) == Some("iframe")}));
         if !matches!(selected.get("type").and_then(Value::as_str), Some("page" | "iframe")) { return Err(self.refusal()) }
-        if self.info_protected(selected, infos) || self.protected_targets.contains(&target) { return Err(self.refusal()) }
+        if self.info_protected(selected) || self.protected_targets.contains(&target) { return Err(self.refusal()) }
         let context = selected.get("browserContextId").cloned();
         let candidates: Vec<Value> = infos.iter().filter(|info| info.get("browserContextId") == context.as_ref()
             && matches!(info.get("type").and_then(Value::as_str), Some("page" | "iframe"))).cloned().collect();
@@ -100,29 +92,40 @@ impl Cdp {
         let deadline = saved_deadline.unwrap_or_else(|| Instant::now() + DOCUMENT_CHECK);
         #[cfg(test)]
         self.runtime_prepare_probe("inventory-completeness", json!({}));
-        let (infos, mut trees) = self.page_scope_inventory(&target, selected, &candidates, deadline)?;
+        let frame_epoch = self.frame_epoch;
+        let child_tree = if selected["type"] == "iframe" && session.and_then(|id| self.session_target(id)).as_ref() == Some(&target) {
+            self.protected_top_child_tree(selected, &candidates, deadline)?
+        } else { None };
+        let isolated = child_tree.is_some();
+        let (infos, mut trees) = self.page_scope_inventory(&target, selected, &candidates, deadline, selected_only, child_tree)?;
+        if isolated && (frame_epoch != self.frame_epoch || epochs != self.page_scope_epochs || unknown != self.page_scope_unknown) { return Err(self.page_changed()) }
         #[cfg(test)]
         self.runtime_prepare_probe("inventory-uniqueness", json!({"within_limit":infos.len() <= MAX_TARGETS}));
         if infos.len() > MAX_TARGETS { return Err(self.refusal()) }
         let mut ids = BTreeSet::new();
         if infos.iter().any(|info| info.get("targetId").and_then(Value::as_str).is_none_or(|id| !ids.insert(id))) { return Err(self.refusal()) }
         for info in &infos {
-            if let Some(id) = info.get("targetId").and_then(Value::as_str) { self.targets.insert(id.to_string(), info.clone()); }
+            if let Some(id) = info.get("targetId").and_then(Value::as_str) {
+                let raw = if isolated { candidates.iter().find(|candidate| candidate["targetId"] == id).unwrap_or(info) } else { info };
+                self.targets.insert(id.to_string(), raw.clone());
+            }
         }
         let mut nodes = BTreeMap::new();
         let mut roots = BTreeMap::new();
         let mut target_roots = BTreeMap::new();
         let mut iframe_roots = Vec::new();
         let mut protected_iframes = Vec::new();
+        let mut ordinary_error_roots = BTreeMap::new();
         let mut extension_iframes = BTreeMap::new();
         for info in &infos {
             #[cfg(test)]
             self.runtime_prepare_probe("target-frame-placement", json!({"id_known":info.get("targetId").and_then(Value::as_str).is_some_and(frame_text_known),"url_present":info.get("url").is_some()}));
             let id = info.get("targetId").and_then(Value::as_str).filter(|id| frame_text_known(id)).ok_or_else(|| self.unverified())?;
-            let url = info.get("url").and_then(Value::as_str).ok_or_else(|| self.unverified())?;
-            let iframe = info.get("type").and_then(Value::as_str) == Some("iframe");
+            let url = info.get("url").and_then(Value::as_str).unwrap_or("");
+            let iframe = info["type"] == "iframe" && !(isolated && id == target);
             let error_probe = self.guard.error_page_url(url) && self.guards.contains_key(id) && self.documents.get(id).is_some_and(|doc| !doc.previous);
-            let protected = (!frame_text_known(url) && !self.page_scope_pending_page(info)) || !error_probe && self.info_protected(info, &[]) || self.protected_targets.contains(id);
+            let protected = !error_probe && self.info_protected(info) || self.protected_targets.contains(id);
+            if protected && !iframe { return Err(self.refusal()) }
             #[cfg(test)]
             self.runtime_prepare_probe("target-origin", json!({"protected":protected,"iframe":iframe}));
             if protected && iframe && frame_text_known(url) && self.guard.extension_frame(url) {
@@ -131,9 +134,10 @@ impl Cdp {
                 continue;
             }
             if protected {
-                let parent = if iframe { Some(info.get("parentFrameId").and_then(Value::as_str).filter(|id| frame_text_known(id)).ok_or_else(|| self.unverified())?) } else { None };
-                nodes.entry(id.to_string()).or_insert_with(|| json!({"id":id,"parentId":parent,"url":url,"securityOrigin":url,"loaderId":"protected"}));
-                if iframe { iframe_roots.push(id.to_string()); protected_iframes.push(id.to_string()); } else { roots.insert(id.to_string(), id.to_string()); }
+                let parent = info["parentFrameId"].as_str().filter(|id| frame_text_known(id)).ok_or_else(|| self.unverified())?;
+                nodes.entry(id.to_string()).or_insert_with(|| json!({"id":id,"parentId":parent}));
+                iframe_roots.push(id.to_string());
+                protected_iframes.push(id.to_string());
                 continue;
             }
             #[cfg(test)]
@@ -145,6 +149,11 @@ impl Cdp {
                 let parent = info.get("parentFrameId").and_then(Value::as_str).filter(|id| frame_text_known(id)).ok_or_else(|| self.unverified())?;
                 if frame.get("parentId").is_some_and(|id| id.as_str() != Some(parent)) { return Err(self.refusal()) }
                 frame["parentId"] = json!(parent);
+                if self.guard.error_document(frame["url"].as_str().unwrap_or(""), frame["securityOrigin"].as_str().unwrap_or(""))
+                    && frame["unreachableUrl"] == url && self.ordinary_unreachable(url)
+                    && frame["loaderId"].as_str().is_some_and(frame_text_known) && self.frame_decisions.get(&root) != Some(&true) {
+                    ordinary_error_roots.insert(root.clone(), (frame["loaderId"].as_str().unwrap().to_string(), url.to_string()));
+                }
                 iframe_roots.push(root.clone());
                 if self.protected_targets.contains(id) { protected_iframes.push(root.clone()); }
             } else {
@@ -153,7 +162,7 @@ impl Cdp {
             target_roots.insert(id.to_string(), root);
             #[cfg(test)]
             self.runtime_prepare_probe("renderer-nodes", json!({}));
-            Self::page_scope_nodes(tree.get("frameTree").unwrap(), None, &mut nodes).ok_or_else(|| self.unverified())?;
+            self.page_scope_nodes(tree.get("frameTree").unwrap(), None, &mut nodes).ok_or_else(|| self.unverified())?;
         }
         let owner = |id: &str| -> Option<String> {
             let mut current = id;
@@ -211,11 +220,11 @@ impl Cdp {
                 && unknown == self.page_scope_unknown && runtime_epochs.get(&page).copied().unwrap_or(0) == self.runtime_scope_epochs.get(&page).copied().unwrap_or(0)
                 && guard.is_some() && guard.as_ref() == self.guards.get(&page) && !self.protected_targets.contains(&page)
                 && session.is_some_and(|session| !self.blocked.contains(session)) {
-                return self.page_scope_state_attempt(session, false, Some(deadline));
+                return self.page_scope_state(session, false, selected_only, Some(deadline));
             }
             return Err(self.page_changed());
         }
-        if !self.placed_frames(&tree, &mut frames, true, None) {
+        if !self.place_frames_for(&tree, &mut frames, true, None, selected_only, &ordinary_error_roots) {
             #[cfg(test)]
             self.runtime_prepare_frames(&tree, &frames);
             return Err(self.document_refusal());
@@ -224,24 +233,32 @@ impl Cdp {
         self.runtime_prepare_probe("frame-origin", json!({}));
         if frames.iter().any(|(id, frame)| {
                 let ordinary_error = self.guard.error_document(&frame[1], &frame[2]) && !self.unverified_error(&frame[1], &frame[3])
-                    && if frame[4].is_empty() { self.documents.get(&page).is_some_and(|doc| !doc.previous) } else { self.frame_decisions.get(id) == Some(&false) };
+                    && if frame[4].is_empty() { self.documents.get(&page).is_some_and(|doc| !doc.previous) } else { self.ordinary_child_error(id, &frame[0], &frame[3], &ordinary_error_roots) };
                 !ordinary_error && (self.guard.url(&frame[1]) || self.guard.url(&frame[2]))
             }) { return Err(self.refusal()) }
-        for (id, owner_page) in next_owners { self.page_scope_owners.insert(id, owner_page); }
+        if !isolated {
+            for (id, owner_page) in next_owners { self.page_scope_owners.insert(id, owner_page); }
+        }
         for (target, root) in &target_roots {
             self.note_iframe_own_frame(target, root);
             self.note_iframe_own_frame(target, target);
         }
         if held.is_empty() { self.extension_frames.remove(&page); } else { self.extension_frames.insert(page.clone(), held); }
-        for (id, evidence) in &frames {
-            self.frames.insert(id.clone(), vec![evidence[1].clone(), evidence[2].clone()]);
-            self.note_parent(id, &evidence[4]);
+        if !isolated {
+            for (id, evidence) in &frames {
+                self.record_tree_frame(id, &evidence[1], &evidence[2]);
+                self.note_parent(id, &evidence[4]);
+            }
         }
         let proof = (page.clone(), epoch, unknown);
         let state = DocumentState { frames, worker:None, scope:None, epoch:self.document_epochs.get(&page).copied().unwrap_or(0), page_scope:Some(proof.clone()), runtime_scope_epoch:None };
-        if target == page && !self.document_paused(&page) {
+        if selected_only && state.frames.values().any(|frame| self.unproven_child(frame)) {
+            self.cached_documents.remove(&target);
+            self.cached_documents.remove(&page);
+            if self.document_paused(&target) { return Err(self.unverified()) }
+        } else if !isolated && target == page && !self.document_paused(&page) {
             for (id, evidence) in &state.frames {
-                self.frame_decisions.insert(id.clone(), false);
+                if !ordinary_error_roots.contains_key(id) { self.frame_decisions.insert(id.clone(), false); }
                 if !evidence[0].is_empty() { self.document_versions.insert((page.clone(), id.clone()), evidence[0].clone()); }
             }
             let mut cached = state.clone();
@@ -258,23 +275,70 @@ impl Cdp {
         info.get("type").and_then(Value::as_str) == Some("page") && info.get("url").and_then(Value::as_str) == Some("")
             && self.guards.contains_key(id) && !self.protected_targets.contains(id)
             && self.documents.get(id).is_some_and(|doc| !doc.previous && frame_text_known(&doc.url) && !self.guard.url(&doc.url))
-            && !self.info_protected(info, &[])
+            && !self.info_protected(info)
     }
 
-    fn page_scope_inventory(&mut self, selected: &str, selected_info: &Value, candidates: &[Value], deadline: Instant) -> Result<(Vec<Value>, BTreeMap<String, Value>), String> {
-        let pages = candidates.iter().filter(|info| info.get("type").and_then(Value::as_str) == Some("page")
-            && (selected_info.get("type").and_then(Value::as_str) == Some("iframe") || info.get("targetId").and_then(Value::as_str) == Some(selected)));
+    fn protected_top_child_tree(&mut self, selected: &Value, candidates: &[Value], deadline: Instant) -> Result<Option<Value>, String> {
+        let mut chain = Vec::new();
+        let mut current = selected;
+        let mut seen = BTreeSet::new();
+        while current["type"] == "iframe" {
+            if !seen.insert(current["targetId"].as_str().ok_or_else(|| self.unverified())?) || seen.len() > MAX_TARGETS { return Err(self.unverified()) }
+            chain.push(current);
+            let parent = current["parentId"].as_str().or_else(|| {
+                let frame = current["parentFrameId"].as_str()?;
+                Some(self.iframe_own_frames.get(frame).map(String::as_str).unwrap_or(frame))
+            });
+            let mut matches = candidates.iter().filter(|info| info["targetId"].as_str() == parent && parent.is_some());
+            let Some(next) = matches.next() else { return Ok(None) };
+            if matches.next().is_some() { return Err(self.unverified()) }
+            current = next;
+        }
+        if current["type"] != "page" || !(self.target_own_protected(current) || self.guard.inheriting(current["url"].as_str().unwrap_or(""))) { return Ok(None) }
+        let target = current["targetId"].as_str().ok_or_else(|| self.unverified())?;
+        let mut tree = self.page_scope_tree(target, deadline)?;
+        let frame = &tree["frameTree"]["frame"];
+        if frame.get("parentId").is_some() || frame.get("unreachableUrl").is_some_and(|v| v != "")
+            || !frame["securityOrigin"].as_str().and_then(bare_origin).is_some_and(|origin| self.guard.url(&origin))
+            || self.guard.error_page_url(frame["url"].as_str().unwrap_or("")) { return Ok(None) }
+        for child in chain.into_iter().rev() {
+            let mut parent_nodes = BTreeMap::new();
+            self.page_scope_nodes(&tree["frameTree"], None, &mut parent_nodes).ok_or_else(|| self.unverified())?;
+            if self.guard.extension_frame(child["url"].as_str().unwrap_or("")) { return Err(self.refusal()) }
+            let id = child["targetId"].as_str().ok_or_else(|| self.unverified())?;
+            tree = self.page_scope_tree(id, deadline)?;
+            let parent = tree.pointer("/frameTree/frame/parentId").and_then(Value::as_str);
+            let listed = child["parentFrameId"].as_str();
+            if parent.zip(listed).is_some_and(|(a, b)| a != b) || parent.or(listed).is_some_and(|id| !parent_nodes.contains_key(id))
+                || parent.or(listed).is_none() && child["parentId"].as_str().is_none() { return Err(self.unverified()) }
+        }
+        Ok(Some(tree))
+    }
+
+    fn page_scope_inventory(&mut self, selected: &str, selected_info: &Value, candidates: &[Value], deadline: Instant, selected_only: bool, mut child_tree: Option<Value>) -> Result<(Vec<Value>, BTreeMap<String, Value>), String> {
+        let isolated = child_tree.is_some();
+        let pages = candidates.iter().filter(|info| if isolated { info["targetId"] == selected } else { info["type"] == "page" && (selected_info["type"] == "iframe" || info["targetId"] == selected) });
         let mut found = None;
         for page in pages {
             let id = page.get("targetId").and_then(Value::as_str).ok_or_else(|| self.unverified())?;
             #[cfg(test)]
             self.runtime_prepare_probe("inventory-page-admission", json!({
                 "url_known":page.get("url").and_then(Value::as_str).is_some_and(frame_text_known),
-                "pending_admitted":self.page_scope_pending_page(page),"info_protected":self.info_protected(page, &[]),
+                "pending_admitted":self.page_scope_pending_page(page),"info_protected":self.info_protected(page),
                 "target_protected":self.protected_targets.contains(id),"guard_present":self.guards.contains_key(id),
                 "document_known":self.documents.contains_key(id),"previous_protected":self.documents.get(id).is_some_and(|doc| doc.previous)}));
-            if (page.get("url").and_then(Value::as_str).is_none_or(|url| !frame_text_known(url)) && !self.page_scope_pending_page(page)) || self.info_protected(page, &[]) || self.protected_targets.contains(id) { continue }
-            let tree = self.page_scope_tree(id, deadline)?;
+            if (page.get("url").and_then(Value::as_str).is_none_or(|url| !frame_text_known(url)) && !self.page_scope_pending_page(page)) || self.info_protected(page) || self.protected_targets.contains(id) { continue }
+            let mut tree = match child_tree.take() { Some(tree) => tree, None => self.page_scope_tree(id, deadline)? };
+            if isolated {
+                let frame = &mut tree["frameTree"]["frame"];
+                if self.frame_node_protected(frame) || frame["parentId"].as_str().zip(page["parentFrameId"].as_str()).is_some_and(|(actual, expected)| actual != expected) { return Err(self.refusal()) }
+                if frame["url"] == "about:srcdoc" && matches!(frame["securityOrigin"].as_str(), Some("://" | "null")) {
+                    let confirmed = self.guards.get(id).is_some_and(|session| self.opaque_srcdoc_context(session, frame));
+                    if !confirmed { return Err(self.unverified()) }
+                    frame["securityOrigin"] = json!("://");
+                }
+                frame.as_object_mut().ok_or_else(|| self.unverified())?.remove("parentId");
+            }
             let root = tree.get("frameTree").ok_or_else(|| self.unverified())?;
             #[cfg(test)]
             self.runtime_prepare_probe("inventory-root-placement", json!({"parent_present":root.pointer("/frame/parentId").is_some()}));
@@ -282,26 +346,32 @@ impl Cdp {
             let mut nodes = BTreeMap::new();
             #[cfg(test)]
             self.runtime_prepare_probe("inventory-nodes", json!({}));
-            Self::page_scope_nodes(root, None, &mut nodes).ok_or_else(|| self.unverified())?;
+            self.page_scope_nodes(root, None, &mut nodes).ok_or_else(|| self.unverified())?;
             let mut infos = vec![page.clone()];
             let mut trees = BTreeMap::from([(id.to_string(), tree)]);
-            let mut pending = candidates.iter().filter(|info| info.get("type").and_then(Value::as_str) == Some("iframe")).cloned().collect::<Vec<_>>();
+            let mut pending = candidates.iter().filter(|info| info["type"] == "iframe" && !(isolated && info["targetId"] == selected)).cloned().collect::<Vec<_>>();
             loop {
                 let from = infos.len();
                 let mut remaining = Vec::new();
-                for info in pending {
+                for mut info in pending {
+                    if isolated && info.get("parentFrameId").is_none() {
+                        if let Some(root) = info["parentId"].as_str().and_then(|owner| trees.get(owner)).and_then(|tree| tree.pointer("/frameTree/frame/id")) {
+                            info["parentFrameId"] = root.clone();
+                        }
+                    }
                     let target = info.get("targetId").and_then(Value::as_str).ok_or_else(|| self.unverified())?;
                     let parent = info.get("parentFrameId").and_then(Value::as_str);
                     if parent.is_none_or(|parent| !nodes.contains_key(parent)) { remaining.push(info); continue }
                     let parent = parent.unwrap();
-                    if info.get("url").and_then(Value::as_str).is_none_or(|url| !frame_text_known(url)) || self.info_protected(&info, &[]) || self.protected_targets.contains(target) {
+                    if !selected_only && !info["url"].as_str().is_some_and(frame_text_known) { return Err(self.unverified()) }
+                    if self.info_protected(&info) || self.protected_targets.contains(target) {
                         nodes.entry(target.to_string()).or_insert_with(|| json!({"id":target,"parentId":parent}));
                     } else {
                         let mut tree = self.page_scope_tree(target, deadline)?;
                         let frame = tree.pointer_mut("/frameTree/frame").ok_or_else(|| self.unverified())?;
                         if frame.get("parentId").is_some_and(|id| id.as_str() != Some(parent)) { return Err(self.refusal()) }
                         frame["parentId"] = json!(parent);
-                        Self::page_scope_nodes(&tree["frameTree"], Some(parent), &mut nodes).ok_or_else(|| self.unverified())?;
+                        self.page_scope_nodes(&tree["frameTree"], Some(parent), &mut nodes).ok_or_else(|| self.unverified())?;
                         trees.insert(target.to_string(), tree);
                     }
                     infos.push(info);
@@ -312,7 +382,8 @@ impl Cdp {
             }
             #[cfg(test)]
             self.runtime_prepare_probe("inventory-unplaced-frames", json!({"unplaced_owned":pending.iter().any(|info| info.get("targetId").and_then(Value::as_str).is_some_and(|target| nodes.contains_key(target) || self.page_scope_owner(target).as_deref() == Some(id)))}));
-            if pending.iter().any(|info| info.get("targetId").and_then(Value::as_str).is_some_and(|target| nodes.contains_key(target) || self.page_scope_owner(target).as_deref() == Some(id))) { return Err(self.refusal()) }
+            if pending.iter().any(|info| info.get("targetId").and_then(Value::as_str).is_some_and(|target| nodes.contains_key(target) || self.page_scope_owner(target).as_deref() == Some(id))
+                || isolated && info["parentId"].as_str().is_some_and(|parent| infos.iter().any(|included| included["targetId"] == parent))) { return Err(self.refusal()) }
             if id == selected || infos.iter().any(|info| info.get("targetId").and_then(Value::as_str) == Some(selected)) {
                 if found.is_some() { return Err(self.refusal()) }
                 found = Some((infos, trees));
@@ -343,8 +414,6 @@ impl Cdp {
                 if left.is_zero() || self.raw_call("Page.enable", json!({}), Some(&session), left).is_err() {
                     self.page_scope_sessions.remove(target);
                     let _ = self.send("Target.detachFromTarget", json!({"sessionId":session}), None);
-                    self.guard_sessions.remove(&session);
-                    self.session_targets.remove(&session);
                     return Err(self.refusal());
                 }
                 session
@@ -368,7 +437,11 @@ impl Cdp {
         self.verify_document_order(&tree, Some(&session))?;
         #[cfg(test)]
         self.runtime_prepare_probe("renderer-frame-versions", json!({}));
-        if self.page_scope_versions(target, &tree)? {
+        let inherited = self.page_scope_versions(target, &tree)?;
+        let root = &tree["frameTree"]["frame"];
+        let opaque_srcdoc = root["url"] == "about:srcdoc" && matches!(root["securityOrigin"].as_str(), Some("://" | "null"))
+            && self.targets.get(target).is_some_and(|info| info["type"] == "iframe") && !self.opaque_srcdoc_context(&session, root);
+        if inherited || opaque_srcdoc {
             #[cfg(test)]
             self.runtime_prepare_probe("inherited-origin-replay", json!({}));
             self.context_proofs.retain(|(owner, _), _| owner != &session);
@@ -397,18 +470,18 @@ impl Cdp {
         Ok(tree)
     }
 
-    fn page_scope_nodes(node: &Value, parent: Option<&str>, nodes: &mut BTreeMap<String, Value>) -> Option<()> {
+    fn page_scope_nodes(&self, node: &Value, parent: Option<&str>, nodes: &mut BTreeMap<String, Value>) -> Option<()> {
         let frame = node.get("frame")?;
         let id = frame.get("id")?.as_str().filter(|id| frame_text_known(id))?;
         if nodes.len() >= MAX_FRAMES || parent.is_some_and(|parent| frame.get("parentId").is_some_and(|id| id.as_str() != Some(parent))) { return None }
         let mut frame = frame.clone();
         if let Some(parent) = parent { frame["parentId"] = json!(parent); }
         if let Some(previous) = nodes.get(id) {
-            if previous.get("parentId") != frame.get("parentId") { return None }
+            if previous.get("parentId") != frame.get("parentId") || self.frame_node_protected(previous) && !self.frame_node_protected(&frame) { return None }
         }
         nodes.insert(id.to_string(), frame);
         if let Some(children) = node.get("childFrames") {
-            for child in children.as_array()? { Self::page_scope_nodes(child, Some(id), nodes)?; }
+            for child in children.as_array()? { self.page_scope_nodes(child, Some(id), nodes)?; }
         }
         Some(())
     }
@@ -421,6 +494,11 @@ impl Cdp {
             if frame.get("parentId").and_then(Value::as_str) == Some(id) { children.push(Self::page_scope_join(child, nodes, visited)?); }
         }
         Some(json!({"frame":frame,"childFrames":children}))
+    }
+
+    fn opaque_srcdoc_context(&self, session: &str, frame: &Value) -> bool {
+        self.context_proofs.iter().any(|((owner, _), proof)| owner == session && proof.default && frame["id"] == proof.frame
+            && proof.loader.as_deref().is_some_and(|loader| !loader.is_empty() && frame["loaderId"] == loader) && matches!(proof.origin.as_str(), "null" | "://"))
     }
 
     fn page_scope_versions(&mut self, target: &str, tree: &Value) -> Result<bool, String> {
@@ -486,7 +564,7 @@ impl Cdp {
             let id = info.and_then(|info| info.get("targetId")).or_else(|| params.get("targetId")).and_then(Value::as_str).unwrap_or("");
             let previous = self.targets.get(id);
             if info.or(previous).and_then(|info| info.get("type")).and_then(Value::as_str) != Some("iframe") { return }
-            if info.is_some_and(|info| previous.is_some_and(|previous| ["url", "parentFrameId"].iter().all(|key| previous.get(*key) == info.get(*key)))) { return }
+            if info.is_some_and(|info| previous.is_some_and(|previous| ["url", "parentFrameId", "parentId"].iter().all(|key| previous.get(*key) == info.get(*key)))) { return }
             if let Some(page) = self.page_scope_owner(id) { pages.insert(page); }
             if let Some(page) = info.and_then(|info| info.get("parentFrameId")).and_then(Value::as_str).and_then(|parent| self.page_scope_owner(parent)) { pages.insert(page); }
             if pages.is_empty() && method == "Target.targetInfoChanged" && info.is_some_and(|info| previous.is_some_and(|previous| {

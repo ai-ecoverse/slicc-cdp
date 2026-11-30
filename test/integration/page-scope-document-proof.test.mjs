@@ -46,6 +46,10 @@ for (const own of [false, true]) {
         else await client.send(method, params, sessionId);
       }
       assert.equal(
+        fake.calls.slice(from).some((call) => call.method === 'DOM.describeNode'),
+        !own
+      );
+      assert.equal(
         fake.calls.slice(from).some((call) => call.method === 'Input.dispatchMouseEvent'),
         !own
       );

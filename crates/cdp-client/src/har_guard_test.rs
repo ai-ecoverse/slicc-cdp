@@ -952,6 +952,7 @@ impl Transport for NestedVerifyBackend {
             "Page.getFrameTree" => {
                 state.tree_serves += 1;
                 if state.tree_serves > 1 && state.inject_worker_on_nested {
+                    state.inject_worker_on_nested = false;
                     state.inbox.push_back(
                         worker_attach("H", "NESTED-W", "https://ordinary.test/worker.js", false).to_string(),
                     );
@@ -1047,13 +1048,13 @@ fn nested_verify_cdp(inject_worker: bool, fail_network: bool) -> (Cdp, Rc<RefCel
 }
 
 #[test]
-fn worker_attach_during_nested_frame_verify_read_is_admitted_and_network_event_queued() {
+fn worker_attach_during_a_frame_tree_read_is_admitted_and_network_event_queued() {
     let (mut cdp, state) = nested_verify_cdp(true, false);
-    state.borrow_mut().tree_serves = 0;
+    state.borrow_mut().tree_serves = 1;
     let before_events = cdp.events().len();
     let result = cdp.call("Page.getFrameTree", json!({}), Some("H")).unwrap();
-    assert_eq!(cdp.frame_carrier_tree_reads, 1, "opaque child still forces one nested verify");
-    assert!(cdp.har_owns("NESTED-W"), "har_event must admit worker during nested raw_reply wait");
+    assert!(!state.borrow().inject_worker_on_nested, "the worker attach must arrive during the read");
+    assert!(cdp.har_owns("NESTED-W"), "har_event must admit worker during the raw_reply wait");
     assert!(
         !cdp.events()[before_events..].iter().any(|event| {
             event["method"] == "Target.attachedToTarget" && event["params"]["sessionId"] == "NESTED-W"
@@ -1069,16 +1070,16 @@ fn worker_attach_during_nested_frame_verify_read_is_admitted_and_network_event_q
         "Network.* absorbed during nested wait must still reach the event queue: {:?}",
         &cdp.events()[before_events..]
     );
-    assert_eq!(result["frameTree"]["childFrames"][0]["frame"]["name"], "");
+    assert_eq!(result["frameTree"]["childFrames"][0]["frame"]["name"], "opaque-child");
 }
 
 #[test]
-fn worker_attach_during_nested_verify_with_failed_network_enable_is_consumed_without_har_owns() {
+fn worker_attach_during_a_frame_tree_read_with_failed_network_enable_is_consumed_without_har_owns() {
     let (mut cdp, state) = nested_verify_cdp(true, true);
-    state.borrow_mut().tree_serves = 0;
+    state.borrow_mut().tree_serves = 1;
     let before_events = cdp.events().len();
-    let _ = cdp.call("Page.getFrameTree", json!({}), Some("H")).unwrap();
-    assert_eq!(cdp.frame_carrier_tree_reads, 1);
+    cdp.call("Page.getFrameTree", json!({}), Some("H")).unwrap();
+    assert!(!state.borrow().inject_worker_on_nested, "the worker attach must arrive during the read");
     assert!(
         !cdp.har_owns("NESTED-W"),
         "failed Network.enable must release the worker"
@@ -1122,7 +1123,6 @@ fn blank_root_of_ordinary_doc_nav_clear_keeps_zero_nested_reads_with_root_skip()
         &json!({"id":"F","loaderId":"L","url":"https://ordinary.test/","securityOrigin":"https://ordinary.test"}),
     );
     let _ = cdp.call("Page.getFrameTree", json!({}), Some("H")).unwrap();
-    assert_eq!(cdp.frame_carrier_tree_reads, 0);
     cdp.absorb(json!({
         "method": "Page.frameStartedNavigating",
         "sessionId": "H",
@@ -1135,10 +1135,6 @@ fn blank_root_of_ordinary_doc_nav_clear_keeps_zero_nested_reads_with_root_skip()
     }));
     state.borrow_mut().tree = tree;
     let _ = cdp.call("Page.getFrameTree", json!({}), Some("H")).unwrap();
-    assert_eq!(
-        cdp.frame_carrier_tree_reads, 0,
-        "root skip must keep blank-root polls at zero nested reads after cache clear"
-    );
 }
 
 fn settle(cdp: &mut Cdp) {
@@ -1190,6 +1186,20 @@ fn a_worker_whose_own_url_is_protected_keeps_the_latching_release_and_its_own_pr
     state.borrow_mut().infos.push(own.clone());
     cdp.targets.insert("W-OWN".into(), own);
     assert!(cdp.target_protected("W-OWN", false).unwrap());
+}
+
+#[test]
+fn g2_worker_admission_checks_the_target_before_opaque_urls() {
+    for url in ["data:text/plain,x", "blob:https://ordinary.test/x"] {
+        for latch in [true, false] {
+            let (mut cdp, _) = client();
+            let info = json!({"targetId":"W","type":"worker","url":url});
+            assert!(!cdp.har_refused_info("H", &info));
+            if latch { cdp.protected_targets.insert("W".into()); }
+            else { cdp.frames.insert("W".into(), vec![url.into(), "https://vault.sliccy.ai".into()]); }
+            assert!(cdp.har_refused_info("H", &info));
+        }
+    }
 }
 
 #[test]

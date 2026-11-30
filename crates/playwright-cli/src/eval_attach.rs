@@ -204,13 +204,26 @@ impl Holder<'_> {
         let child = !ancestors.is_empty();
         let origin = text(frame, "securityOrigin");
         let requested = !child || self.same_origin && origin == chain[0].text("securityOrigin") || self.origins.iter().any(|wanted| wanted == origin);
-        let reason = if child && crate::eval_frames::verify(cdp, &chain).is_err() { Some("guard") }
+        let withheld_here = child && crate::eval_frames::positive_origin(cdp, &frame["securityOrigin"]);
+        let reason = if child && (withheld_here || crate::eval_frames::verify(cdp, &chain).is_err()) { Some("guard") }
             else if !requested { Some("origin-not-requested") }
             else if child && origin != chain[0].text("securityOrigin") && !self.cross_origin { Some(crate::eval_frames::UNAVAILABLE) }
             else { None };
         if let Some(reason) = reason {
             self.refuse_document(target, frame, &chain, text(frame, "loaderId"), reason)?;
-            if reason == "guard" { return Ok(()) }
+            if reason == "guard" {
+                if !withheld_here || (!self.same_origin && self.origins.is_empty()) { return Ok(()) }
+                let mut withheld = ancestors.to_vec();
+                withheld.push(crate::eval_frames::Document::withheld_local(&tab.target, &tab.session, frame));
+                if crate::eval_frames::verify(cdp, &withheld).is_err() { return Ok(()) }
+                let placeholder = withheld.last().unwrap().frame.clone();
+                for node in node["childFrames"].as_array().cloned().unwrap_or_default() {
+                    if !infos.iter().any(|info| info["type"] == "iframe" && info["targetId"] == node["frame"]["id"] && info["parentFrameId"] == frame["id"]) {
+                        self.visit(cdp, target, tab, &node, &withheld, infos)?;
+                    }
+                }
+                return self.remote(cdp, target, tab, &placeholder, &withheld, infos);
+            }
         } else {
             self.document(cdp, target, tab, frame, &chain)?;
         }
@@ -225,6 +238,10 @@ impl Holder<'_> {
                 self.visit(cdp, target, tab, node, &chain, infos)?;
             }
         }
+        self.remote(cdp, target, tab, frame, &chain, infos)
+    }
+
+    fn remote(&mut self, cdp: &mut Cdp, target: &str, tab: &mut Tab, frame: &Value, chain: &[crate::eval_frames::Document], infos: &[Value]) -> Result<(), String> {
         let remote: Vec<_> = infos.iter().filter(|info| info["type"] == "iframe" && info["parentFrameId"] == frame["id"]).collect();
         for info in remote {
             let id = text(info, "targetId");
@@ -232,15 +249,22 @@ impl Holder<'_> {
             let origin = url::Url::parse(text(info, "url")).ok().map(|url| url.origin().ascii_serialization()).unwrap_or_default();
             let seed = json!({"id":id,"parentId":frame["id"],"securityOrigin":origin});
             if cdp.is_protected_target(id) || !browser::ordinary_frame_url(cdp.guard(), text(info, "url")) {
-                self.refuse_document(target, &seed, &chain, "blocked", "guard")?;
+                self.refuse_document(target, &seed, chain, "blocked", "guard")?;
+                if cdp.is_protected_target(id) && crate::eval_frames::positive_origin(cdp, &info["url"]) && chain.len() < 64 {
+                    let mut withheld = chain.to_vec();
+                    withheld.push(crate::eval_frames::Document::withheld(id, &frame["id"]));
+                    if crate::eval_frames::verify(cdp, &withheld).is_err() { continue }
+                    let placeholder = withheld.last().unwrap().frame.clone();
+                    self.remote(cdp, target, tab, &placeholder, &withheld, infos)?;
+                }
                 continue;
             }
             let requested = self.same_origin && origin == chain[0].text("securityOrigin") || self.origins.contains(&origin);
             if origin != chain[0].text("securityOrigin") && !self.cross_origin {
-                self.refuse_document(target, &seed, &chain, "blocked", if requested { crate::eval_frames::UNAVAILABLE } else { "origin-not-requested" })?;
+                self.refuse_document(target, &seed, chain, "blocked", if requested { crate::eval_frames::UNAVAILABLE } else { "origin-not-requested" })?;
                 continue;
             }
-            if tab.children.len() >= 256 && !tab.children.contains_key(id) { self.refuse_document(target, &seed, &chain, "blocked", "guard")?; continue; }
+            if tab.children.len() >= 256 && !tab.children.contains_key(id) { self.refuse_document(target, &seed, chain, "blocked", "guard")?; continue; }
             let opened = if let Some(child) = tab.children.remove(id) { Ok(child) } else {
                 let seen = cdp.events().len();
                 cdp::attach(cdp, id).and_then(|session| {
@@ -254,12 +278,12 @@ impl Holder<'_> {
                     if let Ok(tree) = cdp.call("Page.getFrameTree", json!({}), Some(&child.session)) {
                         snapshot(cdp, &mut child);
                         if tree["frameTree"]["frame"]["id"] == id && tree["frameTree"]["frame"]["parentId"] == frame["id"] {
-                            self.visit(cdp, target, &mut child, &tree["frameTree"], &chain, infos)?;
-                        } else { self.refuse_document(target, &seed, &chain, "blocked", "guard")?; }
-                    } else { self.refuse_document(target, &seed, &chain, "blocked", "guard")?; }
+                            self.visit(cdp, target, &mut child, &tree["frameTree"], chain, infos)?;
+                        } else { self.refuse_document(target, &seed, chain, "blocked", "guard")?; }
+                    } else { self.refuse_document(target, &seed, chain, "blocked", "guard")?; }
                     tab.children.insert(id.to_string(), child);
                 }
-                Err(_) => self.refuse_document(target, &seed, &chain, "blocked", "guard")?,
+                Err(_) => self.refuse_document(target, &seed, chain, "blocked", "guard")?,
             }
         }
         Ok(())
