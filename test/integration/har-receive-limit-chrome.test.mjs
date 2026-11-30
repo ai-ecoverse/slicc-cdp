@@ -171,6 +171,56 @@ function line(report) {
   ].join(' ');
 }
 
+function holderTimeline(connections, started, stopRequestedAt, holderEndedAt) {
+  const byTime = (a, b) => a.at - b.at;
+  const stamp = ({ sessionId, at }) => ({ s: sessionId?.slice(-6) ?? null, at: at - started });
+  const answered = (entry) => entry.reply !== null && entry.reply <= holderEndedAt;
+  const unanswered = connections
+    .flatMap((peer) =>
+      peer.timeline
+        .filter((entry) => entry.at <= holderEndedAt && !answered(entry))
+        .map((entry) => ({
+          method: entry.method,
+          ageMs: holderEndedAt - entry.at,
+          ...stamp(entry),
+          c: peer.index,
+        }))
+    )
+    .sort(byTime);
+  const recent = connections
+    .flatMap((peer) => peer.timeline)
+    .filter((entry) => entry.at >= started - 5000 && entry.at <= holderEndedAt)
+    .sort(byTime);
+  const kept = recent.length > 400 ? [...recent.slice(0, 200), ...recent.slice(-200)] : recent;
+  const withheld = connections
+    .flatMap((peer) => peer.withheldLog)
+    .filter((event) => typeof event.method === 'string' && event.at >= stopRequestedAt)
+    .sort(byTime);
+  return {
+    stopRequestedAt: stopRequestedAt - started,
+    holderEndedAt: holderEndedAt - started,
+    entries: kept.map((entry) => ({
+      m: entry.method,
+      ...stamp(entry),
+      reply: answered(entry) ? entry.reply - started : null,
+      err: answered(entry) && entry.err,
+    })),
+    ...(kept.length < recent.length && {
+      truncated: { kept: kept.length, dropped: recent.length - kept.length },
+    }),
+    unansweredCount: unanswered.length,
+    unanswered,
+    withheldAfterStop: {
+      counts: counts(withheld.map((event) => event.method)),
+      first: withheld.slice(0, 20).map((event) => ({
+        m: event.method,
+        ...stamp(event),
+        ...(event.targetId !== undefined && { t: event.targetId.slice(-6) }),
+      })),
+    },
+  };
+}
+
 async function scenario(mode) {
   const home = await mkdtemp(path.join(tmpdir(), `slicc-har-receive-chrome-${mode}-`));
   const fixture = await servers();
@@ -203,6 +253,7 @@ async function scenario(mode) {
     proxy = await receiveProxy(browser.wsUrl);
     const file = path.join(home, `${mode}.har`);
     held = harHolder(proxy.url, ['har-start', '--tab', target, file], home, { killMs: 240000 });
+    const holderEndTime = mode === 'forced' ? null : held.ended.then(() => Date.now());
     await within('holder ready', 30000, held.event('ready'));
     await within('holder paused', 30000, held.event('paused'));
     const startLoad = observer.event('Page.loadEventFired', driver);
@@ -270,7 +321,13 @@ async function scenario(mode) {
           message.params?.targetInfo?.type === 'worker'
       )
     );
-    proxy.withhold((message) => typeof message.method === 'string');
+    const protectedDocumentPause = (message) =>
+      message.method === 'Fetch.requestPaused' &&
+      message.params?.resourceType === 'Document' &&
+      message.params?.responseStatusCode === undefined &&
+      String(message.params?.request?.url).startsWith('http://seven.sliccy.ai:');
+    if (mode === 'graceful-visible') proxy.withhold(protectedDocumentPause);
+    else proxy.withhold((message) => typeof message.method === 'string');
     await observer.send(
       'Runtime.evaluate',
       {
@@ -282,13 +339,7 @@ async function scenario(mode) {
     const document = await within(
       'the protected Document pause',
       30000,
-      proxy.withheldMatching(
-        (message) =>
-          message.method === 'Fetch.requestPaused' &&
-          message.params?.resourceType === 'Document' &&
-          message.params?.responseStatusCode === undefined &&
-          String(message.params?.request?.url).startsWith('http://seven.sliccy.ai:')
-      )
+      proxy.withheldMatching(protectedDocumentPause)
     );
     report.pauses = {
       responseOnRecording: response.sessionId === recording,
@@ -316,6 +367,7 @@ async function scenario(mode) {
         null,
     });
     const beforeDisconnect = outcomes();
+    let stopRequestedAt;
     const started = Date.now();
     if (mode === 'forced') {
       await within(
@@ -324,10 +376,10 @@ async function scenario(mode) {
         proxy.injectOn((message) => message.method === 'Page.getFrameTree')
       );
     } else {
-      const stopStarted = Date.now();
+      stopRequestedAt = Date.now();
       const stop = await harCommand(browser.wsUrl, ['har-stop'], home);
       report.stopCode = stop.code;
-      report.stopMs = Date.now() - stopStarted;
+      report.stopMs = Date.now() - stopRequestedAt;
       report.stopStderr = stop.stderr.trim();
     }
     const ended = await within('holder exit', 120000, held.ended);
@@ -337,6 +389,15 @@ async function scenario(mode) {
       proxy.until(() => connection.closed)
     );
     report.closeMs = Date.now() - started;
+    if (holderEndTime) {
+      const timeline = holderTimeline(
+        proxy.connections,
+        started,
+        stopRequestedAt,
+        await holderEndTime
+      );
+      console.log(`HAR-RECEIVE-CHROME-TIMELINE mode=${mode} ${JSON.stringify(timeline)}`);
+    }
     const stopped = held.events().at(-1);
     report.reason = stopped?.reason;
     report.exit = ended.code;
@@ -478,4 +539,11 @@ test('a receive limit forced by a frame above 12 MiB with response, document and
   assert.ok(
     !urls(forced.archive).some((url) => url.endsWith('/held') || url.includes('seven.sliccy.ai'))
   );
+  try {
+    await scenario('graceful-visible');
+  } catch (error) {
+    t.diagnostic(
+      `graceful-visible observation unresolved, not asserted: ${String(error.message).split('\n')[0]}`
+    );
+  }
 });
