@@ -633,6 +633,7 @@ checksum = "1e9a27b2d68e460d5607ae76ca694cce27710b74a17d2845fe37bbbadf9f5a81"
 dependencies = [
  "serde",
  "serde_json",
+ "url",
 ]
 
 [[package]]

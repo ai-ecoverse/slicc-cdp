@@ -130,6 +130,23 @@ fn extension_frame_visibility_gates_capture_without_locking_page_reads() {
 }
 
 #[test]
+fn invalid_engine_keeps_extension_exemptions_from_opening_the_page() {
+    let (mut cdp, session, browser) = extension_frame_client(true, false);
+    cdp.call("DOM.getDocument", json!({}), Some(&session)).unwrap();
+    assert_eq!(cdp.extension_frames["T"], ["EXT"]);
+    let listed = cdp.call("Target.getTargets", json!({}), None).unwrap();
+    assert!(listed["targetInfos"].as_array().unwrap().iter().any(|t| t["targetId"] == "T"));
+    cdp.page_scope_owners.insert("unbound".into(), "T".into());
+    cdp.protect_origins(&["not an origin"]);
+    browser.borrow_mut().calls.clear();
+    assert!(!cdp.unbound_protected_iframe_shadows_owner("unbound", &[extension_frame_target()]));
+    assert_eq!(cdp.extension_gate("DOM.getDocument", "T").unwrap_err(), "slicc: refused: invalid protection rules");
+    assert!(cdp.call("DOM.getDocument", json!({}), Some(&session)).unwrap_err().starts_with("slicc: refused:"));
+    assert!(!browser.borrow().calls.iter().any(|c| c["method"] == "DOM.getDocument"));
+    assert_eq!(cdp.call("Target.getTargets", json!({}), None).unwrap()["targetInfos"], json!([]));
+}
+
+#[test]
 fn extension_frame_added_or_revealed_during_capture_discards_the_pixels() {
     for present in [false, true] {
         let (mut cdp, session, browser) = extension_frame_client(present, false);
