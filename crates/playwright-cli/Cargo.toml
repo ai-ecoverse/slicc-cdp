@@ -19,6 +19,10 @@ name = "slicc_cdp"
 name = "playwright-cli"
 path = "src/main.rs"
 
+[[test]]
+name = "har_enospc_probe"
+path = "../../test/integration/har_enospc_probe.rs"
+
 [dependencies]
 cdp-client = { package = "slicc-cdp-client", path = "../cdp-client", version = "0.0.0" }
 discovery = { package = "slicc-discovery", path = "../discovery", version = "0.0.0" }

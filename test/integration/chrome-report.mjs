@@ -50,6 +50,7 @@ export const CHROME_FILES = new Set(
     'guard-setup-budget',
     'har-chrome',
     'har-receive-limit-chrome',
+    'har-stream-probe-chrome',
     'har-tls-chrome',
     'har-wire-chrome',
     'har-worker-chrome',
