@@ -141,7 +141,11 @@ test('isProtectedUrl covers seven, vault, extension, error pages; fail closed', 
   assert.equal(isProtectedUrl('https://lars.sliccy.ai/'), true);
   assert.equal(isProtectedUrl('https://vault.sliccy.ai/'), true);
   assert.equal(isProtectedUrl('http://www.sliccy.ai/x'), true);
-  assert.equal(isProtectedUrl('https://sliccy.ai./'), true);
+  assert.equal(isProtectedUrl('https://sliccy.ai./'), false);
+  assert.equal(isProtectedUrl('https://main--seven.sliccy.ai/'), true);
+  assert.equal(isProtectedUrl('https://ordinary.sliccy.ai/'), true);
+  assert.equal(isProtectedUrl('https://echo.sliccy.ai/'), false);
+  assert.equal(isProtectedUrl('https://a.b.sliccy.ai/'), false);
   assert.equal(isProtectedUrl('chrome-extension://abcd/page.html'), true);
   assert.equal(isProtectedUrl('chrome-error://chromewebdata/'), true);
   assert.equal(isProtectedUrl('file:///tmp/x'), true);

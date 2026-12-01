@@ -22,7 +22,7 @@ const { default: browser, REFUSAL } = await import('../../packages/sliccy-browse
 hook.deregister();
 
 const guardedOrigins = [
-  'https://lease-pilot.sliccy.ai',
+  'https://main--seven.sliccy.ai',
   'https://seven.sliccy.ai',
   'https://vault.sliccy.ai',
 ];

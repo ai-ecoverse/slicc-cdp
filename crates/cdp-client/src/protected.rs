@@ -1,5 +1,6 @@
 use slicc_browsers::engine::{Engine, TargetFacts};
-use slicc_browsers::{Catalog, ProtectedOrigins, CATALOG};
+use slicc_browsers::{Catalog, ProtectedOrigins, ProtectedZone, CATALOG};
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 use url::Url;
@@ -134,9 +135,9 @@ impl Protected {
     }
 
     pub(crate) fn redaction_host(&self, host: &str) -> bool {
-        let host = host.trim_end_matches('.').to_ascii_lowercase();
-        self.engine.is_none() || self.rules.hosts.contains(&host) || self.extra_hosts.contains(&host)
-            || self.rules.domains.iter().any(|domain| under(&host, domain))
+        let canonical = if host.is_ascii() { None } else { url::Host::parse(host).ok().map(|h| h.to_string()) };
+        let host = canonical.as_deref().unwrap_or(host).trim_end_matches('.').to_ascii_lowercase();
+        self.engine.is_none() || self.rules.protects_host(&host) || self.extra_hosts.contains(&host)
     }
 
     pub fn url_read_only(&self, text: &str) -> bool {
@@ -252,7 +253,31 @@ impl Protected {
         self.guards(|e| e.storage_key(key).protected)
     }
 
+    pub(crate) fn fetch_pattern(&self, pattern: &str) -> bool {
+        let mut chars = pattern.chars();
+        let mut glob = String::new();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '#' => break,
+                '\\' => match chars.next() {
+                    Some('?' | '#') => break,
+                    Some(literal) => {
+                        if matches!(literal, '*' | '\\' | '{') { glob.push('\\'); }
+                        glob.push(literal);
+                    }
+                    None => break,
+                },
+                other => glob.push(other),
+            }
+        }
+        self.named_pattern(&glob, true)
+    }
+
     pub fn pattern(&self, pattern: &str) -> bool {
+        self.named_pattern(pattern, false)
+    }
+
+    fn named_pattern(&self, pattern: &str, fetch: bool) -> bool {
         let lowered = pattern.to_ascii_lowercase();
         if self.engine.is_none() || self
             .rules
@@ -269,10 +294,15 @@ impl Protected {
             .chain(self.rules.hosts.iter())
             .chain(self.extra_hosts.iter())
             .collect();
-        if pattern_hosts(&lowered)
-            .iter()
-            .any(|host| names.iter().any(|name| host_reaches(host, name)))
-        {
+        if pattern_authorities(&lowered, fetch).any(|authority| {
+            if fetch && authority.contains('?') && authority.chars().any(|ch| ch.is_alphanumeric() || ch == '.') {
+                return true;
+            }
+            authority_host(authority).is_some_and(|host| {
+                names.iter().any(|name| host_reaches(&host, name))
+                    || self.rules.zones.iter().any(|zone| zone_reaches(&host, zone))
+            })
+        }) {
             return true;
         }
         let literal: String = pattern
@@ -336,25 +366,16 @@ impl Protected {
     }
 }
 
-fn pattern_hosts(pattern: &str) -> Vec<String> {
-    if let Some(index) = pattern.find("://") {
-        let scheme = &pattern[..index];
-        if !scheme.is_empty()
-            && scheme.chars().all(|ch| {
-                ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.' | '*' | '{' | '}' | ',')
-            })
-        {
-            let rest = &pattern[index + 3..];
-            let end = rest.find(['/', '#', '?']).unwrap_or(rest.len());
-            return authority_host(&rest[..end]).into_iter().collect();
-        }
-    }
-    let end = pattern.find(['#', '?']).unwrap_or(pattern.len());
-    pattern[..end]
-        .split('/')
-        .filter_map(authority_host)
-        .filter(|host| host.contains('.'))
-        .collect()
+fn pattern_authorities(pattern: &str, fetch: bool) -> impl Iterator<Item = &str> {
+    let prefix = if fetch { pattern } else { pattern.split(['#', '?']).next().unwrap_or("") };
+    let authority = prefix.split_once("://").filter(|(scheme, _)| {
+        !scheme.is_empty() && scheme.chars().all(|ch| {
+            ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.' | '*' | '{' | '}' | ',') || fetch && ch == '?'
+        })
+    }).map(|(_, rest)| rest.split('/').next().unwrap_or(""));
+    authority.unwrap_or(prefix).split('/').filter(move |part| {
+        authority.is_some() || part.contains('.') || fetch && part.contains('?')
+    })
 }
 
 fn authority_host(authority: &str) -> Option<String> {
@@ -426,6 +447,73 @@ fn host_glob(glob: &[u8], text: &[u8]) -> bool {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ZoneLabel {
+    Empty,
+    Listed(String),
+    Free,
+}
+
+fn zone_reaches(glob: &str, zone: &ProtectedZone) -> bool {
+    let suffix = zone.domain.to_ascii_lowercase().into_bytes();
+    let listed: Vec<String> = zone.unprotected_labels.iter().map(|label| label.to_ascii_lowercase()).collect();
+    let push = |label: &ZoneLabel, ch: u8| {
+        let text = match label {
+            ZoneLabel::Free => return ZoneLabel::Free,
+            ZoneLabel::Empty => (ch as char).to_string(),
+            ZoneLabel::Listed(text) => format!("{text}{}", ch as char),
+        };
+        if listed.iter().any(|item| item.starts_with(&text)) { ZoneLabel::Listed(text) } else { ZoneLabel::Free }
+    };
+    let step = |label: &ZoneLabel, done: Option<usize>, ch: Option<u8>| -> Vec<(ZoneLabel, Option<usize>)> {
+        match (done, ch) {
+            (None, Some(b'.')) if *label != ZoneLabel::Empty => vec![(label.clone(), Some(0))],
+            (None, Some(b'.')) => Vec::new(),
+            (None, Some(ch)) => vec![(push(label, ch), None)],
+            (None, None) if *label == ZoneLabel::Empty => vec![(ZoneLabel::Free, None)],
+            (None, None) => vec![(ZoneLabel::Free, None), (label.clone(), Some(0))],
+            (Some(at), Some(ch)) if suffix.get(at) == Some(&ch) => vec![(label.clone(), Some(at + 1))],
+            (Some(at), None) if at < suffix.len() => vec![(label.clone(), Some(at + 1))],
+            _ => Vec::new(),
+        }
+    };
+    let glob = glob.as_bytes();
+    let mut seen = HashSet::new();
+    let mut stack = vec![(0, ZoneLabel::Empty, None)];
+    while let Some(state) = stack.pop() {
+        if !seen.insert(state.clone()) {
+            continue;
+        }
+        let (at, label, done): (usize, ZoneLabel, Option<usize>) = state;
+        let Some(&token) = glob.get(at) else {
+            let free = match &label {
+                ZoneLabel::Free => true,
+                ZoneLabel::Listed(text) => !listed.contains(text),
+                ZoneLabel::Empty => false,
+            };
+            if free && done == Some(suffix.len()) {
+                return true;
+            }
+            continue;
+        };
+        let close = (token == b'{').then(|| glob[at + 1..].iter().position(|ch| *ch == b'}')).flatten();
+        match token {
+            b'*' | b'{' if token == b'*' || close.is_some() => {
+                let after = close.map_or(at + 1, |close| at + close + 2);
+                stack.push((after, label.clone(), done));
+                stack.extend(step(&label, done, None).into_iter().map(|(label, done)| (at, label, done)));
+            }
+            b'?' => stack.extend(step(&label, done, None).into_iter().map(|(label, done)| (at + 1, label, done))),
+            b'\\' => match glob.get(at + 1) {
+                Some(&ch) => stack.extend(step(&label, done, Some(ch)).into_iter().map(|(label, done)| (at + 2, label, done))),
+                None => stack.push((glob.len(), label, done)),
+            },
+            ch => stack.extend(step(&label, done, Some(ch)).into_iter().map(|(label, done)| (at + 1, label, done))),
+        }
+    }
+    false
+}
+
 pub fn canonical_cookie_domain(domain: &str) -> Option<String> {
     if domain.is_empty() || domain.chars().any(|ch| ch.is_whitespace() || matches!(ch, '/' | '\\' | '@' | '?' | '#')) {
         return None;
@@ -468,11 +556,18 @@ fn origin_of(url: &Url) -> Option<String> {
     })
 }
 
-fn under(host: &str, domain: &str) -> bool {
-    host == domain || host.ends_with(&format!(".{domain}"))
+#[cfg(test)]
+#[allow(deprecated)]
+pub(crate) fn blanket_rules() -> ProtectedOrigins {
+    let mut rules = slicc_browsers::catalog().protected_origins;
+    rules.domains = vec!["sliccy.ai".into()];
+    rules.zones.clear();
+    rules.kept_origins = vec!["https://lease-pilot.sliccy.ai".into()];
+    rules
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::{Opener, Protected};
     use slicc_browsers::protected::{
@@ -587,11 +682,18 @@ mod tests {
         }
     }
 
+    fn listed(kept: &[&str]) -> Protected {
+        let mut rules = slicc_browsers::catalog().protected_origins;
+        rules.hosts.push("kept.example.test".into());
+        rules.kept_origins = kept.iter().map(|origin| origin.to_string()).collect();
+        Protected::with_rules(rules, &[])
+    }
+
     #[test]
     fn every_kept_vector_matches_slicc_browsers() {
         let guard = guard();
         let all = vectors().kept;
-        assert_eq!(all.len(), 33);
+        assert!(all.is_empty());
         for vector in all {
             assert_eq!(guard.kept_origin(&vector.url), vector.kept, "{vector:?}");
         }
@@ -601,19 +703,35 @@ mod tests {
     fn every_kept_target_vector_matches_slicc_browsers() {
         let guard = guard();
         let all = vectors().kept_targets;
-        assert_eq!(all.len(), 21);
+        assert!(all.is_empty());
         for vector in all {
             assert_eq!(guard.kept_target(&vector.url, vector.context_origin.as_deref()), vector.kept, "{vector:?}");
         }
     }
 
     #[test]
-    fn kept_target_holds_for_every_inheriting_url_with_the_exact_context_origin() {
+    fn the_kept_vectors_and_the_kept_list_are_retired_and_lease_pilot_is_ordinary() {
+        let all = vectors();
+        assert!(all.kept.is_empty() && all.kept_targets.is_empty());
+        assert!(slicc_browsers::catalog().protected_origins.kept_origins.is_empty());
         let guard = guard();
+        let blanket = Protected::with_rules(super::blanket_rules(), &[]);
+        for url in ["https://lease-pilot.sliccy.ai/", "https://lease-pilot.sliccy.ai/os/x", "https://lease-pilot.sliccy.ai/auth/callback", "HTTPS://LEASE-PILOT.SLICCY.AI./"] {
+            assert!(!guard.url(url) && !guard.kept_origin(url) && !guard.kept_target(url, None), "{url}");
+            assert!(blanket.url(url) && blanket.kept_origin(url) && blanket.kept_target(url, None), "{url}");
+        }
+        assert!(!guard.kept_target("about:blank", Some("https://lease-pilot.sliccy.ai")));
+        assert!(blanket.kept_target("about:blank", Some("https://lease-pilot.sliccy.ai")));
+    }
+
+    #[test]
+    fn kept_target_holds_for_every_inheriting_url_with_the_exact_context_origin() {
+        let guard = listed(&["https://kept.example.test"]);
         for url in ["about:blank", "about:srcdoc", ""] {
-            assert!(guard.kept_target(url, Some("https://lease-pilot.sliccy.ai")), "{url:?}");
+            assert!(guard.kept_target(url, Some("https://kept.example.test")), "{url:?}");
             assert!(!guard.kept_target(url, None), "{url:?}");
             assert!(!guard.kept_target(url, Some("https://seven.sliccy.ai")), "{url:?}");
+            assert!(!Protected::default().kept_target(url, Some("https://lease-pilot.sliccy.ai")), "{url:?}");
         }
     }
 
@@ -640,57 +758,46 @@ mod tests {
 
     #[test]
     fn kept_origins_are_catalog_driven() {
-        let rules = slicc_browsers::catalog().protected_origins;
-        assert_eq!(rules.kept_origins, vec!["https://lease-pilot.sliccy.ai".to_string()]);
-        let pilot: Vec<String> = vectors().kept.into_iter().filter(|vector| vector.kept).map(|vector| vector.url).collect();
-        assert!(!pilot.is_empty());
-        let listed = Protected::with_rules(rules.clone(), &[]);
-        let mut cleared = rules.clone();
-        cleared.kept_origins.clear();
-        let cleared = Protected::with_rules(cleared, &[]);
-        for url in &pilot {
-            assert!(listed.kept_origin(url), "{url}");
+        assert!(slicc_browsers::catalog().protected_origins.kept_origins.is_empty());
+        let listed_guard = listed(&["https://kept.example.test"]);
+        let cleared = listed(&[]);
+        for url in ["https://kept.example.test/", "https://kept.example.test", "https://kept.example.test/os/x", "HTTPS://KEPT.EXAMPLE.TEST./", "https://user:secret@kept.example.test/", "https://kept.example.test:443/"] {
+            assert!(listed_guard.kept_origin(url), "{url}");
             assert!(!cleared.kept_origin(url), "{url}");
             assert!(!cleared.kept_target(url, None), "{url}");
         }
-        assert!(listed.kept_target("about:blank", Some("https://lease-pilot.sliccy.ai")));
-        assert!(!cleared.kept_target("about:blank", Some("https://lease-pilot.sliccy.ai")));
-        let mut invalid = rules.clone();
-        invalid.kept_origins = vec![
-            "http://lease-pilot.sliccy.ai".into(),
-            "https://lease-pilot.sliccy.ai:8443".into(),
-            "wss://lease-pilot.sliccy.ai".into(),
-            "not an origin".into(),
-            "".into(),
-            "https://".into(),
-        ];
-        let invalid = Protected::with_rules(invalid, &[]);
-        for url in ["https://lease-pilot.sliccy.ai/", "http://lease-pilot.sliccy.ai/", "https://lease-pilot.sliccy.ai:8443/", "wss://lease-pilot.sliccy.ai/"] {
+        assert!(listed_guard.kept_target("about:blank", Some("https://kept.example.test")));
+        assert!(!cleared.kept_target("about:blank", Some("https://kept.example.test")));
+        let invalid = listed(&["http://kept.example.test", "https://kept.example.test:8443", "wss://kept.example.test", "not an origin", "", "https://"]);
+        for url in ["https://kept.example.test/", "http://kept.example.test/", "https://kept.example.test:8443/", "wss://kept.example.test/"] {
             assert!(!invalid.kept_origin(url), "{url}");
         }
-        for origin in ["https://lease-pilot.sliccy.ai", "http://lease-pilot.sliccy.ai", "https://lease-pilot.sliccy.ai:8443", "not an origin", ""] {
+        for origin in ["https://kept.example.test", "http://kept.example.test", "https://kept.example.test:8443", "not an origin", ""] {
             assert!(!invalid.kept_target("about:blank", Some(origin)), "{origin}");
         }
-        let mut written = rules.clone();
-        written.kept_origins = vec!["HTTPS://Lease-Pilot.SLICCY.AI./".into(), "https://vault.sliccy.ai:443".into()];
-        let written = Protected::with_rules(written, &[]);
-        assert!(written.kept_origin("https://lease-pilot.sliccy.ai/"));
+        let written = listed(&["HTTPS://Kept.Example.TEST./", "https://vault.sliccy.ai:443", "https://main--seven.sliccy.ai"]);
+        assert!(written.kept_origin("https://kept.example.test/"));
         assert!(written.kept_origin("https://vault.sliccy.ai/x"));
-        assert!(written.kept_target("about:blank", Some("https://lease-pilot.sliccy.ai")));
+        assert!(written.kept_origin("https://main--seven.sliccy.ai/"));
+        assert!(written.kept_target("about:blank", Some("https://kept.example.test")));
         assert!(written.kept_target("about:srcdoc", Some("https://vault.sliccy.ai")));
+        assert!(written.kept_target("about:srcdoc", Some("https://main--seven.sliccy.ai")));
     }
 
     #[test]
     fn a_listed_origin_outside_the_protected_rules_is_not_kept() {
         let mut rules = slicc_browsers::catalog().protected_origins;
-        rules.kept_origins = vec!["https://kept.example.test".into(), "https://lease-pilot.sliccy.ai".into()];
+        rules.kept_origins = ["https://kept.example.test", "https://lease-pilot.sliccy.ai", "https://echo.sliccy.ai", "https://a.b.sliccy.ai", "https://sliccy.ai", "https://main--seven.sliccy.ai"].map(String::from).to_vec();
         let guard = Protected::with_rules(rules, &[]);
-        assert!(!guard.url("https://kept.example.test/"));
-        assert!(!guard.kept_origin("https://kept.example.test/"));
-        assert!(!guard.kept_target("https://kept.example.test/", None));
-        assert!(!guard.kept_target("about:blank", Some("https://kept.example.test")));
-        assert!(guard.kept_origin("https://lease-pilot.sliccy.ai/"));
-        assert!(guard.kept_target("about:blank", Some("https://lease-pilot.sliccy.ai")));
+        for origin in ["https://kept.example.test", "https://lease-pilot.sliccy.ai", "https://echo.sliccy.ai", "https://a.b.sliccy.ai", "https://sliccy.ai"] {
+            let url = format!("{origin}/");
+            assert!(!guard.url(&url), "{url}");
+            assert!(!guard.kept_origin(&url), "{url}");
+            assert!(!guard.kept_target(&url, None), "{url}");
+            assert!(!guard.kept_target("about:blank", Some(origin)), "{origin}");
+        }
+        assert!(guard.kept_origin("https://main--seven.sliccy.ai/"));
+        assert!(guard.kept_target("about:blank", Some("https://main--seven.sliccy.ai")));
         let own = Protected::with_rules(
             {
                 let mut rules = slicc_browsers::catalog().protected_origins;
@@ -780,7 +887,8 @@ mod tests {
             "https://SEVEN.SLICCY.AI/api/*",
             "https://www.sliccy.ai/auth/callback*",
             "devtools://*",
-            "https://sliccy.ai/",
+            "https://main--seven.sliccy.ai/*",
+            "https://ordinary.sliccy.ai/*",
         ] {
             assert!(guard.pattern(pattern), "{pattern}");
         }
@@ -808,6 +916,7 @@ mod tests {
             "https://example.com/?next=https://seven.sliccy.ai/",
             "*/blocked*",
             "**/api/*/details",
+            "https://sliccy.ai/",
         ] {
             assert!(!guard.pattern(pattern), "{pattern}");
         }
@@ -815,5 +924,177 @@ mod tests {
             guard.refusal(),
             "slicc: refused: target is on seven's origin"
         );
+    }
+
+    #[test]
+    fn a_pattern_reaches_the_zone_only_through_a_protected_one_label_host() {
+        let guard = Protected::default();
+        let blanket = Protected::with_rules(super::blanket_rules(), &[]);
+        for pattern in [
+            "https://se*en.sliccy.ai/*",
+            "https://ma*n--seven.sliccy.ai/*",
+            "https://w*w.sliccy.ai/*",
+            "https://main--*.sliccy.ai/*",
+            "https://get*.sliccy.ai/*",
+            "https://*get.sliccy.ai/*",
+            "https://g*t.sliccy.ai/*",
+            "https://lease-pilot*.sliccy.ai/*",
+            "https://e*o.sliccy.ai/*",
+            "https://xn--1ug.sliccy.ai/*",
+            "https://*.ai/*",
+            "https://*.*/x",
+            "*.sliccy.ai/x",
+            "https://{get,echo}.sliccy.ai/*",
+        ] {
+            assert!(guard.pattern(pattern), "{pattern}");
+            assert!(blanket.pattern(pattern), "{pattern}");
+        }
+        for pattern in [
+            "https://get.sliccy.ai/*",
+            "https://GET.SLICCY.AI./x",
+            "https://echo.sliccy.ai/**",
+            "https://mcpcat.sliccy.ai/x",
+            "https://lease-pilot.sliccy.ai/auth/*",
+            "https://a.echo.sliccy.ai/*",
+            "https://a.b.sliccy.ai/*",
+            "https://sliccy.ai/*",
+            "https://user@sliccy.ai:8443/*",
+        ] {
+            assert!(!guard.pattern(pattern), "{pattern}");
+            assert!(blanket.pattern(pattern), "{pattern}");
+        }
+        for pattern in ["https://*.echo.sliccy.ai/*", "https://*.a.sliccy.ai/*", "https://*.lease-pilot.sliccy.ai/*"] {
+            assert!(!guard.pattern(pattern), "{pattern}");
+            assert!(!blanket.pattern(pattern), "{pattern}");
+        }
+        for pattern in [
+            "https://sliccy.ai.evil.test/*",
+            "https://seven.sliccy.ai.evil.test/*",
+            "https://*.sliccy.ai.evil.test/*",
+            "https://notsliccy.ai/*",
+            "https://*notsliccy.ai/*",
+            "https://seven.xn--slccy-0sa.ai/*",
+        ] {
+            assert!(!guard.pattern(pattern), "{pattern}");
+            assert!(!blanket.pattern(pattern), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn the_zone_redacts_protected_host_names_and_leaves_ordinary_ones() {
+        let guard = Protected::default();
+        let blanket = Protected::with_rules(super::blanket_rules(), &[]);
+        for host in ["seven.sliccy.ai", "main--seven.sliccy.ai", "www.sliccy.ai", "vault.sliccy.ai", "ordinary.sliccy.ai", "LARS.SLICCY.AI.", "xn--1ug.sliccy.ai"] {
+            assert!(guard.redaction_host(host), "{host}");
+            assert!(blanket.redaction_host(host), "{host}");
+        }
+        for host in ["sliccy.ai", "get.sliccy.ai", "echo.sliccy.ai", "mcpcat.sliccy.ai", "lease-pilot.sliccy.ai", "a.echo.sliccy.ai", "a.b.sliccy.ai", "x.vault.sliccy.ai"] {
+            assert!(!guard.redaction_host(host), "{host}");
+            assert!(blanket.redaction_host(host), "{host}");
+        }
+        for host in ["sliccy.ai.evil.test", "notsliccy.ai", "seven.sliccy.ai.evil.test", "example.test"] {
+            assert!(!guard.redaction_host(host), "{host}");
+            assert!(!blanket.redaction_host(host), "{host}");
+        }
+        for host in ["seven\u{3002}sliccy.ai", "vault\u{ff0e}sliccy\u{ff61}ai", "\u{ff53}\u{ff45}\u{ff56}\u{ff45}\u{ff4e}.sliccy.ai", "seven.\u{ff53}liccy.ai", "seven.sliccy.ai\u{3002}", "seven.sli\u{ad}ccy.ai", "\u{e9}.sliccy.ai"] {
+            assert!(guard.redaction_host(host), "{host}");
+        }
+        for host in ["get\u{3002}sliccy.ai", "a\u{ff0e}echo.sliccy.ai", "sliccy\u{3002}ai", "\u{e9}.tray.sliccy.ai", "seven\u{3002}sliccy.ai.evil.test"] {
+            assert!(!guard.redaction_host(host), "{host}");
+        }
+    }
+
+    struct ZoneRow {
+        host: &'static str,
+        url: bool,
+        storage: bool,
+        site: bool,
+        cookie: bool,
+        cookie_url: bool,
+    }
+
+    const fn zone_row(host: &'static str, url: bool, storage: bool, site: bool, cookie: bool, cookie_url: bool) -> ZoneRow {
+        ZoneRow { host, url, storage, site, cookie, cookie_url }
+    }
+
+    const ZONE_ROWS: [ZoneRow; 22] = [
+        zone_row("seven.sliccy.ai", true, true, true, true, true),
+        zone_row("main--seven.sliccy.ai", true, true, true, true, true),
+        zone_row("www.sliccy.ai", true, true, true, true, true),
+        zone_row("vault.sliccy.ai", true, true, true, true, true),
+        zone_row("vault-preview.sliccy.ai", true, true, true, true, true),
+        zone_row("ordinary.sliccy.ai", true, true, true, true, true),
+        zone_row("get.sliccy.ai", false, false, false, false, true),
+        zone_row("mcpcat.sliccy.ai", false, false, false, false, true),
+        zone_row("echo.sliccy.ai", false, false, false, false, true),
+        zone_row("lease-pilot.sliccy.ai", false, false, false, false, true),
+        zone_row("a.echo.sliccy.ai", false, false, false, false, true),
+        zone_row("a.b.sliccy.ai", false, false, false, false, true),
+        zone_row("x.vault.sliccy.ai", false, false, false, false, true),
+        zone_row("sliccy.ai", false, false, true, true, true),
+        zone_row("sliccy.ai.evil.test", false, false, false, false, false),
+        zone_row("notsliccy.ai", false, false, false, false, true),
+        zone_row("seven.sliccy.ai.evil.test", false, false, false, false, false),
+        zone_row("seven.notsliccy.ai", false, false, false, false, true),
+        zone_row("xn--slccy-0sa.ai", false, false, false, false, true),
+        zone_row("seven.xn--slccy-0sa.ai", false, false, false, false, true),
+        zone_row("xn--sevn-dpa.sliccy.ai", true, true, true, true, true),
+        zone_row("example.test", false, false, false, false, false),
+    ];
+
+    fn zone_verdicts(guard: &Protected, host: &str) -> [bool; 7] {
+        let url = format!("https://{host}/");
+        [
+            guard.url(&url),
+            guard.target(&url, false, Opener::None),
+            guard.storage_key(&url),
+            guard.storage_key(&format!("https://widget.example/^0https://{host}")),
+            guard.cookie_domain(&format!(".{host}")),
+            guard.cookie_scope(host),
+            guard.cookie_url(&url),
+        ]
+    }
+
+    #[test]
+    fn the_zone_table_matches_the_corpus_on_every_surface() {
+        let guard = Protected::default();
+        for row in ZONE_ROWS {
+            let expected = [row.url, row.url, row.storage, row.site, row.cookie, row.cookie, row.cookie_url];
+            assert_eq!(zone_verdicts(&guard, row.host), expected, "{}", row.host);
+            let over = row.host == "x.vault.sliccy.ai";
+            assert_eq!(guard.pattern(&format!("https://{}/*", row.host)), row.url || over, "{}", row.host);
+            assert_eq!(guard.redaction_host(row.host), row.url, "{}", row.host);
+        }
+        let all = vectors();
+        for row in &all.urls {
+            for zone in ZONE_ROWS.iter().filter(|zone| row.url == format!("https://{}/", zone.host)) {
+                assert_eq!(zone.url, row.protected, "{}", row.url);
+            }
+        }
+        for row in &all.cookie_domains {
+            for zone in ZONE_ROWS.iter().filter(|zone| row.domain == zone.host) {
+                assert_eq!(zone.cookie, row.protected, "{}", row.domain);
+            }
+        }
+    }
+
+    #[test]
+    fn the_1_45_blanket_refused_every_zone_name_that_1_46_admits() {
+        let guard = Protected::default();
+        let blanket = Protected::with_rules(super::blanket_rules(), &[]);
+        let mut admitted = Vec::new();
+        for row in ZONE_ROWS {
+            let now = zone_verdicts(&guard, row.host);
+            let before = zone_verdicts(&blanket, row.host);
+            if row.host.ends_with(".sliccy.ai") || row.host == "sliccy.ai" {
+                assert_eq!(before, [true; 7], "{}", row.host);
+            } else {
+                assert_eq!(before, now, "{}", row.host);
+            }
+            if before != now {
+                admitted.push(row.host);
+            }
+        }
+        assert_eq!(admitted, ["get.sliccy.ai", "mcpcat.sliccy.ai", "echo.sliccy.ai", "lease-pilot.sliccy.ai", "a.echo.sliccy.ai", "a.b.sliccy.ai", "x.vault.sliccy.ai", "sliccy.ai"]);
     }
 }

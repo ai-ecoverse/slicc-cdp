@@ -512,7 +512,7 @@ pub fn enable(cdp: &mut Cdp, session_id: &str, patterns: &[Pattern]) -> Result<(
     }
     if let Some(pattern) = patterns
         .iter()
-        .find(|pattern| cdp.guard().pattern(&pattern.url))
+        .find(|pattern| cdp.guard().fetch_pattern(&pattern.url))
     {
         return Err(format!("{} ({})\n", cdp.guard().refusal(), pattern.url));
     }
@@ -1302,6 +1302,32 @@ mod tests {
             .collect();
         assert_eq!(continued, ["R1", "R2"]);
         assert!(cdp.call("Fetch.getResponseBody", json!({ "requestId": "R1" }), Some("S")).is_err());
+    }
+
+    #[test]
+    fn fetch_precheck_distinguishes_authority_wildcards_from_literal_query_delimiters() {
+        let (mut cdp, log) = fake(Vec::new(), Box::new(|message| vec![ok(message)]));
+        for pattern in [
+            "https://se?en.sliccy.ai/*",
+            "*://main--seven?sliccy.ai/*",
+            "se?en.sliccy.ai/*",
+            "*seven?sliccy?ai/*",
+            "https://echo.sliccy.ai?x/*",
+            r"https://se\\?en.sliccy.ai/*",
+            r"https://seven.sliccy.ai\?q=*",
+        ] {
+            assert!(enable(&mut cdp, "S", &[Pattern::request(pattern)]).unwrap_err().starts_with("slicc: refused"), "{pattern}");
+        }
+        assert!(log.borrow().is_empty());
+        for pattern in [
+            r"https://echo.sliccy.ai\?q=*",
+            "https://a.echo.sliccy.ai/x?y",
+            r"https://example.test/search\?q=seven.sliccy.ai",
+            "https://*/x?",
+        ] {
+            enable(&mut cdp, "S", &[Pattern::request(pattern)]).unwrap();
+            assert_eq!(log.borrow().last().unwrap()["params"]["patterns"][0]["urlPattern"], pattern);
+        }
     }
 
     #[test]

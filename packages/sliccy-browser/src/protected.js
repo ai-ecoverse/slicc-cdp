@@ -21,12 +21,30 @@ const originOf = (u) => {
 
 const under = (host, domain) => host === domain || host.endsWith(`.${domain}`);
 
+const zoneLabel = (host, zone) => {
+  if (!host.endsWith(`.${zone.domain}`)) return null;
+  const label = host.slice(0, -zone.domain.length - 1);
+  return label.includes('.') ? null : label;
+};
+
+const zoned = (zones, host) =>
+  zones.some((zone) => {
+    const label = zoneLabel(host, zone);
+    return label !== null && !(zone.unprotectedLabels ?? []).includes(label);
+  });
+
 export function protectedOrigins(rules, extraOrigins = []) {
   const extra = extraOrigins.map((o) => originOf(parse(o))).filter(Boolean);
   const extraHosts = extraOrigins
     .map((o) => parse(o))
     .filter((u) => u?.host)
     .map(hostOf);
+  const zones = rules.zones ?? [];
+  const named = (host) =>
+    rules.hosts.includes(host) || rules.domains.some((d) => under(host, d)) || zoned(zones, host);
+  const zoneAncestor = (host) => zones.some((z) => under(z.domain, host));
+  const covers = (host) =>
+    [...rules.domains, ...rules.hosts].some((h) => under(h, host)) || zoneAncestor(host);
 
   const unwrap = (u) => {
     for (let i = 0; u && rules.innerSchemes.includes(scheme(u)) && i < 8; i += 1) {
@@ -52,8 +70,7 @@ export function protectedOrigins(rules, extraOrigins = []) {
     if (rules.anySchemes.includes(s)) return true;
     if ((rules.protectedSchemes ?? []).includes(s))
       return !(rules.schemeExceptions ?? []).includes(`${s}://${hostOf(u)}`);
-    if (rules.schemes.includes(s) && rules.hosts.includes(hostOf(u))) return true;
-    if (rules.schemes.includes(s) && rules.domains.some((d) => under(hostOf(u), d))) return true;
+    if (rules.schemes.includes(s) && named(hostOf(u))) return true;
     const o = originOf(u);
     return o !== null && extra.includes(o);
   };
@@ -115,15 +132,22 @@ export function protectedOrigins(rules, extraOrigins = []) {
     if (d.startsWith('.')) d = d.slice(1);
     if (d.endsWith('.')) d = d.slice(0, -1);
     if (d === '') return false;
-    if (rules.domains.some((x) => under(d, x))) return true;
-    return [...rules.domains, ...rules.hosts, ...extraHosts].some((h) => under(h, d));
+    if (named(d) || covers(d)) return true;
+    return extraHosts.some((h) => under(h, d));
+  };
+
+  const site = (text) => {
+    const u = parse(text);
+    return u !== null && rules.schemes.includes(scheme(u)) && zoneAncestor(hostOf(u));
   };
 
   const storageKey = (key) => {
     const [first, ...rest] = key.split('^');
-    return [first, ...rest.filter((p) => p.startsWith('0')).map((p) => p.slice(1))].some((text) =>
-      url(text, { readOnly: true })
-    );
+    if (url(first, { readOnly: true })) return true;
+    return rest
+      .filter((p) => p.startsWith('0'))
+      .map((p) => p.slice(1))
+      .some((text) => url(text, { readOnly: true }) || site(text));
   };
 
   const extensionFrame = (text) => {

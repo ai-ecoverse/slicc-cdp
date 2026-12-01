@@ -1,4 +1,4 @@
-const LONE_ORIGIN_GUARDED: [&str; 3] = ["https://lease-pilot.sliccy.ai", "https://seven.sliccy.ai", "https://vault.sliccy.ai"];
+const LONE_ORIGIN_GUARDED: [&str; 3] = ["https://main--seven.sliccy.ai", "https://seven.sliccy.ai", "https://vault.sliccy.ai"];
 const LONE_ORIGIN_ORDINARY: &str = "https://example.test";
 const LONE_ORIGIN_OPAQUE: &str = "://";
 

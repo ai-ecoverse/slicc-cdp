@@ -42,6 +42,7 @@ fn protected_corpus() {
     compare_protected_corpus(Pair(before::Protected::new(&[]), Protected::default()));
 }
 
+#[allow(deprecated)]
 fn compare_protected_corpus(pair: Pair) {
     let rows = vectors();
     for row in rows.urls { pair.url(&row.url); }
@@ -114,7 +115,10 @@ fn guard_compare_classification_inputs() {
                 let mut bindings = names.clone();
                 bindings.insert("target", leg.clone());
                 bindings.insert("protectedTarget", target.clone());
-                bindings.insert("targetHost", Url::parse(leg).unwrap().host_str().unwrap_or_default().into());
+                let leg_host = Url::parse(leg).unwrap().host_str().unwrap_or_default().to_owned();
+                let parent = if leg == target { leg_host.split_once('.').map_or(leg_host.clone(), |(_, parent)| parent.to_owned()) } else { leg_host.clone() };
+                bindings.insert("targetHost", leg_host);
+                bindings.insert("targetParent", parent);
                 inputs(&pair, &bindings, "", &row["setup"]);
                 inputs(&pair, &bindings, "", &row["trigger"]);
             }

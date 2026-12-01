@@ -476,6 +476,26 @@ fn protected_surfaces_are_scope_errors_on_both_routes() {
 }
 
 #[test]
+fn zone_hosts_are_scope_errors_only_when_the_zone_protects_them() {
+    for url in ["https://seven.sliccy.ai", "https://main--seven.sliccy.ai/os/index.html", "https://www.sliccy.ai/7", "https://ordinary.sliccy.ai"] {
+        let err = initial(url, "15m").err().unwrap_or_else(|| panic!("{url} accepted"));
+        assert!(matches!(err, Error::Protected), "{url}: {err:?}");
+        assert_eq!(reason(err), "E_SCOPE");
+    }
+    for (url, kind) in [
+        ("https://lease-pilot.sliccy.ai", "origin"),
+        ("https://lease-pilot.sliccy.ai/auth/callback", "exact"),
+        ("https://echo.sliccy.ai/x", "exact"),
+        ("https://get.sliccy.ai", "origin"),
+        ("https://sliccy.ai/x", "exact"),
+        ("https://a.b.sliccy.ai", "origin"),
+    ] {
+        let call = initial(url, "15m").unwrap_or_else(|err| panic!("{url}: {err:?}"));
+        assert_eq!(call.params["allow"], json!([{"kind": kind, "url": url}]), "{url}");
+    }
+}
+
+#[test]
 fn sign_in_hosts_are_requested_like_any_host() {
     for (url, kind) in [
         ("https://ims-na1.adobelogin.com/x", "exact"),
@@ -682,6 +702,8 @@ fn a_wildcard_host_is_a_pilot_exclusion_only_on_the_initial_exact_route() {
         "https://*.example/Invoice_1042",
         "https://*.billing.example/",
         "https://a*.example/x",
+        "https://*.vault.sliccy.ai/x",
+        "https://*.echo.sliccy.ai/x",
     ] {
         let err = initial(url, "15m")
             .err()
@@ -707,7 +729,7 @@ fn a_wildcard_host_is_a_pilot_exclusion_only_on_the_initial_exact_route() {
         "https://*.EXAMPLE/x",
         "https://*.example:443/x",
         "https://*.sliccy.ai/x",
-        "https://*.vault.sliccy.ai/x",
+        "https://s*.sliccy.ai/x",
         "https://*.vault.sliccy.ai",
     ] {
         assert!(

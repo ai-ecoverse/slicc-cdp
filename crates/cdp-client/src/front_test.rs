@@ -264,9 +264,9 @@ fn seven_hosts_and_pages_next_to_lease_pilot() {
 }
 
 #[test]
-fn lease_pilot_urls_are_protected() {
+fn lease_pilot_urls_are_ordinary() {
     let guard = super::Protected::default();
     for url in ["https://lease-pilot.sliccy.ai", "https://lease-pilot.sliccy.ai/", "https://lease-pilot.sliccy.ai/os/x", "https://LEASE-PILOT.SLICCY.AI/", "https://lease-pilot.sliccy.ai:443/"] {
-        assert!(guard.url(url), "{url}");
+        assert!(!guard.url(url), "{url}");
     }
 }

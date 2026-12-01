@@ -46,11 +46,12 @@ rows.push({
   title: '%FF' + layer(full(origins[0] + suffix)),
   expected: '%FF' + origins[0],
 });
-rows.push({
-  name: 'unicode tray host',
-  title: 'é.tray-fixture.sliccy.ai' + suffix,
-  expected: 'é.tray-fixture.sliccy.ai',
-});
+const unicodeTray = 'é.tray-fixture.sliccy.ai' + suffix;
+const unicodeProtected = 'é\u3002sliccy.ai';
+rows.push(
+  { name: 'unicode tray host', title: unicodeTray, expected: unicodeTray },
+  { name: 'unicode protected host', title: unicodeProtected + suffix, expected: unicodeProtected }
+);
 rows.push({
   name: 'nested query separators',
   title:
@@ -85,11 +86,18 @@ rows.push({
   title: 'before%cDownload ' + layer(full(origins[0] + suffix)) + ' after',
   expected: 'before%cDownload ' + origins[0] + ' after',
 });
-rows.push({
-  name: 'encoded unicode tray host',
-  title: layer(full('é.tray-fixture.sliccy.ai' + suffix)),
-  expected: 'é.tray-fixture.sliccy.ai',
-});
+rows.push(
+  {
+    name: 'encoded unicode tray host',
+    title: layer(full(unicodeTray)),
+    expected: layer(full(unicodeTray)),
+  },
+  {
+    name: 'encoded unicode protected host',
+    title: layer(full(unicodeProtected + suffix)),
+    expected: unicodeProtected,
+  }
+);
 const outer = ordinary + '?keep=visible%20bytes%2B%41&to=';
 const control = '&tail=visible%252Fbytes#ordinary-fragment';
 const normalizedOuter = ordinary + '?keep=visible bytes+A&to=';
@@ -112,11 +120,15 @@ rows.push({
   title: 'ordinary.example/page?to=vault.sliccy.ai/doc/path-secret-fixture&tail=visible',
   expected: 'ordinary.example/page?to=vault.sliccy.ai',
 });
-rows.push({
-  name: 'nested unschemed unicode',
-  title: outer + layer(full('é.tray.sliccy.ai' + suffix)) + control,
-  expected: normalizedOuter + 'é.tray.sliccy.ai',
-});
+const nestedUnicode = outer + layer(full('é.tray.sliccy.ai' + suffix)) + control;
+rows.push(
+  { name: 'nested unschemed unicode', title: nestedUnicode, expected: nestedUnicode },
+  {
+    name: 'nested unschemed unicode protected host',
+    title: outer + layer(full(unicodeProtected + suffix)) + control,
+    expected: normalizedOuter + unicodeProtected,
+  }
+);
 rows.push({
   name: 'nested unschemed repeated references',
   title: outer + 'vault.sliccy.ai/private&second=seven.sliccy.ai/private' + control,
@@ -216,8 +228,14 @@ for (const prefix of [
 rows.push({
   name: 'fragment search policy retained',
   title: 'https://www.google.com/search?q=sliccy.ai+docs&hl=en',
-  expected: 'https://www.google.com/search?q=sliccy.ai&hl=en',
+  expected: 'https://www.google.com/search?q=sliccy.ai+docs&hl=en',
 });
+for (const host of ['seven.sliccy.ai', 'www.sliccy.ai', 'main--seven.sliccy.ai', 'vault.sliccy.ai'])
+  rows.push({
+    name: `fragment search policy protected ${host}`,
+    title: `https://www.google.com/search?q=${host}+docs&hl=en`,
+    expected: `https://www.google.com/search?q=${host}&hl=en`,
+  });
 const fragmentLong =
   ordinary +
   '#a=https://x.example/'.repeat(12000) +

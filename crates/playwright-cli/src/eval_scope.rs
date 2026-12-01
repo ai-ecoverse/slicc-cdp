@@ -21,6 +21,7 @@ impl Scope {
             return Ok(Self::Tab(tab.clone()));
         }
         let guard = Protected::default();
+        let protected_base = |host: &str| host.strip_prefix("*.").is_some_and(|base| guard.pattern(&format!("https://{base}/*")));
         if let Some(host) = host {
             let host = host.to_ascii_lowercase();
             let name = host.strip_prefix("*.").unwrap_or(&host);
@@ -28,7 +29,7 @@ impl Scope {
             if canonical.as_deref() != Some(name) || name.starts_with('.') || name.contains(':') {
                 return Err("eval-attach: --host must be an exact host or *.example.com\n".into());
             }
-            if guard.pattern(&format!("https://{host}/*")) { return Err("eval-attach: scope names a protected origin\n".into()) }
+            if guard.pattern(&format!("https://{host}/*")) || protected_base(&host) { return Err("eval-attach: scope names a protected origin\n".into()) }
             return Ok(Self::Host(host));
         }
         for pattern in &patterns {
@@ -40,6 +41,7 @@ impl Scope {
                 || name.starts_with('.') || name.contains(':') || pattern.contains(['#', '\\', '{', '}']) {
                 return Err("eval-attach: invalid --match; use http, https or *, an exact host, * or *.example.com, and a path glob\n".into());
             }
+            if protected_base(host) { return Err("eval-attach: scope names a protected origin\n".into()) }
         }
         Ok(Self::Match(patterns.into_iter().map(str::to_string).collect()))
     }
@@ -94,6 +96,20 @@ mod tests {
             let scope = Scope::parse(&crate::args::parse(&args).unwrap()).unwrap();
             for url in hits { assert!(scope.matches("TAB", url), "{url}"); }
             for url in misses { assert!(!scope.matches("TAB", url), "{url}"); }
+        }
+    }
+
+    #[test]
+    fn zone_scopes_admit_ordinary_zone_hosts_and_refuse_protected_ones() {
+        let parse = |flags: &[&str]| {
+            let args = [&["eval-attach", "shim.js"], flags].concat().into_iter().map(str::to_string).collect::<Vec<_>>();
+            Scope::parse(&crate::args::parse(&args).unwrap())
+        };
+        for flags in [["--host", "get.sliccy.ai"], ["--host", "sliccy.ai"], ["--host", "*.echo.sliccy.ai"], ["--host", "*.get.sliccy.ai"], ["--host", "a.b.sliccy.ai"], ["--match", "https://echo.sliccy.ai/*"], ["--match", "https://lease-pilot.sliccy.ai/auth/*"], ["--match", "https://*.echo.sliccy.ai/*"], ["--match", "*://*.get.sliccy.ai/x*"]] {
+            assert!(parse(&flags).is_ok(), "{flags:?}");
+        }
+        for flags in [["--host", "seven.sliccy.ai"], ["--host", "main--seven.sliccy.ai"], ["--host", "*.seven.sliccy.ai"], ["--host", "*.main--seven.sliccy.ai"], ["--host", "*.vault.sliccy.ai"], ["--host", "*.sliccy.ai"], ["--match", "https://*.seven.sliccy.ai/*"], ["--match", "*://*.main--seven.sliccy.ai/x*"], ["--match", "http://*.vault.sliccy.ai/*"], ["--match", "https://*.www.sliccy.ai/*"], ["--match", "https://main--seven.sliccy.ai/*"], ["--match", "https://*.sliccy.ai/*"], ["--match", "*://ordinary.sliccy.ai/*"]] {
+            assert_eq!(parse(&flags).err().as_deref(), Some("eval-attach: scope names a protected origin\n"), "{flags:?}");
         }
     }
 

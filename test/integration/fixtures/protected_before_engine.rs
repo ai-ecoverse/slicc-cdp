@@ -11,6 +11,7 @@ pub struct Protected {
 }
 
 impl Protected {
+    #[allow(deprecated)]
     pub fn new(extra_origins: &[&str]) -> Self {
         let rules = slicc_browsers::catalog().protected_origins;
         let parsed: Vec<Url> = extra_origins
@@ -82,14 +83,8 @@ impl Protected {
         if self.rules.any_schemes.iter().any(|item| item == scheme) {
             return true;
         }
-        if self.rules.schemes.iter().any(|item| item == scheme) {
-            let host = host_of(&url);
-            if self.rules.hosts.contains(&host) {
-                return true;
-            }
-            if self.rules.domains.iter().any(|domain| under(&host, domain)) {
-                return true;
-            }
+        if self.rules.schemes.iter().any(|item| item == scheme) && self.rules.protects_host(url.host_str().unwrap_or_default()) {
+            return true;
         }
         origin_of(&url).is_some_and(|origin| self.extra.contains(&origin))
     }
@@ -135,25 +130,8 @@ impl Protected {
     }
 
     pub fn cookie_domain(&self, domain: &str) -> bool {
-        let mut domain = domain.to_ascii_lowercase();
-        if let Some(rest) = domain.strip_prefix('.') {
-            domain = rest.to_string();
-        }
-        if let Some(rest) = domain.strip_suffix('.') {
-            domain = rest.to_string();
-        }
-        if domain.is_empty() {
-            return false;
-        }
-        if self.rules.domains.iter().any(|item| under(&domain, item)) {
-            return true;
-        }
-        self.rules
-            .domains
-            .iter()
-            .chain(self.rules.hosts.iter())
-            .chain(self.extra_hosts.iter())
-            .any(|host| under(host, &domain))
+        let extra: Vec<&str> = self.extra_hosts.iter().map(String::as_str).collect();
+        self.rules.protects_cookie_domain(domain, &extra)
     }
 
     pub fn cookie_scope(&self, domain: &str) -> bool {
@@ -186,7 +164,12 @@ impl Protected {
         }
         parts
             .filter_map(|part| part.strip_prefix('0'))
-            .any(|site| self.url_read_only(site))
+            .any(|site| {
+                self.url_read_only(site)
+                    || parse(site).is_some_and(|url| {
+                        self.rules.schemes.iter().any(|item| item == url.scheme()) && self.rules.protects_site(url.host_str().unwrap_or_default())
+                    })
+            })
     }
 
     pub(crate) fn inheriting(&self, text: &str) -> bool {
@@ -260,8 +243,4 @@ fn origin_of(url: &Url) -> Option<String> {
         Some(port) => format!("{}://{host}:{port}", url.scheme()),
         None => format!("{}://{host}", url.scheme()),
     })
-}
-
-fn under(host: &str, domain: &str) -> bool {
-    host == domain || host.ends_with(&format!(".{domain}"))
 }

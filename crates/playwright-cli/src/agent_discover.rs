@@ -2722,13 +2722,15 @@ mod tests {
             "https://seven.sliccy.ai",
             "https://vault.sliccy.ai",
             "https://www.sliccy.ai",
-            "https://sliccy.ai",
+            "https://main--seven.sliccy.ai",
         ] {
             assert!(guard.url(origin), "expected {origin} to be protected");
         }
         for origin in [
             "https://example.com",
             "http://localhost:8080",
+            "https://sliccy.ai",
+            "https://echo.sliccy.ai",
         ] {
             assert!(!guard.url(origin), "expected {origin} not to be protected");
         }

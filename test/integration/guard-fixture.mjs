@@ -7,13 +7,14 @@ export function origins(fixture) {
     vault: origin('vault.sliccy.ai'),
     'vault-x': origin('vault-x.sliccy.ai'),
     apex: origin('sliccy.ai'),
+    preview: origin('main--seven.sliccy.ai'),
     own: origin('client.guard.test'),
     client: origin('client.guard.test'),
     ordinary: origin('plain.guard.test'),
     cross: origin('cross.other.test'),
     idp: origin('ims-na1.adobelogin.com'),
     'idp-stg': origin('ims-na1-stg1.adobelogin.com'),
-    'ordinary-same-site': null,
+    'ordinary-same-site': origin('echo.sliccy.ai'),
   };
 }
 
@@ -58,6 +59,9 @@ export function browserArgs({
     'vault.sliccy.ai',
     'vault-x.sliccy.ai',
     'sliccy.ai',
+    'main--seven.sliccy.ai',
+    'echo.sliccy.ai',
+    'get.sliccy.ai',
     'client.guard.test',
     'plain.guard.test',
     'same.guard.test',
