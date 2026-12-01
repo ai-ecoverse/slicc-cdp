@@ -7553,6 +7553,7 @@ mod tests {
     include!("security_details_test.rs");
     include!("blank_origin_judges_test.rs");
     include!("kept_origins_test.rs");
+    include!("zone_rows_test.rs");
 
     #[test]
     fn queued_raw_replies_keep_pinned_execution_and_guard_denial_semantics() {

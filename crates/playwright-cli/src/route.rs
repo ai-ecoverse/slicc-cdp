@@ -787,6 +787,17 @@ mod tests {
     }
 
     #[test]
+    fn route_admits_ordinary_zone_hosts_and_refuses_protected_ones() {
+        for pattern in ["https://get.sliccy.ai/**", "https://echo.sliccy.ai/api/*", "https://sliccy.ai/*", "https://*.echo.sliccy.ai/**", "https://a.b.sliccy.ai/*"] {
+            assert!(parse(&invocation(&["route", pattern, "--status=200"])).is_ok(), "{pattern}");
+        }
+        for pattern in ["https://main--seven.sliccy.ai/**", "https://ordinary.sliccy.ai/*", "https://ma*n--seven.sliccy.ai/*", "**://*.sliccy.ai/**"] {
+            let refused = parse(&invocation(&["route", pattern, "--status=200"])).unwrap_err();
+            assert_eq!(refused, "slicc: refused: target is on seven's origin\n", "{pattern}");
+        }
+    }
+
+    #[test]
     fn route_refuses_seven_and_the_vault() {
         for pattern in [
             "https://vault.sliccy.ai/**",

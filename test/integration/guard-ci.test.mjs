@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { assertGuardReport, canonicalSkip, partitions, published } from './guard-set.mjs';
+import { origins } from './guard-fixture.mjs';
+import {
+  assertGuardReport,
+  canonicalSkip,
+  partitions,
+  published,
+  verdictProblems,
+} from './guard-set.mjs';
 import { syntheticReport } from './guard-test-evidence.mjs';
 
 function document(id = 'a') {
@@ -81,4 +88,42 @@ test('observable applicability keeps its canonical published reason without seri
     (target) => vector.observable[target] === false
   );
   assert.equal(canonicalSkip(vector, target), 'not-applicable');
+});
+
+test('the supplied echo same-site origin makes exactly the four seven preattach rows executable and a report that skips them is rejected', () => {
+  assert.equal(new URL(origins({ port: 80 })['ordinary-same-site']).hostname, 'echo.sliccy.ai');
+  const missingOrigin = 'not-applicable:no-ordinary-same-site-origin';
+  for (const id of ['C4.iframe-preattach.blank', 'C4.iframe-preattach.srcdoc']) {
+    for (const variant of ['prompt', 'lagging']) {
+      const doc = document('a');
+      const row = doc.results.find(
+        (r) => r.id === id && r.target === 'seven' && r.variant === variant
+      );
+      Object.assign(row, { control: 'skip', guarded: 'skip', live: 'skip', reason: missingOrigin });
+      assert.throws(
+        () => assertGuardReport(doc, 'a', 'pure-pipeline-head'),
+        /strict mandatory and applicability verdicts/,
+        `${id} seven ${variant}`
+      );
+    }
+  }
+  const gated = ['C4.static-same-site', 'C4.script-same-site'].flatMap((id) =>
+    ['seven', 'vault'].map((target) => ({
+      id,
+      target,
+      variant: 'prompt',
+      control: 'skip',
+      guarded: 'skip',
+      live: 'skip',
+      reason:
+        target === 'vault'
+          ? published.vectors.find((vector) => vector.id === id).skip.reason
+          : 'not-supported:autoAttach',
+    }))
+  );
+  assert.deepEqual(verdictProblems(gated), []);
+  assert.equal(
+    verdictProblems(gated.map((row) => ({ ...row, reason: missingOrigin }))).length,
+    gated.length
+  );
 });

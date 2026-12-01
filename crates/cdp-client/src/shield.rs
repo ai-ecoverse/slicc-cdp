@@ -324,7 +324,7 @@ fn text_boundary(ch: char) -> bool {
 }
 
 fn host_character(ch: char) -> bool {
-    ch.is_alphanumeric() || matches!(ch, '.' | '-' | '_')
+    ch.is_alphanumeric() || matches!(ch, '.' | '。' | '．' | '｡' | '-' | '_')
 }
 
 fn redact_decoded(guard: &Protected, current: &OutboundText, prefixes: &[String], hosts: bool, layered: bool) -> (OutboundText, bool) {
@@ -384,7 +384,7 @@ fn redact_decoded(guard: &Protected, current: &OutboundText, prefixes: &[String]
             if hosts && (!web_seen || query) && (host_character(ch) || ch == '[') {
                 let start = index;
                 let previous = text[..start].chars().next_back();
-                let boundary = previous.is_none_or(|ch| !ch.is_alphanumeric() && !matches!(ch, '.' | '-' | '_' | '@' | '/' | '\\'));
+                let boundary = previous.is_none_or(|ch| !host_character(ch) && !matches!(ch, '@' | '/' | '\\'));
                 let host_end = if ch == '[' {
                     text[start..run_end].find(']').map_or(run_end, |at| start + at + 1)
                 } else {
@@ -1149,6 +1149,34 @@ mod tests {
     }
 
     #[test]
+    fn bare_zone_hosts_spelled_with_unicode_dots_keep_their_redaction() {
+        let guard = Protected::default();
+        for (text, expected) in [
+            ("seven\u{3002}sliccy.ai/doc/path-secret?query-secret=1#fragment-secret", "seven\u{3002}sliccy.ai"),
+            ("vault\u{ff0e}sliccy\u{ff61}ai/doc/path-secret", "vault\u{ff0e}sliccy\u{ff61}ai"),
+            ("main--seven.sliccy\u{3002}ai:8443/doc/path-secret", "main--seven.sliccy\u{3002}ai:8443"),
+            ("\u{ff53}\u{ff45}\u{ff56}\u{ff45}\u{ff4e}.\u{ff53}liccy.ai/doc/path-secret", "\u{ff53}\u{ff45}\u{ff56}\u{ff45}\u{ff4e}.\u{ff53}liccy.ai"),
+            ("seven%E3%80%82sliccy.ai%2Fdoc%2Fpath-secret", "seven\u{3002}sliccy.ai"),
+            ("https://ordinary.example/?to=seven\u{3002}sliccy.ai/doc/path-secret&tail=visible", "https://ordinary.example/?to=seven\u{3002}sliccy.ai&tail=visible"),
+            ("x?to=www\u{ff61}sliccy.ai/doc/path-secret", "x?to=www\u{ff61}sliccy.ai"),
+        ] {
+            assert_eq!(redact_text(&guard, text), (expected.to_string(), true), "{text}");
+        }
+        for text in [
+            "get\u{3002}sliccy.ai/doc/path-visible?query=visible",
+            "a\u{ff0e}echo\u{ff61}sliccy.ai/doc/path-visible",
+            "a\u{3002}seven.sliccy.ai/doc/path-visible",
+            "seven.sliccy.ai\u{3002}example/doc/path-visible",
+            "sliccy\u{3002}ai/doc/path-visible",
+            "lease-pilot\u{3002}sliccy.ai/auth/visible",
+            "https://ordinary.example/?to=echo\u{3002}sliccy.ai/doc/visible&tail=visible",
+            "caf\u{e9}\u{3002} visible",
+        ] {
+            assert_eq!(redact_text(&guard, text), (text.to_string(), false), "{text}");
+        }
+    }
+
+    #[test]
     fn extension_origins_are_removed_from_dom_snapshot_and_evaluate_shapes() {
         let guard = Protected::default();
         let origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
@@ -1188,8 +1216,15 @@ mod tests {
         ));
         assert!(names_protected_storage(
             &guard,
-            &json!({ "bucketFileSystemLocator": { "storageKey": "https://sliccy.ai/", "pathComponents": [] } })
+            &json!({ "bucketFileSystemLocator": { "storageKey": "https://main--seven.sliccy.ai/", "pathComponents": [] } })
         ));
+        assert!(names_protected_storage(
+            &guard,
+            &json!({ "bucketFileSystemLocator": { "storageKey": "https://widget.example/^0https://sliccy.ai", "pathComponents": [] } })
+        ));
+        for key in ["https://sliccy.ai/", "https://echo.sliccy.ai/", "https://a.b.sliccy.ai/", "https://widget.example/^0https://get.sliccy.ai"] {
+            assert!(!names_protected_storage(&guard, &json!({ "bucketFileSystemLocator": { "storageKey": key, "pathComponents": [] } })), "{key}");
+        }
         assert!(names_protected_storage(
             &guard,
             &json!({ "scopeURL": "https://seven.sliccy.ai/" })

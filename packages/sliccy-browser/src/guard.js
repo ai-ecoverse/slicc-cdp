@@ -5,10 +5,6 @@ export const REFUSAL = PROTECTED_ORIGINS.refusal;
 
 const guard = protectedOrigins(PROTECTED_ORIGINS);
 
-function under(host, domain) {
-  return host === domain || host.endsWith(`.${domain}`);
-}
-
 function inheritingAbout(text) {
   if (typeof text !== 'string') return false;
   try {
@@ -39,8 +35,10 @@ function asHttp(text) {
 export function isProtectedHost(host) {
   if (typeof host !== 'string' || host.length === 0) return true;
   const name = host.toLowerCase().replace(/\.$/u, '');
-  if (PROTECTED_ORIGINS.hosts.includes(name)) return true;
-  return PROTECTED_ORIGINS.domains.some((domain) => under(name, domain));
+  return PROTECTED_ORIGINS.schemes.some((scheme) => {
+    const text = `${scheme}://${name}/`;
+    return guard.url(text) && !guard.unparseable(text);
+  });
 }
 
 export function isProtectedUrl(text) {

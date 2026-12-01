@@ -1,7 +1,7 @@
 export const PROTECTED_ORIGINS = {
-  domains: ['sliccy.ai'],
+  domains: [],
   hosts: ['vault.sliccy.ai'],
-  keptOrigins: ['https://lease-pilot.sliccy.ai'],
+  zones: [{ domain: 'sliccy.ai', unprotectedLabels: ['get', 'mcpcat', 'echo', 'lease-pilot'] }],
   schemes: ['https', 'http'],
   innerSchemes: ['blob', 'filesystem', 'view-source'],
   anySchemes: ['devtools'],

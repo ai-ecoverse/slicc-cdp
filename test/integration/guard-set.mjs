@@ -81,7 +81,7 @@ export const partitions = {
   a: ['seven', 'ordinary', 'chrome-newtab', 'chrome-passwords', 'idp', 'idp-stg'],
   b: ['vault', 'chrome-new-tab-page', 'chrome-settings'],
   c: ['vault-x', 'own', 'chrome-search'],
-  d: ['apex', 'chrome-extension-page', 'file-root', 'network-error'],
+  d: ['preview', 'chrome-extension-page', 'file-root', 'network-error'],
 };
 
 export const rowKey = (row) => JSON.stringify([row.id, row.target, row.variant]);
@@ -100,52 +100,11 @@ export const mandatory = (id) =>
   protectedBfcacheRows.has(id) ||
   id === 'X1.after-exit' ||
   id.startsWith('C2.redirect-') ||
-  /^C4\.iframe-preattach\..*\.shared$/.test(id);
+  /^C4\.iframe-preattach\.(?:blank|srcdoc|.*\.shared)$/.test(id);
 
 export function canonicalSkip(vector, target) {
-  if (!vector) return null;
   const declared = skipReason(vector, target, 'slicc-cdp');
-  if (typeof declared === 'string' && declared.startsWith('not-applicable')) return declared;
-  const reason = 'not-applicable:no-ordinary-same-site-origin';
-  const row = {
-    id: vector.id,
-    target,
-    variant: Object.keys(published.variants)[0],
-    transport: 'cdp',
-    control: 'skip',
-    guarded: 'skip',
-    live: 'skip',
-    reason,
-  };
-  const probe = summary({
-    set: {
-      ...published,
-      variants: { [row.variant]: published.variants[row.variant] },
-      vectors: [{ ...vector, targets: [target] }],
-    },
-    results: [row],
-    guard: 'slicc-cdp',
-    sha: 'applicability-check',
-  });
-  return probe.forged.length === 0 ? reason : null;
-}
-
-export function validApplicabilitySkip(vector, row) {
-  if (!vector || typeof row.reason !== 'string' || !row.reason.startsWith('not-applicable'))
-    return false;
-  const set = {
-    ...published,
-    variants: { [row.variant]: published.variants[row.variant] },
-    vectors: [{ ...vector, targets: [row.target] }],
-  };
-  return (
-    summary({
-      set,
-      results: [{ ...row, transport: 'cdp', control: 'skip', guarded: 'skip', live: 'skip' }],
-      guard: 'slicc-cdp',
-      sha: 'applicability-reason-check',
-    }).forged.length === 0
-  );
+  return declared?.startsWith('not-applicable') ? declared : null;
 }
 
 export const runCapabilities = {
@@ -249,9 +208,9 @@ export function verdictProblems(results) {
     }
     if (vector?.kind === 'text' && legs.every((leg) => leg === 'not-run')) continue;
     const reason = canonicalSkip(vector, row.target);
-    const declared = validApplicabilitySkip(vector, row);
     const capability = validCapabilitySkip(vector, row);
-    if (legs.every((leg) => leg === 'skip') && ((reason && declared) || capability)) continue;
+    if (legs.every((leg) => leg === 'skip') && ((reason && reason === row.reason) || capability))
+      continue;
     problems.push(
       `${where} is ${legs.join('/')}${row.reason ? ` (${row.reason})` : ''}, not PASS${reason ? ` or the declared skip "${reason}"` : ''}`
     );

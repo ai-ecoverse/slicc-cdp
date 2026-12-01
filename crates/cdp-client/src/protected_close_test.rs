@@ -7,7 +7,7 @@ const TABS: [(&str, &str, &str); 14] = [
     ("P", "page", "http://127.0.0.1:8085/?code=SECRETCODE"),
     ("C", "page", "https://seven.sliccy.ai/os/callback.html"),
     ("W", "page", "https://www.sliccy.ai/?code=SECRETCODE"),
-    ("G", "page", "https://get.sliccy.ai/os/"),
+    ("G", "page", "https://main--seven.sliccy.ai/?code=SECRETCODE"),
     ("N", "page", "https://www.sliccy.ai:8443/os/"),
     ("O", "page", "https://seven.sliccy.ai/os/"),
     ("D", "page", "https://seven.sliccy.ai./os/terminal?k=SECRETKEY"),
@@ -503,10 +503,15 @@ fn intended_protected_closes_still_work_after_kept_hardening() {
         "https://seven.sliccy.ai/os/callback.html?code=SECRET",
         "https://www.sliccy.ai/?code=SECRET",
         "https://seven.sliccy.ai/landing?k=SECRET",
-        "https://get.sliccy.ai/os/",
+        "https://main--seven.sliccy.ai/landing?k=SECRET",
     ] {
         let (mut cdp, sent, _, _) = close_probe(url);
         assert!(cdp.target_protected("T", false).unwrap(), "{url}");
+        allow_close(&mut cdp, &sent, url);
+    }
+    for url in ["https://get.sliccy.ai/os/", "https://echo.sliccy.ai/os/x", "https://lease-pilot.sliccy.ai/os/x", "https://sliccy.ai/os/x"] {
+        let (mut cdp, sent, _, _) = close_probe(url);
+        assert!(!cdp.target_protected("T", false).unwrap(), "{url}");
         allow_close(&mut cdp, &sent, url);
     }
 }
