@@ -89,7 +89,10 @@ impl Cdp {
                 || info.get("url").and_then(Value::as_str).is_none_or(|url| self.guard.error_page_url(url) || self.guard.url(url)) { return Err(self.refusal()) }
             self.targets.insert(target.clone(), info.clone());
         }
-        if !self.unchecked_document(&target) { return Ok(()) }
+        if !self.unchecked_document(&target) {
+            if self.guard_sessions.contains(session) { self.confirm_frame_documents(&tree["frameTree"]); }
+            return Ok(())
+        }
         let mut frames = BTreeMap::new();
         let mut queue = vec![tree.get("frameTree").ok_or_else(|| self.refusal())?];
         while let Some(node) = queue.pop() {
@@ -152,7 +155,10 @@ impl Cdp {
             let text = |key| fresh.get(key).and_then(Value::as_str).unwrap_or("");
             verified &= !self.unverified_error(text("url"), text("unreachableUrl"));
         }
-        if verified { self.unchecked_documents.retain(|(owner, _, _), _| owner != &target); }
+        if verified {
+            self.unchecked_documents.retain(|(owner, _, _), _| owner != &target);
+            self.confirm_frame_documents(&tree["frameTree"]);
+        }
         Ok(())
     }
 }

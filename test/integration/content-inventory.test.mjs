@@ -221,8 +221,18 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Runtime.evaluate',
         'Accessibility.getFullAXTree',
         'Page.captureScreenshot',
+        'Page.printToPDF',
+        'Input.dispatchMouseEvent',
+        'DOMSnapshot.captureSnapshot',
+        'CSS.getComputedStyleForNode',
+        'Runtime.callFunctionOn',
+        'Runtime.enable',
       ],
-      events: ['Log.entryAdded'],
+      events: [
+        'Log.entryAdded',
+        'Runtime.executionContextCreated',
+        'Runtime.executionContextsCleared',
+      ],
     },
     'nested_oopif_test.rs': {
       sent: [

@@ -216,6 +216,7 @@ impl Cdp {
         #[cfg(test)]
         self.runtime_prepare_probe("scope-stability", json!({"page_epoch_stable":epoch == self.page_scope_epochs.get(&page).copied().unwrap_or(0),"frame_epoch_stable":unknown == self.page_scope_unknown}));
         if epoch != self.page_scope_epochs.get(&page).copied().unwrap_or(0) || unknown != self.page_scope_unknown {
+            if self.seven_frames(&tree) { return Err(self.refusal()) }
             if refresh_main && target == page && session.and_then(|session| self.session_target(session)).as_deref() == Some(page.as_str())
                 && unknown == self.page_scope_unknown && runtime_epochs.get(&page).copied().unwrap_or(0) == self.runtime_scope_epochs.get(&page).copied().unwrap_or(0)
                 && guard.is_some() && guard.as_ref() == self.guards.get(&page) && !self.protected_targets.contains(&page)
@@ -224,7 +225,8 @@ impl Cdp {
             }
             return Err(self.page_changed());
         }
-        if !self.place_frames_for(&tree, &mut frames, true, None, selected_only, &ordinary_error_roots) {
+        let read = if selected_only { FrameRead::SelectedPage } else { FrameRead::WholePage };
+        if !self.place_frames_for(&tree, &mut frames, true, None, read, &ordinary_error_roots) {
             #[cfg(test)]
             self.runtime_prepare_frames(&tree, &frames);
             return Err(self.document_refusal());
@@ -258,7 +260,7 @@ impl Cdp {
             if self.document_paused(&target) { return Err(self.unverified()) }
         } else if !isolated && target == page && !self.document_paused(&page) {
             for (id, evidence) in &state.frames {
-                if !ordinary_error_roots.contains_key(id) { self.frame_decisions.insert(id.clone(), false); }
+                if !ordinary_error_roots.contains_key(id) && !self.page_only_child(evidence) { self.frame_decisions.insert(id.clone(), false); }
                 if !evidence[0].is_empty() { self.document_versions.insert((page.clone(), id.clone()), evidence[0].clone()); }
             }
             let mut cached = state.clone();
@@ -466,6 +468,7 @@ impl Cdp {
                 }
             };
             self.verify_document_order(&tree, Some(&session))?;
+            self.page_scope_versions(target, &tree)?;
         }
         Ok(tree)
     }
@@ -511,10 +514,13 @@ impl Cdp {
             if count > MAX_FRAMES { return Err(self.refusal()) }
             let frame = node.get("frame").ok_or_else(|| self.unverified())?;
             let id = frame.get("id").and_then(Value::as_str).ok_or_else(|| self.unverified())?;
+            let child = child || frame.get("parentId").is_some() || self.targets.get(target).is_some_and(|info| info["type"] == "iframe");
             if let Some(loader) = frame.get("loaderId").and_then(Value::as_str) {
-                self.document_versions.insert((target.to_string(), id.to_string()), loader.to_string());
+                let key = (target.to_string(), id.to_string());
+                if child && loader.is_empty() && (self.frame_loaders.contains_key(id) || self.document_versions.get(&key).is_some_and(|old| !old.is_empty())) { return Err(self.unverified()) }
+                self.document_versions.insert(key, loader.to_string());
             }
-            inherited |= (child || frame.get("parentId").is_some()) && frame.get("securityOrigin").and_then(Value::as_str) == Some("://")
+            inherited |= child && frame.get("securityOrigin").and_then(Value::as_str) == Some("://")
                 && self.guard.inheriting(frame.get("url").and_then(Value::as_str).unwrap_or("")) && self.page_scope_origin(frame).is_none();
             if let Some(children) = node.get("childFrames") {
                 for child in children.as_array().ok_or_else(|| self.unverified())? { queue.push((child, true)); }
@@ -523,15 +529,23 @@ impl Cdp {
         Ok(inherited)
     }
 
-    pub(super) fn page_scope_origin<'a>(&'a self, frame: &Value) -> Option<&'a str> {
-        if frame.get("securityOrigin").and_then(Value::as_str) != Some("://")
-            || !self.guard.inheriting(frame.get("url").and_then(Value::as_str).unwrap_or("")) { return None }
-        let id = frame.get("id")?.as_str()?;
-        let loader = frame.get("loaderId")?.as_str()?;
-        self.context_proofs.iter().find(|((session, _), proof)| {
-            self.guard_sessions.contains(session) && proof.default && proof.frame == id && proof.loader.as_deref() == Some(loader)
-                && frame_text_known(&proof.origin)
-        }).map(|(_, proof)| proof.origin.as_str())
+    pub(super) fn page_scope_origin<'a>(&'a self, frame: &'a Value) -> Option<&'a str> {
+        self.inherited_context_origins(frame)?.find(|origin| frame_text_known(origin))
+    }
+
+    fn inherited_context_origins<'a>(&'a self, frame: &'a Value) -> Option<impl Iterator<Item = &'a str>> {
+        if frame["securityOrigin"] != "://" || !self.guard.inheriting(frame["url"].as_str()?) { return None }
+        let id = frame["id"].as_str()?;
+        let loader = frame["loaderId"].as_str()?;
+        Some(self.context_proofs.iter().filter(move |((session, _), proof)| proof.default && proof.frame == id
+            && proof.loader.as_deref() == Some(loader) && self.guard_sessions.contains(session)).map(|(_, proof)| proof.origin.as_str()))
+    }
+
+    pub(super) fn opaque_child_contexts(&self, frame: &Value) -> bool {
+        if frame.get("unreachableUrl").is_some_and(|url| url != "") { return false }
+        self.inherited_context_origins(frame).is_some_and(|mut origins| {
+            origins.next().is_some_and(|origin| matches!(origin, "://" | "null")) && origins.all(|origin| matches!(origin, "://" | "null"))
+        })
     }
 
     pub(super) fn page_scope_owner(&self, id: &str) -> Option<String> {
