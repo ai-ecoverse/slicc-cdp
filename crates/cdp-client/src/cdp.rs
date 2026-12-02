@@ -2343,6 +2343,9 @@ impl Cdp {
         if self.content_refused(method, params, session_id.unwrap_or("")) {
             return Err(self.refusal());
         }
+        if shield::reply_storage_key_refused(&self.guard, method, &result) {
+            return Err(self.refusal());
+        }
         if Worlds::sensitive(method) {
             if let Some(reason) = self.worlds.reason(session_id.unwrap_or(""), method, params) {
                 return Err(reason.into());
@@ -5688,6 +5691,9 @@ impl Cdp {
         if shield::audit_cookie_hidden(&self.guard, &value) {
             return;
         }
+        if shield::event_storage_key_refused(&self.guard, value["method"].as_str().unwrap_or(""), &value["params"]) {
+            return;
+        }
         let method = value.get("method").and_then(Value::as_str).unwrap_or("");
         let session = value.get("sessionId").and_then(Value::as_str).unwrap_or("");
         if !method.is_empty()
@@ -7652,6 +7658,7 @@ mod tests {
                 "Target.attachToTarget" => json!({"sessionId":"S"}),
                 "Target.createTarget" => json!({"targetId":"T"}),
                 "Page.getNavigationHistory" => json!({"entries":[{"id":1,"url":self.url}]}),
+                "CacheStorage.requestCacheNames" => json!({"caches":[]}),
                 _ => json!({}),
             };
             self.inbox.push_back(json!({"id":message["id"],"result":result}).to_string());

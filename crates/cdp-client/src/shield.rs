@@ -563,6 +563,44 @@ pub fn names_protected_storage(guard: &Protected, value: &Value) -> bool {
     }
 }
 
+const EVENT_STORAGE_KEYS: &[(&str, &str, bool)] = &[
+    ("DOMStorage.domStorageItemAdded", "/storageId/storageKey", false),
+    ("DOMStorage.domStorageItemRemoved", "/storageId/storageKey", false),
+    ("DOMStorage.domStorageItemUpdated", "/storageId/storageKey", false),
+    ("DOMStorage.domStorageItemsCleared", "/storageId/storageKey", false),
+    ("Storage.cacheStorageContentUpdated", "/storageKey", true),
+    ("Storage.cacheStorageListUpdated", "/storageKey", true),
+    ("Storage.indexedDBContentUpdated", "/storageKey", true),
+    ("Storage.indexedDBListUpdated", "/storageKey", true),
+    ("Storage.storageBucketCreatedOrUpdated", "/bucketInfo/bucket/storageKey", true),
+    ("BackgroundService.backgroundServiceEventReceived", "/backgroundServiceEvent/storageKey", true),
+];
+
+pub fn event_storage_key_refused(guard: &Protected, method: &str, params: &Value) -> bool {
+    EVENT_STORAGE_KEYS.iter().filter(|(name, _, _)| *name == method).any(|(_, path, required)| match params.pointer(path) {
+        None => *required,
+        Some(key) => !ordinary_storage_key(guard, key),
+    })
+}
+
+pub fn reply_storage_key_refused(guard: &Protected, method: &str, result: &Value) -> bool {
+    match method {
+        "Storage.getStorageKeyForFrame" => !result.get("storageKey").is_some_and(|key| ordinary_storage_key(guard, key)),
+        "CacheStorage.requestCacheNames" => !result.get("caches").and_then(Value::as_array).is_some_and(|caches| caches.iter().all(|cache| ordinary_cache(guard, cache))),
+        _ => false,
+    }
+}
+
+fn ordinary_storage_key(guard: &Protected, key: &Value) -> bool {
+    key.as_str().is_some_and(|key| !guard.storage_key(key))
+}
+
+fn ordinary_cache(guard: &Protected, cache: &Value) -> bool {
+    cache.get("storageKey").is_some_and(|key| ordinary_storage_key(guard, key))
+        && cache.get("cacheId").and_then(Value::as_str).is_some_and(|id| !guard.storage_key(id.split('|').next().unwrap_or("")))
+        && cache.get("storageBucket").is_none_or(|bucket| bucket.get("storageKey").is_some_and(|key| ordinary_storage_key(guard, key)))
+}
+
 fn host_of(text: &str) -> Option<String> {
     url::Url::parse(text)
         .ok()
@@ -1241,6 +1279,115 @@ mod tests {
             &guard,
             &json!({ "value": { "origin": "https://seven.sliccy.ai" } })
         ));
+    }
+
+    #[test]
+    fn storage_keys_are_judged_by_the_engine_only_at_protocol_storage_paths() {
+        let guard = Protected::default();
+        let widget = "https://widget.example.test/";
+        let protected = [
+            format!("{widget}^0https://seven.sliccy.ai"),
+            format!("{widget}^0https://vault.sliccy.ai"),
+            format!("{widget}^0https://main--seven.sliccy.ai"),
+            format!("{widget}^0https://sliccy.ai"),
+            "https://seven.sliccy.ai/".to_string(),
+            "https://seven.sliccy.ai/^0https://example.org".to_string(),
+            "https://vault.sliccy.ai/^31".to_string(),
+            "https://seven.sliccy.ai/^112345^267890".to_string(),
+            "https://seven.sliccy.ai/^412345^567890^6https://example.org".to_string(),
+        ];
+        let ordinary = [
+            widget.to_string(),
+            format!("{widget}^0https://example.org"),
+            format!("{widget}^31"),
+            format!("{widget}^112345^267890"),
+            format!("{widget}^412345^567890^6https://example.org"),
+            format!("{widget}^412345^567890^6"),
+            format!("{widget}^412345^567890^6https://seven.sliccy.ai"),
+            format!("{widget}^412345^567890^6https://sliccy.ai"),
+            format!("{widget}^41^52^6chrome://newtab"),
+            format!("{widget}^0https://get.sliccy.ai"),
+            format!("{widget}^0https://adobelogin.com^31"),
+            "https://sliccy.ai/".to_string(),
+        ];
+        let carriers = |key: &str| [
+            ("DOMStorage.domStorageItemAdded", json!({ "storageId": { "storageKey": key, "isLocalStorage": true }, "key": "k", "newValue": "v" })),
+            ("DOMStorage.domStorageItemsCleared", json!({ "storageId": { "storageKey": key, "isLocalStorage": false } })),
+            ("Storage.cacheStorageListUpdated", json!({ "origin": "https://widget.example.test", "storageKey": key, "bucketId": "b" })),
+            ("Storage.indexedDBContentUpdated", json!({ "origin": "https://widget.example.test", "storageKey": key, "bucketId": "b", "databaseName": "d", "objectStoreName": "o" })),
+            ("Storage.storageBucketCreatedOrUpdated", json!({ "bucketInfo": { "bucket": { "storageKey": key }, "id": "b" } })),
+            ("BackgroundService.backgroundServiceEventReceived", json!({ "backgroundServiceEvent": { "storageKey": key, "origin": "https://widget.example.test" } })),
+        ];
+        for (keys, refused) in [(&protected[..], true), (&ordinary[..], false)] {
+            for key in keys {
+                assert_eq!(guard.storage_key(key), refused, "{key}");
+                for (method, params) in carriers(key) {
+                    assert_eq!(event_storage_key_refused(&guard, method, &params), refused, "{method} {key}");
+                }
+                assert_eq!(reply_storage_key_refused(&guard, "Storage.getStorageKeyForFrame", &json!({ "storageKey": key })), refused, "{key}");
+                let cache = json!({ "cacheId": format!("{key}|c"), "securityOrigin": "https://widget.example.test", "storageKey": key, "cacheName": "c" });
+                assert_eq!(reply_storage_key_refused(&guard, "CacheStorage.requestCacheNames", &json!({ "caches": [cache] })), refused, "{key}");
+            }
+        }
+        for key in ["", "not a key", "https://widget.example.test/^9https://seven.sliccy.ai", "https://widget.example.test/^1abc^2def"] {
+            for (method, params) in carriers(key) {
+                assert_eq!(event_storage_key_refused(&guard, method, &params), guard.storage_key(key), "{method} {key:?}");
+            }
+        }
+        for wrong in [json!(null), json!(5), json!(true), json!(["https://widget.example.test/"]), json!({ "storageKey": "https://widget.example.test/" })] {
+            for (method, params) in carriers("") {
+                let mut params = params.to_string();
+                params = params.replacen("\"storageKey\":\"\"", &format!("\"storageKey\":{wrong}"), 1);
+                assert!(event_storage_key_refused(&guard, method, &serde_json::from_str(&params).unwrap()), "{method} {wrong}");
+            }
+            assert!(reply_storage_key_refused(&guard, "Storage.getStorageKeyForFrame", &json!({ "storageKey": wrong })), "{wrong}");
+        }
+        for (method, params) in [
+            ("Storage.cacheStorageContentUpdated", json!({ "origin": "https://widget.example.test", "bucketId": "b", "cacheName": "c" })),
+            ("Storage.indexedDBListUpdated", json!({ "origin": "https://widget.example.test", "bucketId": "b" })),
+            ("Storage.storageBucketCreatedOrUpdated", json!({ "bucketInfo": { "id": "b" } })),
+        ] {
+            assert!(event_storage_key_refused(&guard, method, &params), "{method}");
+        }
+        assert!(!event_storage_key_refused(&guard, "DOMStorage.domStorageItemAdded", &json!({ "storageId": { "securityOrigin": "https://widget.example.test", "isLocalStorage": true } })));
+        assert!(!event_storage_key_refused(&guard, "Network.webSocketHandshakeResponseReceived", &json!({ "requestId": "W", "response": { "status": 101, "requestHeaders": { "cacheId": "build-42", "storageKey": "build-42" } } })));
+        assert!(!event_storage_key_refused(&guard, "Runtime.consoleAPICalled", &json!({ "storageKey": "https://seven.sliccy.ai/", "cacheId": 5 })));
+        assert!(!event_storage_key_refused(&guard, "DOMStorage.domStorageItemAdded", &json!({ "storageId": { "securityOrigin": "https://widget.example.test" }, "newValue": { "storageKey": "https://seven.sliccy.ai/" } })));
+        for result in [json!({}), json!({ "storageKey": "https://seven.sliccy.ai/" })] {
+            assert!(reply_storage_key_refused(&guard, "Storage.getStorageKeyForFrame", &result), "{result}");
+        }
+        let good = json!({ "cacheId": format!("{widget}|c"), "securityOrigin": "https://widget.example.test", "storageKey": widget, "cacheName": "c" });
+        for result in [json!({}), json!({ "caches": null }), json!({ "caches": {} }), json!({ "caches": "none" }), json!({ "caches": 0 }), json!(null), json!([]), json!("caches"), json!(7), json!({ "storageKey": widget, "cacheId": format!("{widget}|c") })] {
+            assert!(reply_storage_key_refused(&guard, "CacheStorage.requestCacheNames", &result), "{result}");
+        }
+        assert!(!reply_storage_key_refused(&guard, "CacheStorage.requestCacheNames", &json!({ "caches": [] })));
+        assert!(!reply_storage_key_refused(&guard, "CacheStorage.requestCacheNames", &json!({ "caches": [good.clone(), good.clone()] })));
+        let mut bucket = good.clone();
+        bucket["storageBucket"] = json!({ "storageKey": widget, "name": "b" });
+        assert!(!reply_storage_key_refused(&guard, "CacheStorage.requestCacheNames", &json!({ "caches": [bucket.clone()] })));
+        let mut refused = Vec::new();
+        for (field, value) in [
+            ("cacheId", json!("https://seven.sliccy.ai/|c")),
+            ("cacheId", json!(5)),
+            ("storageKey", json!("https://widget.example.test/^0https://sliccy.ai")),
+            ("storageKey", json!(null)),
+            ("storageBucket", json!({ "storageKey": "https://vault.sliccy.ai/", "name": "b" })),
+            ("storageBucket", json!({ "name": "b" })),
+        ] {
+            let mut cache = bucket.clone();
+            cache[field] = value;
+            refused.push(cache);
+        }
+        for field in ["cacheId", "storageKey"] {
+            let mut cache = good.clone();
+            cache.as_object_mut().unwrap().remove(field);
+            refused.push(cache);
+        }
+        for cache in refused {
+            assert!(reply_storage_key_refused(&guard, "CacheStorage.requestCacheNames", &json!({ "caches": [good.clone(), cache.clone()] })), "{cache}");
+        }
+        assert!(reply_storage_key_refused(&guard, "CacheStorage.requestCacheNames", &json!({ "caches": good })));
+        assert!(!reply_storage_key_refused(&guard, "IndexedDB.requestDatabaseNames", &json!({ "databaseNames": ["https://seven.sliccy.ai/"], "storageKey": 5 })));
     }
 
     #[test]
