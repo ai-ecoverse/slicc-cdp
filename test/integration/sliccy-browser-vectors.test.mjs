@@ -116,13 +116,21 @@ for (const explicit of [false, true])
           securityOrigin: row.contextOrigin,
           unreachableUrl: row.unreachableURL,
         };
-        fake.targets.splice(0, fake.targets.length, { targetId, url, type, frame });
+        fake.targets.splice(0, fake.targets.length, { targetId, url: row.url, type, frame });
         const verdict = guard.targetClass(row);
         const denied = blocked(verdict, explicit) || (!explicit && type !== 'page');
         if (type === 'page') {
           const listed = browser.findTab({ urlMatch: '.*' });
           if (denied) await assert.rejects(listed, /slicc: refused:/, JSON.stringify(row));
-          else assert.equal((await listed)?.targetId, targetId, JSON.stringify(row));
+          else {
+            const tab = await listed;
+            assert.equal(tab?.targetId, targetId, JSON.stringify(row));
+            const raw = guard.urlClass(row.url);
+            if (blocked(raw, explicit)) {
+              assert.equal(tab.url, raw.origin, JSON.stringify(row));
+              assert.equal(tab.title, '', JSON.stringify(row));
+            }
+          }
           checked++;
         }
         const evalResult = browser.eval(targetId, '42');

@@ -19,6 +19,7 @@ import {
   REFUSAL,
   refusal,
   refuseProtected,
+  urlOrigin,
 } from './guard.js';
 import { version } from './version.js';
 
@@ -106,36 +107,70 @@ async function urlOf(tab) {
   return (await liveInfo(tab))?.url ?? '';
 }
 
-async function tabRefusal(info, inspect = false) {
-  if (!info) return refusal('session.invalid');
-  if (discovered && info.type !== undefined && info.type !== 'page')
-    return refusal('session.pageOnly');
-  const { targetId, url, type } = info;
-  const known = documents.get(targetId);
-  const facts = known && known.unreachableURL === url ? known : info;
-  const denied = documentRefusal({ ...facts, url, type }, discovered);
-  if (denied) return denied;
-  if (!sessions.has(targetId) && inspect) await sessionFor(targetId);
-  return documents.get(targetId)?.denied;
-}
-
-async function listedRefusal(tab) {
-  const denied = await tabRefusal(tab);
-  if (denied || sessions.has(tab.targetId)) return denied;
+async function readRoot(targetId) {
+  const cached = sessions.get(targetId);
   const client = await openClient();
-  const sessionId = await client.attach(tab.targetId);
+  const sessionId = cached ?? (await client.attach(targetId).catch(() => undefined));
+  if (!sessionId) return undefined;
   try {
-    const tree = await client.send('Page.getFrameTree', {}, sessionId);
-    const root = tree?.frameTree?.frame;
-    return root && documentRefusal(frameFacts(root), discovered, true);
+    const result = await client.send('Page.getFrameTree', {}, sessionId).catch(() => undefined);
+    const root = result?.frameTree?.frame;
+    return root ? frameFacts(root) : undefined;
   } finally {
-    await client.send('Target.detachFromTarget', { sessionId }).catch(() => undefined);
+    if (!cached) await client.send('Target.detachFromTarget', { sessionId }).catch(() => undefined);
   }
 }
 
+async function inspectedDecision(info, denied) {
+  const { targetId, url, type } = info;
+  const gen = documentGens.get(targetId);
+  const root = await readRoot(targetId);
+  if (!root || documentGens.get(targetId) !== gen) return { denied };
+  if (root.unreachableURL && root.unreachableURL === url && denied) {
+    const reason = documentRefusal({ ...root, url, type }, discovered, true);
+    if (reason) return { denied: reason };
+    const knownOrigin = documents.get(targetId)?.securityOrigin;
+    if (root.securityOrigin === undefined && knownOrigin !== undefined) {
+      const retained = documentRefusal(
+        { ...root, url, type, securityOrigin: knownOrigin },
+        discovered,
+        true
+      );
+      if (retained) return { denied: retained };
+    }
+    if (sessions.has(targetId)) applyDocumentUrl(targetId, root);
+    return { origin: urlOrigin(url) };
+  }
+  return { denied: denied ?? documentRefusal(root, discovered, true) };
+}
+
+async function tabDecision(info, { listed = false, inspect = false } = {}) {
+  if (!info) return { denied: refusal('session.invalid') };
+  if (discovered && info.type !== 'page') return { denied: refusal('session.pageOnly') };
+  const { targetId } = info;
+  const denied = documentRefusal(info, discovered);
+  if (denied || (listed && !sessions.has(targetId))) {
+    const decision = await inspectedDecision(info, denied);
+    if (decision.denied) return decision;
+    if (decision.origin) {
+      if (inspect && !sessions.has(targetId)) {
+        await sessionFor(targetId);
+        return tabDecision(await liveInfo(targetId));
+      }
+      return decision;
+    }
+  }
+  if (inspect && !sessions.has(targetId)) await sessionFor(targetId);
+  return { denied: documents.get(targetId)?.denied };
+}
+
+function visibleTab(info, origin) {
+  return { targetId: info.targetId, url: origin ?? info.url, title: origin ? '' : info.title };
+}
+
 async function checkTab(tab, inspect = true) {
-  const message = await tabRefusal(await liveInfo(tab), inspect);
-  if (message) throw new Error(message);
+  const { denied } = await tabDecision(await liveInfo(tab), { inspect });
+  if (denied) throw new Error(denied);
 }
 
 async function withGuardedTab(tab, work) {
@@ -278,7 +313,11 @@ function dispatchFrame(message) {
   if (targetId === undefined) return;
   const key = socketKey(message.sessionId, params.requestId);
   const url = sockets.get(key);
-  if (url === null || forwardingRefusal(targetId)) return;
+  if (forwardingRefusal(targetId)) return;
+  if (url === null) {
+    if (discovered) noteUnknownDrop(targetId);
+    return;
+  }
   if (typeof url === 'string') {
     route(targetId, url, response.payloadData, () => true);
     return;
@@ -426,7 +465,8 @@ function applyFrameTree(targetId, tree, { onlyUnknown = false } = {}) {
     mainFrames.set(targetId, root.id);
     const facts = frameFacts(root);
     const known = documents.get(targetId);
-    if (!known?.denied || known.url === facts.url) applyDocumentUrl(targetId, facts);
+    if (!known?.denied || known.url === facts.url || known.url === facts.unreachableURL)
+      applyDocumentUrl(targetId, facts);
   }
   walkFrameTree(targetId, tree.childFrames, onlyUnknown);
 }
@@ -483,7 +523,7 @@ function onTargetGone(targetId) {
 
 async function seedDocumentClass(client, targetId, sessionId) {
   if (documents.has(targetId)) return;
-  const result = await client.send('Target.getTargets');
+  const result = await client.send('Target.getTargets').catch(() => undefined);
   if (documents.has(targetId) || sessions.get(targetId) !== sessionId) return;
   const info = result?.targetInfos?.find((entry) => entry?.targetId === targetId);
   if (info) applyDocumentUrl(targetId, { url: info.url, type: info.type });
@@ -497,7 +537,7 @@ function onFrameNavigated(message) {
   if (frame.parentId === undefined) {
     bumpDocumentGen(targetId);
     childFrames.delete(targetId);
-    clearTabSockets(targetId);
+    if (discovered) clearTabSockets(targetId);
     if (typeof frame.id === 'string') mainFrames.set(targetId, frame.id);
     applyDocumentUrl(targetId, frameFacts(frame));
     return;
@@ -564,8 +604,14 @@ async function seedFrameTree(client, targetId, sessionId) {
 
 function onTargetInfo(info) {
   if (!info || typeof info.targetId !== 'string' || typeof info.url !== 'string') return;
-  if (documents.get(info.targetId)?.url === info.url) return;
-  applyDocumentUrl(info.targetId, { url: info.url, type: info.type });
+  const known = documents.get(info.targetId);
+  const prior = known?.securityOrigin;
+  const next = info.securityOrigin;
+  const securityOrigin =
+    next !== undefined && isProtectedUrl(next, discovered) ? next : (prior ?? next);
+  if (known?.url === info.url && prior === securityOrigin && known.type === info.type) return;
+  bumpDocumentGen(info.targetId);
+  applyDocumentUrl(info.targetId, { url: info.url, type: info.type, securityOrigin });
 }
 
 function holdFrame(sessionId, targetId, key, raw) {
@@ -709,6 +755,7 @@ async function listTabs() {
     .filter((info) => info && info.type === 'page' && typeof info.targetId === 'string')
     .map((info) => ({
       targetId: info.targetId,
+      type: info.type,
       url: typeof info.url === 'string' ? info.url : '',
       title: typeof info.title === 'string' ? info.title : '',
     }));
@@ -736,8 +783,10 @@ async function findTabNow(query = {}) {
   );
   let denied;
   for (const tab of matches) {
-    denied = await listedRefusal(tab);
-    if (!denied) return tab;
+    const decision = await tabDecision(tab, { listed: true });
+    denied = decision.denied;
+    if (!denied && (!re || !decision.origin || re.test(decision.origin)))
+      return visibleTab(tab, decision.origin);
   }
   if (denied) throw new Error(denied);
   return null;
@@ -758,11 +807,10 @@ async function ensureTabNow(url, options = {}) {
   const re = matchUrl === undefined ? undefined : compilePattern(matchUrl, 'browser.ensureTab');
   const wanted = originOf(url);
   for (const tab of tabs) {
-    if (
-      (re ? re.test(tab.url) : wanted && originOf(tab.url) === wanted) &&
-      !(await listedRefusal(tab))
-    )
-      return tab;
+    if (!(re ? re.test(tab.url) : wanted && originOf(tab.url) === wanted)) continue;
+    const decision = await tabDecision(tab, { listed: true });
+    if (!decision.denied && (!re || !decision.origin || re.test(decision.origin)))
+      return visibleTab(tab, decision.origin);
   }
   const client = await openClient();
   const created = await client.send('Target.createTarget', {
@@ -778,9 +826,9 @@ async function ensureTabNow(url, options = {}) {
     if (url === 'about:blank') await waitForLoad(client, sessionId);
     else await navigateAndWait(client, sessionId, url);
     const live = (await listTabs()).find((tab) => tab.targetId === targetId);
-    const denied = await tabRefusal(live);
+    const { denied, origin } = await tabDecision(live, { listed: true });
     if (denied) throw new Error(denied);
-    return live;
+    return visibleTab(live, origin);
   } catch (error) {
     await client.send('Target.closeTarget', { targetId }).catch(() => undefined);
     throw error;

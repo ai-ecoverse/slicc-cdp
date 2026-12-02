@@ -510,7 +510,11 @@ test('missing and non-page targets are refused in discovered mode', async () => 
   const fake = await fakeCdp({
     answers: {
       'Target.getTargets': {
-        targetInfos: [info(ok), { ...info(worker), type: 'service_worker' }],
+        targetInfos: [
+          info(ok),
+          { ...info(worker), type: 'service_worker' },
+          { targetId: 'NO_TYPE', url: ok.url },
+        ],
       },
       'Target.attachToTarget': { sessionId: 'S1' },
       'Page.enable': {},
@@ -527,6 +531,94 @@ test('missing and non-page targets are refused in discovered mode', async () => 
     });
     await assert.rejects(() => browser.eval('SW', '1'), { message: refusal('session.pageOnly') });
     await assert.rejects(() => browser.cookie('SW', 'x'), { message: refusal('session.pageOnly') });
+    await assert.rejects(browser.eval('NO_TYPE', '1'), { message: refusal('session.pageOnly') });
+  });
+});
+
+test('a confirmed error exposes only the failed origin, and a reload cannot reuse its evidence', async () => {
+  const url = seven.url + 'private?ticket=VALUE#frag';
+  const target = {
+    targetId: 'ERROR',
+    url,
+    frame: {
+      id: 'ERROR',
+      url: 'chrome-error://chromewebdata/',
+      unreachableUrl: url,
+      securityOrigin: '://',
+    },
+  };
+  const fake = await fakeCdp();
+  fake.targets.push(target);
+  after(() => fake.close());
+  await withDiscovered(fake, async () => {
+    const redacted = { targetId: 'ERROR', url: new URL(url).origin, title: '' };
+    assert.deepEqual(await browser.findTab({ urlMatch: '.*' }), redacted);
+    assert.equal(await browser.findTab({ urlMatch: 'ticket=VALUE' }), null);
+    assert.deepEqual(await browser.ensureTab(ok.url, { matchUrl: '.*' }), redacted);
+    assert.equal(await browser.eval(redacted, '1'), 'fake-eval');
+    target.frame = { id: 'ERROR', url, securityOrigin: new URL(url).origin };
+    const before = fake.calls.length;
+    await assert.rejects(browser.eval(redacted, '2'), { message: REFUSAL });
+    assert.ok(!fake.calls.slice(before).some((call) => call.method === 'Runtime.evaluate'));
+  });
+});
+
+test('unavailable or missing root evidence is ordinary unless another fact protects the target', async () => {
+  for (const reply of [
+    { error: { code: -32000, message: 'no tree' } },
+    { result: { frameTree: {} } },
+  ]) {
+    const fake = await fakeCdp({
+      intercept(message, send) {
+        if (message.method !== 'Page.getFrameTree') return false;
+        send({ id: message.id, sessionId: message.sessionId, ...reply });
+        return true;
+      },
+    });
+    after(() => fake.close());
+    fake.targets.push({ targetId: 'UNKNOWN', url: 'about:blank', openerId: seven.targetId }, seven);
+    await withDiscovered(fake, async () => {
+      assert.equal((await browser.findTab({ urlMatch: '^about:blank$' })).targetId, 'UNKNOWN');
+      assert.equal(await browser.eval('UNKNOWN', '1'), 'fake-eval');
+      await assert.rejects(browser.eval(seven, '1'), { message: REFUSAL });
+    });
+  }
+});
+
+test('a target notice cannot clear a reported protected origin, but a committed ordinary document can', async () => {
+  let sendNotice;
+  const fake = await fakeCdp({
+    intercept(message, send) {
+      if (message.method === 'Network.enable') sendNotice = send;
+      return false;
+    },
+  });
+  after(() => fake.close());
+  const tab = {
+    targetId: 'PAGE',
+    url: 'about:blank',
+    frame: { id: 'PAGE', url: 'about:blank', securityOrigin: seven.url },
+  };
+  fake.targets.push(tab);
+  await withDiscovered(fake, async () => {
+    const keep = { targetId: 'KEEP', url: ok.url };
+    fake.targets.push(keep);
+    const handle = await browser.websocket.on(keep).forward({ sink: 'log' });
+    try {
+      await assert.rejects(browser.eval(tab, '1'), { message: REFUSAL });
+      tab.url = '';
+      sendNotice({ method: 'Target.targetInfoChanged', params: { targetInfo: info(tab) } });
+      await assert.rejects(browser.eval(tab, '1'), { message: REFUSAL });
+      tab.url = ok.url;
+      tab.frame = { id: 'PAGE', url: ok.url, securityOrigin: ok.url };
+      const sessionId = fake.calls.find(
+        (call) => call.method === 'Network.enable' && call.target === 'PAGE'
+      ).sessionId;
+      sendNotice({ method: 'Page.frameNavigated', sessionId, params: { frame: tab.frame } });
+      assert.equal(await browser.eval(tab, '1'), 'fake-eval');
+    } finally {
+      await handle.close();
+    }
   });
 });
 
@@ -2261,7 +2353,6 @@ test('ordinary navigations keep an ordinary subscription', async () => {
 test('targetInfoChanged and targetCreated update the tab document class', async () => {
   const page = { targetId: 'OK', url: 'https://example.test/', title: 'ok' };
   const docB = 'https://lars.sliccy.ai/';
-  let resume;
   const fake = await fakeCdp({
     answers: wsAnswers(page),
     intercept: (message, send) => {
@@ -2269,11 +2360,13 @@ test('targetInfoChanged and targetCreated update the tab document class', async 
       const expression =
         typeof message.params?.expression === 'string' ? message.params.expression : '';
       const sessionId = message.sessionId;
+      if (expression === '"R8"') {
+        emitTargetInfo(send, 'Target.targetCreated', page.targetId, page.url);
+        announceSocket(send, sessionId, 'TC1', ALLOWED_WS, '{"kind":"tick","n":83}');
+        replyEvaluate(message, send, 'ok');
+        return true;
+      }
       if (expression === '"R7"') {
-        resume = () => {
-          emitTargetInfo(send, 'Target.targetCreated', page.targetId, page.url);
-          announceSocket(send, sessionId, 'TC1', ALLOWED_WS, '{"kind":"tick","n":83}');
-        };
         emitTargetInfo(send, 'Target.targetInfoChanged', page.targetId, page.url);
         announceSocket(send, sessionId, 'TIC1', ALLOWED_WS, '{"kind":"tick","n":81}');
         emitTargetInfo(send, 'Target.targetInfoChanged', page.targetId, docB);
@@ -2313,7 +2406,7 @@ test('targetInfoChanged and targetCreated update the tab document class', async 
         .on(tab, { urlMatch: /./u })
         .filter({ parseAs: 'json' })
         .forward({ sink: 'log' });
-      resume();
+      assert.equal(await browser.eval(tab, '"R8"'), 'ok');
       await settle();
       assert.equal(
         logged.some((line) => line.includes('"n":83')),

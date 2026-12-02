@@ -2,6 +2,7 @@ import { engine } from './protected.js';
 
 const guard = engine();
 export const refusal = guard.refusal;
+export const urlOrigin = (url) => guard.urlClass(url).origin;
 export const REFUSAL = refusal('surface.protected');
 const invalid = refusal('url.invalid');
 const failure = refusal('engine.failure');

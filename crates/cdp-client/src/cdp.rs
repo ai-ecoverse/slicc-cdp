@@ -7806,14 +7806,15 @@ mod tests {
     }
 
     #[test]
-    fn issue_401_exemptions_and_read_only_keys_remain_open() {
+    fn issue_401_exemptions_and_protected_authority_fallback() {
         for url in ["", "null", "://"] {
             assert!(url_backend("about:blank").call("Target.createTarget", json!({"url":url}), None).is_ok(), "{url}");
             assert!(url_backend("about:blank").call("Page.navigate", json!({"url":url}), Some("S")).is_ok(), "{url}");
         }
         for url in malformed_urls() {
             let mut cdp = url_backend("about:blank");
-            assert!(cdp.notify("Slicc.action", json!({"url":url,"phase":"start"}), None).is_ok(), "{url}");
+            let refused = url.contains("sliccy.ai");
+            assert_eq!(cdp.notify("Slicc.action", json!({"url":url,"phase":"start"}), None).is_err(), refused, "{url}");
             assert!(cdp.call("Storage.getUsageAndQuota", json!({"origin":url}), None).is_err(), "{url}");
             assert!(cdp.call("Storage.clearDataForStorageKey", json!({"storageKey":format!("{url}^0{url}")}), None).is_err(), "{url}");
         }
