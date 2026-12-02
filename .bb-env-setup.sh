@@ -37,6 +37,7 @@ if can_clone; then
     git diff --quiet -- package-lock.json 2>/dev/null || git checkout -q -- package-lock.json
     exit 0
   fi
+  log 'clone failed, falling back to npm ci'
   rm -rf node_modules
 fi
 
