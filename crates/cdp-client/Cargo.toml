@@ -35,6 +35,9 @@ path = "../../test/integration/guard-domain-premise.rs"
 name = "browsers-discovery-cache"
 path = "../../test/integration/browsers-discovery-cache.rs"
 
+[features]
+dial-guard = []
+
 [dependencies]
 serde_json = "1"
 slicc-browsers = { version = "=1.47.0", features = ["serde", "engine"] }

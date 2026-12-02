@@ -22,3 +22,6 @@ ed25519-compact = { version = "2.6", default-features = false, features = ["std"
 getrandom = "0.4"
 serde_json = "1"
 url = "2"
+
+[dev-dependencies]
+cdp-client = { package = "slicc-cdp-client", path = "../cdp-client", features = ["dial-guard"] }

@@ -31,4 +31,5 @@ url = "2.5"
 libc = "0.2"
 
 [dev-dependencies]
+cdp-client = { package = "slicc-cdp-client", path = "../cdp-client", features = ["dial-guard"] }
 slicc-browsers = { version = "=1.47.0", features = ["corpus"] }

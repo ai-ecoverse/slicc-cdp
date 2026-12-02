@@ -896,16 +896,34 @@ fn secure<S: ReadWrite + std::fmt::Debug + 'static>(
 
 fn refuse_real_debug_port(parts: &Parts) {
     if (cfg!(test) || crate::ports::testing()) && crate::ports::real_debug_port(&parts.host, parts.port) {
-        crate::dial_guard::refused(&format!("{}:{}", parts.host, parts.port));
+        noted(&format!("{}:{}", parts.host, parts.port));
         panic!("test dialed {}:{}", parts.host, parts.port);
     }
 }
 
 fn refuse_real_debug_addr(addr: SocketAddr) {
     if (cfg!(test) || crate::ports::testing()) && crate::ports::real_debug_port(&addr.ip().to_string(), addr.port()) {
-        crate::dial_guard::refused(&addr.to_string());
+        noted(&addr.to_string());
         panic!("test dialed {addr}");
     }
+}
+
+#[cfg(any(test, feature = "dial-guard"))]
+fn noted(target: &str) {
+    crate::dial_guard::refused(target);
+}
+
+#[cfg(not(any(test, feature = "dial-guard")))]
+fn noted(_target: &str) {}
+
+#[cfg(any(test, feature = "dial-guard"))]
+fn guarded(addr: &SocketAddr) -> std::io::Result<()> {
+    crate::dial_guard::check(addr)
+}
+
+#[cfg(not(any(test, feature = "dial-guard")))]
+fn guarded(_addr: &SocketAddr) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn tcp_set_read_deadline(_stream: &mut dyn ReadWrite, _remaining: Duration) {}
@@ -972,7 +990,7 @@ fn connect_any(
         if timeout.is_zero() {
             break;
         }
-        match crate::dial_guard::check(addr).and_then(|()| TcpStream::connect_timeout(addr, timeout)) {
+        match guarded(addr).and_then(|()| TcpStream::connect_timeout(addr, timeout)) {
             Ok(tcp) => return Ok(tcp),
             Err(err) => last = Some(err),
         }
