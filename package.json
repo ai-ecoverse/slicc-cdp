@@ -70,7 +70,7 @@
   "devDependencies": {
     "@ai-ecoverse/slicc-browsers": "1.47.0",
     "@ai-ecoverse/slicc-cdp": "1.43.0",
-    "@ai-ecoverse/slicc-jsh": "0.64.7",
+    "@ai-ecoverse/slicc-jsh": "0.64.8",
     "@ai-ecoverse/slicc-kernel": "1.196.21",
     "@ai-ecoverse/slicc-shared-web": "3.1.1",
     "@ai-ecoverse/wasi-pnpm": "12.9.1-21",
