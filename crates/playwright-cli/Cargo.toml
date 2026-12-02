@@ -24,7 +24,7 @@ cdp-client = { package = "slicc-cdp-client", path = "../cdp-client", version = "
 discovery = { package = "slicc-discovery", path = "../discovery", version = "0.0.0" }
 image = { version = "0.25.8", default-features = false, features = ["png"] }
 serde_json = "1"
-slicc-browsers = { version = "=1.51.0", features = ["serde"] }
+slicc-browsers = { version = "=1.53.0", features = ["serde"] }
 url = "2.5"
 
 [target.'cfg(not(target_os = "wasi"))'.dependencies]
@@ -32,4 +32,4 @@ libc = "0.2"
 
 [dev-dependencies]
 cdp-client = { package = "slicc-cdp-client", path = "../cdp-client", features = ["dial-guard"] }
-slicc-browsers = { version = "=1.51.0", features = ["corpus"] }
+slicc-browsers = { version = "=1.53.0", features = ["corpus"] }
