@@ -49,6 +49,10 @@ export function differential() {
         reason = 'Lars: positive evidence from the document or its own reported origin';
       if (!after && row.documentURL === vectors.errorPage.url && row.url === row.unreachableURL)
         reason = 'Lars: the committed error page has its own origin';
+      if (after && row.sealed && row.originRead === 'failed' && row.type === 'iframe')
+        reason = 'Lars: a failed origin read seals the frame, and a sealed iframe is withheld';
+      if (!after && row.sealed && row.documentURL === vectors.errorPage.url)
+        reason = 'Lars: a sealed error document refuses content but is not held protected';
       compare(group, row, before, after, reason);
     }
   }
