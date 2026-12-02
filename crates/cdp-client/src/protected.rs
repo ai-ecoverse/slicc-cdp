@@ -177,8 +177,7 @@ impl Protected {
     }
 
     pub fn error_page_url(&self, document_url: &str) -> bool {
-        self.engine.is_some() && self.rules.error_page.target == "previous"
-            && !self.rules.error_page.url.is_empty()
+        self.engine.is_some() && !self.rules.error_page.url.is_empty()
             && document_url == self.rules.error_page.url
     }
 
@@ -221,7 +220,7 @@ impl Protected {
         };
         self.guards(|e| e.target(&TargetFacts {
             url: text.into(), kind: None, previous, navigating,
-            document_url: document_url.filter(|_| self.rules.error_page.target == "previous").map(str::to_owned),
+            document_url: document_url.map(str::to_owned),
             unreachable_url: unreachable_url.map(str::to_owned), opener: opener.map(str::to_owned),
             context_origin: context_origin.map(str::to_owned),
         }))
@@ -662,7 +661,9 @@ mod tests {
         assert!(guard.target_type("custom_ui"));
         assert!(!guard.target_type("browser_ui"));
         rules.about_scheme.clear();
-        assert!(!Protected::with_rules(rules, &[]).url("about:settings"));
+        let invalid = Protected::with_rules(rules, &[]);
+        assert!(invalid.url("about:settings"));
+        assert_eq!(invalid.refusal(), super::INVALID_RULES);
     }
 
     #[test]
@@ -780,13 +781,14 @@ mod tests {
         assert!(listed_guard.kept_target("about:blank", Some("https://kept.example.test")));
         assert!(!cleared.kept_target("about:blank", Some("https://kept.example.test")));
         let invalid = listed(&["http://kept.example.test", "https://kept.example.test:8443", "wss://kept.example.test", "not an origin", "", "https://"]);
+        assert_eq!(invalid.refusal(), super::INVALID_RULES);
         for url in ["https://kept.example.test/", "http://kept.example.test/", "https://kept.example.test:8443/", "wss://kept.example.test/"] {
-            assert!(!invalid.kept_origin(url), "{url}");
+            assert!(invalid.kept_origin(url), "{url}");
         }
         for origin in ["https://kept.example.test", "http://kept.example.test", "https://kept.example.test:8443", "not an origin", ""] {
-            assert!(!invalid.kept_target("about:blank", Some(origin)), "{origin}");
+            assert!(invalid.kept_target("about:blank", Some(origin)), "{origin}");
         }
-        let written = listed(&["HTTPS://Kept.Example.TEST./", "https://vault.sliccy.ai:443", "https://main--seven.sliccy.ai"]);
+        let written = listed(&["https://kept.example.test", "https://vault.sliccy.ai", "https://main--seven.sliccy.ai"]);
         assert!(written.kept_origin("https://kept.example.test/"));
         assert!(written.kept_origin("https://vault.sliccy.ai/x"));
         assert!(written.kept_origin("https://main--seven.sliccy.ai/"));

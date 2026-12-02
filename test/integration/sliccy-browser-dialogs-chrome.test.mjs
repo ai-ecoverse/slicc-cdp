@@ -140,7 +140,7 @@ test('sliccy:browser answers the dialogs a background tab opens between two eval
     await until(() => browser.dialogs(tab).some((record) => record.refused), 'the refusal');
     await assert.rejects(
       browser.eval(tab, () => 1),
-      /may not answer/
+      /no current dialog it may answer/
     );
     assert.ok(!JSON.stringify(browser.dialogs(tab)).includes('FRAME-SECRET'));
     assert.ok(!lines.join('\n').includes('FRAME-SECRET'), lines.join('\n'));

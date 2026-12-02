@@ -14,14 +14,26 @@ impl Pair {
         Self(before::Protected::new(extra), Protected::new(extra))
     }
 
+    fn socket_url(text: &str) -> Option<String> {
+        text.strip_prefix("ws://").map(|host| format!("http://{host}"))
+            .or_else(|| text.strip_prefix("wss://").map(|host| format!("https://{host}")))
+    }
+
+    fn socket_origin(&self, text: &str) -> bool {
+        Self::socket_url(text).is_some_and(|origin| self.0.url(&origin))
+    }
+
     fn url(&self, text: &str) {
-        assert_eq!(self.0.url(text), self.1.url(text), "url {text}");
-        assert_eq!(self.0.url_read_only(text), self.1.url_read_only(text), "read {text}");
+        let socket = self.socket_origin(text);
+        assert_eq!(self.0.url(text) || socket, self.1.url(text), "protected zones and extra origins include websocket transports: {text}");
+        if self.0.url_read_only(text) != self.1.url_read_only(text) {
+            assert!(self.1.url_read_only(text) && (socket || self.1.unparseable(text)), "only websocket or protective parser fallback may tighten a read: {text}");
+        }
         assert_eq!(self.0.unparseable(text), self.1.unparseable(text), "parse {text}");
         assert_eq!(self.0.cookie_url(text), self.1.cookie_url(text), "cookie URL {text}");
         assert_eq!(self.0.extension_frame(text), self.1.extension_frame(text), "extension {text}");
         assert_eq!(self.0.kept_origin(text), self.1.kept_origin(text), "kept {text}");
-        assert_eq!(self.0.target(text, false, Opener::None), self.1.target(text, false, Opener::None), "target {text}");
+        assert_eq!(self.0.target(text, false, Opener::None) || socket, self.1.target(text, false, Opener::None), "target {text}");
     }
 
     fn cookie(&self, domain: &str) {
@@ -30,7 +42,14 @@ impl Pair {
     }
 
     fn storage(&self, key: &str) {
-        assert_eq!(self.0.storage_key(key), self.1.storage_key(key), "storage {key}");
+        if self.0.storage_key(key) != self.1.storage_key(key) {
+            let mut parts = key.split('^');
+            let first = parts.next().unwrap_or_default();
+            let fallback = self.socket_origin(first) || self.1.unparseable(first) || parts.filter_map(|part| part.strip_prefix('0')).any(|site| {
+                self.1.unparseable(site) || Self::socket_url(site).is_some_and(|url| self.0.storage_key(&format!("https://ordinary.example/^0{url}")))
+            });
+            assert!(self.1.storage_key(key) && fallback, "only websocket or protective parser fallback may tighten a storage read: {key}");
+        }
     }
 }
 
@@ -56,10 +75,17 @@ fn compare_protected_corpus(pair: Pair) {
         };
         let kind = row.kind.as_deref().unwrap_or_default();
         assert_eq!(pair.0.target_type(kind), pair.1.target_type(kind), "{row:?}");
-        assert_eq!(
-            pair.0.target_with_document(&row.url, row.previous, opener, row.document_url.as_deref(), row.unreachable_url.as_deref(), row.navigating, row.context_origin.as_deref()),
-            pair.1.target_with_document(&row.url, row.previous, opener, row.document_url.as_deref(), row.unreachable_url.as_deref(), row.navigating, row.context_origin.as_deref()), "{row:?}"
-        );
+        let old = pair.0.target_with_document(&row.url, row.previous, opener, row.document_url.as_deref(), row.unreachable_url.as_deref(), row.navigating, row.context_origin.as_deref());
+        let new = pair.1.target_with_document(&row.url, row.previous, opener, row.document_url.as_deref(), row.unreachable_url.as_deref(), row.navigating, row.context_origin.as_deref());
+        if old != new {
+            let inherited = pair.0.inheriting(&row.url);
+            let context = row.context_origin.as_deref().unwrap_or_default();
+            let lost_parent = inherited && !new && (row.previous || matches!(opener, Opener::Protected | Opener::Unknown));
+            let about_lookalike = inherited && !new && context.to_ascii_lowercase().starts_with("about:");
+            let own_origin = inherited && new && pair.1.url(context);
+            let committed_error = row.document_url.as_deref().is_some_and(|url| pair.1.error_page_url(url)) && row.unreachable_url.as_deref() == Some(&row.url) && new == pair.1.unparseable(&row.url);
+            assert!(lost_parent || about_lookalike || own_origin || committed_error || new && pair.socket_origin(&row.url), "unlisted target change: {row:?} ({old} -> {new})");
+        }
     }
     for row in rows.kept { pair.url(&row.url); }
     for row in rows.kept_targets {
@@ -83,6 +109,27 @@ fn inputs(pair: &Pair, bindings: &BTreeMap<&str, String>, key: &str, value: &Val
             }
         }
         _ => {}
+    }
+}
+
+#[test]
+fn named_target_changes_have_witnesses() {
+    let pair = Pair::new(&[]);
+    let protected = "https://seven.sliccy.ai/";
+    let error = "chrome-error://chromewebdata/";
+    let rows = [
+        ("previous document is not evidence", "about:blank", true, Opener::None, None, None, None, true, false),
+        ("protected opener is not evidence", "about:srcdoc", false, Opener::Protected, None, None, None, true, false),
+        ("unknown opener is not evidence", "", false, Opener::Unknown, None, None, None, true, false),
+        ("about lookalike is not an origin", "about:blank", false, Opener::None, None, None, Some("ABOUT://"), true, false),
+        ("reported Seven origin protects a blank document", "about:blank", false, Opener::None, None, None, Some(protected), false, true),
+        ("confirmed error owns its document", protected, true, Opener::None, Some(error), Some(protected), None, true, false),
+        ("unparseable failed URL stays protected", "http://[", false, Opener::None, Some(error), Some("http://["), None, false, true),
+        ("ordinary origin cannot clear a protected URL", protected, false, Opener::None, None, None, Some("https://ordinary.example"), true, true),
+    ];
+    for (reason, url, previous, opener, doc, failed, origin, old, new) in rows {
+        assert_eq!(pair.0.target_with_document(url, previous, opener, doc, failed, false, origin), old, "old: {reason}");
+        assert_eq!(pair.1.target_with_document(url, previous, opener, doc, failed, false, origin), new, "engine: {reason}");
     }
 }
 

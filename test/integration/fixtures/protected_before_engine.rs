@@ -13,7 +13,7 @@ pub struct Protected {
 impl Protected {
     #[allow(deprecated)]
     pub fn new(extra_origins: &[&str]) -> Self {
-        let rules = slicc_browsers::catalog().protected_origins;
+        let rules: ProtectedOrigins = serde_json::from_str(include_str!("protected-origins-1.47.0.json")).unwrap();
         let parsed: Vec<Url> = extra_origins
             .iter()
             .filter_map(|text| parse(text))

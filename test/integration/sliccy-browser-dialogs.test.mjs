@@ -47,7 +47,7 @@ async function settleRefusal(world, tab, lines, before = 0) {
     'the refusal'
   );
   assert.deepEqual(world.handled(), []);
-  await assert.rejects(browser.eval(tab, '1'), /may not answer/);
+  await assert.rejects(browser.eval(tab, '1'), /no current dialog it may answer/);
   const text = `${lines.join('\n')}\n${JSON.stringify(browser.dialogs(tab))}`;
   assert.ok(!text.includes(SECRET), text);
   assert.ok(!text.includes('sliccy.ai'), text);
@@ -195,16 +195,17 @@ test('a dialog of a protected owner is never answered, handed to a handler or ec
     let called = false;
     const lines = await warnings((lines) =>
       explicit(world.fake, async () => {
-        const tab = await browser.ensureTab(SEVEN);
+        const tab = await browser.ensureTab(FORM);
         await browser.onDialog(tab, () => {
           called = true;
         });
+        world.fake.targets.find((item) => item.targetId === tab.targetId).url = SEVEN;
         world.openDialog(tab.targetId, { url: SEVEN });
         await settleRefusal(world, tab, lines);
       })
     );
     assert.equal(called, false);
-    assert.match(lines.join('\n'), /isn't a verified ordinary page/);
+    assert.match(lines.join('\n'), /no current dialog it may answer/);
   } finally {
     await world.fake.close();
   }
@@ -304,7 +305,7 @@ test('an owner that turns protected is refused and its hold is detached, by its 
         world.openDialog(tab.targetId);
         await settleRefusal(world, tab, lines);
         await until(() => world.detached().includes(first), 'the first detach');
-        await assert.rejects(browser.eval(tab, '1'), /may not answer/);
+        await assert.rejects(browser.eval(tab, '1'), /no current dialog it may answer/);
         world.open.delete(tab.targetId);
         target.url = FORM;
         target.history = {
