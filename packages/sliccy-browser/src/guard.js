@@ -3,34 +3,30 @@ import { engine } from './protected.js';
 const guard = engine();
 export const refusal = guard.refusal;
 export const inheritingDocumentUrl = guard.inheriting;
-export const urlOrigin = (url) => guard.urlClass(url).origin;
 export const REFUSAL = refusal('surface.protected');
 const invalid = refusal('url.invalid');
 const failure = refusal('engine.failure');
 
-export function failedUrlRefusal(url, discovered) {
-  if (!url) return undefined;
+export function documentDecision(facts, discovered = true, frame = false) {
   try {
-    const verdict = guard.urlClass(url);
-    if (verdict.role === 'unparseable') return invalid;
-    return (discovered ? verdict.protected : verdict.role === 'seven' || verdict.role === 'slicc')
-      ? REFUSAL
-      : undefined;
+    const verdict = frame ? guard.frameClass(facts) : guard.targetClass(facts);
+    const scoped = discovered || verdict.role === 'seven' || verdict.role === 'slicc';
+    const reason = verdict.role === 'unparseable' ? invalid : REFUSAL;
+    if (verdict.protected && scoped) return { denied: reason };
+    if (
+      verdict.sealed &&
+      (scoped || verdict.role === 'unparseable' || facts.originRead === 'failed')
+    ) {
+      return { contentDenied: reason, origin: verdict.origin ?? '' };
+    }
+    return {};
   } catch {
-    return failure;
+    return { denied: failure };
   }
 }
 
 export function documentRefusal(facts, discovered = true, frame = false) {
-  try {
-    const verdict = frame ? guard.frameClass(facts) : guard.targetClass(facts);
-    if (discovered ? !verdict.protected : verdict.role !== 'seven' && verdict.role !== 'slicc') {
-      return undefined;
-    }
-    return verdict.role === 'unparseable' ? invalid : REFUSAL;
-  } catch {
-    return failure;
-  }
+  return documentDecision(facts, discovered, frame).denied;
 }
 
 export function isProtectedUrl(url, discovered = true) {

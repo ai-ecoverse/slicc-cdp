@@ -555,6 +555,10 @@ test('a confirmed error exposes only the failed origin, and a reload cannot reus
     assert.deepEqual(await browser.findTab({ urlMatch: '.*' }), redacted);
     assert.equal(await browser.findTab({ urlMatch: 'ticket=VALUE' }), null);
     assert.deepEqual(await browser.ensureTab(ok.url, { matchUrl: '.*' }), redacted);
+    target.frame.unreachableUrl = vault.url + 'different?private=1';
+    const redirected = { ...redacted, url: new URL(vault.url).origin };
+    assert.deepEqual(await browser.findTab({ urlMatch: '.*' }), redirected);
+    assert.deepEqual(await browser.ensureTab(ok.url, { matchUrl: '.*' }), redirected);
     const start = fake.calls.length;
     for (const work of [
       () => browser.eval(redacted, '1'),

@@ -24,14 +24,11 @@ const hook = registerHooks({
 const { default: browser } = await import('../../packages/sliccy-browser/src/browser.js');
 hook.deregister();
 
-const blocked = (verdict, explicit) =>
-  explicit ? ['seven', 'slicc'].includes(verdict.role) : verdict.protected;
-
-function sealed(failed, explicit) {
-  if (!failed) return false;
-  const verdict = guard.urlClass(failed);
-  return verdict.role === 'unparseable' || blocked(verdict, explicit);
-}
+const inScope = (verdict, explicit) => !explicit || ['seven', 'slicc'].includes(verdict.role);
+const blocked = (verdict, explicit) => verdict.protected && inScope(verdict, explicit);
+const sealed = (verdict, explicit, originRead) =>
+  verdict.sealed &&
+  (inScope(verdict, explicit) || verdict.role === 'unparseable' || originRead === 'failed');
 
 test('the frozen matcher and the engine agree apart from the listed decision changes', (t) => {
   const { count, exceptions } = differential();
@@ -88,7 +85,17 @@ test('account for every published guard-vector row without claiming raw CDP cove
 
 for (const explicit of [false, true])
   test(`public API decisions match the engine (${explicit ? 'explicit' : 'discovered'} endpoint)`, async (t) => {
+    let originRead;
     const fake = await fakeCdp({
+      intercept(message, send) {
+        if (message.method !== 'Page.getFrameTree' || originRead !== 'failed') return false;
+        send({
+          id: message.id,
+          sessionId: message.sessionId,
+          error: { code: -32000, message: 'origin read failed' },
+        });
+        return true;
+      },
       answers: {
         'Network.getCookies': {
           cookies: vectors.cookieDomains.map(({ domain }, i) => ({
@@ -111,19 +118,17 @@ for (const explicit of [false, true])
       for (const [i, row] of pages.entries()) {
         const targetId = `page-${i}`;
         const type = row.type ?? 'page';
-        const url =
-          row.documentURL === vectors.errorPage.url &&
-          (row.unreachableURL === row.url || row.url === '')
-            ? row.documentURL
-            : row.url;
+        originRead = row.originRead;
+        const url = row.documentURL ?? row.url;
         const frame = {
           id: targetId,
           url,
-          securityOrigin: row.contextOrigin,
+          securityOrigin: row.contextOrigin ?? row.securityOrigin,
           unreachableUrl: row.unreachableURL,
         };
         fake.targets.splice(0, fake.targets.length, { targetId, url: row.url, type, frame });
         const verdict = guard.targetClass(row);
+        const contentSealed = sealed(verdict, explicit, originRead);
         const denied = blocked(verdict, explicit) || (!explicit && type !== 'page');
         if (type === 'page') {
           const listed = browser.findTab({ urlMatch: '.*' });
@@ -131,27 +136,27 @@ for (const explicit of [false, true])
           else {
             const tab = await listed;
             assert.equal(tab?.targetId, targetId, JSON.stringify(row));
-            const raw = guard.urlClass(row.url);
-            if (blocked(raw, explicit)) {
-              assert.equal(tab.url, raw.origin, JSON.stringify(row));
+            if (contentSealed && originRead !== 'failed') {
+              assert.equal(tab.url, verdict.origin ?? '', JSON.stringify(row));
               assert.equal(tab.title, '', JSON.stringify(row));
             }
           }
           checked++;
         }
         const evalResult = browser.eval(targetId, '42');
-        if (denied || sealed(row.unreachableURL, explicit))
+        if (denied || contentSealed)
           await assert.rejects(evalResult, /slicc: refused:/, JSON.stringify(row));
         else assert.equal(await evalResult, 'fake-eval', JSON.stringify(row));
         checked++;
       }
+      originRead = undefined;
       const url = 'https://ordinary.fixture.invalid/';
       for (const [i, row] of vectors.frames.entries()) {
         const targetId = `root-${i}`;
         const frame = {
           id: 'child',
           parentId: targetId,
-          url: row.url,
+          url: row.documentURL ?? row.url,
           securityOrigin: row.securityOrigin ?? row.contextOrigin,
           unreachableUrl: row.unreachableURL,
         };
@@ -167,7 +172,8 @@ for (const explicit of [false, true])
           tree: { frame: { id: targetId, url }, childFrames: [{ frame }] },
         });
         const result = browser.websocket.on(targetId).forward({ sink: 'log' });
-        if (blocked(guard.frameClass(facts), explicit) || sealed(facts.unreachableURL, explicit))
+        const child = guard.frameClass(facts);
+        if (blocked(child, explicit) || sealed(child, explicit))
           await assert.rejects(result, /slicc: refused:/, JSON.stringify(row));
         else await (await result).close();
         checked++;

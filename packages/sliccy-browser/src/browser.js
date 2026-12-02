@@ -13,15 +13,14 @@ import {
 import { resolveCdpEndpoint } from './discover.js';
 import { buildBrowserFetchScript } from './fetch-script.js';
 import {
+  documentDecision,
   documentRefusal,
   dropProtectedCookies,
-  failedUrlRefusal,
   inheritingDocumentUrl,
   isProtectedUrl,
   REFUSAL,
   refusal,
   refuseProtected,
-  urlOrigin,
 } from './guard.js';
 import { version } from './version.js';
 
@@ -130,22 +129,11 @@ async function inspectedDecision(info, denied) {
   const gen = documentGens.get(targetId);
   const root = await readRoot(targetId);
   if (!root || documentGens.get(targetId) !== gen) return { denied };
-  if (root.unreachableURL && root.unreachableURL === url && denied) {
-    const reason = documentRefusal({ ...root, url, type }, discovered, true);
-    if (reason) return { denied: reason };
-    const knownOrigin = documents.get(targetId)?.securityOrigin;
-    if (root.securityOrigin === undefined && knownOrigin !== undefined) {
-      const retained = documentRefusal(
-        { ...root, url, type, securityOrigin: knownOrigin },
-        discovered,
-        true
-      );
-      if (retained) return { denied: retained };
-    }
-    if (sessions.has(targetId)) applyDocumentUrl(targetId, root);
-    return { origin: urlOrigin(url), contentDenied: failedUrlRefusal(url, discovered) };
-  }
-  return { denied: denied ?? documentRefusal(root, discovered, true) };
+  const securityOrigin = root.securityOrigin ?? documents.get(targetId)?.securityOrigin;
+  const decision = documentDecision({ ...root, url, type, securityOrigin }, discovered);
+  if (decision.contentDenied || decision.denied) return decision;
+  const rootDecision = documentDecision(root, discovered, true);
+  return denied ? { denied } : rootDecision;
 }
 
 async function tabDecision(info, { listed = false, inspect = false } = {}) {
@@ -153,16 +141,21 @@ async function tabDecision(info, { listed = false, inspect = false } = {}) {
   if (discovered && info.type !== 'page') return { denied: refusal('session.pageOnly') };
   const { targetId } = info;
   const denied = documentRefusal(info, discovered);
-  if (denied || (listed && !sessions.has(targetId))) {
+  if (denied || listed) {
     const decision = await inspectedDecision(info, denied);
-    if (decision.denied || decision.origin) return decision;
+    if (decision.denied || decision.contentDenied) return decision;
   }
   if (inspect && !sessions.has(targetId)) await sessionFor(targetId);
-  return { denied: documents.get(targetId)?.denied };
+  const doc = documents.get(targetId);
+  return { denied: doc?.denied, contentDenied: doc?.contentDenied, origin: doc?.origin };
 }
 
 function visibleTab(info, origin) {
-  return { targetId: info.targetId, url: origin ?? info.url, title: origin ? '' : info.title };
+  return {
+    targetId: info.targetId,
+    url: origin ?? info.url,
+    title: origin !== undefined ? '' : info.title,
+  };
 }
 
 async function checkTab(tab, inspect = true, forwarding = false) {
@@ -384,11 +377,12 @@ function clearTabSockets(targetId) {
 }
 
 function frameDecision(facts) {
-  return {
-    ...facts,
-    denied: documentRefusal(facts, discovered, Object.hasOwn(facts, 'documentURL')),
-    contentDenied: failedUrlRefusal(facts.unreachableURL, discovered),
-  };
+  const { denied, contentDenied, origin } = documentDecision(
+    facts,
+    discovered,
+    Object.hasOwn(facts, 'documentURL')
+  );
+  return { ...facts, denied, contentDenied, origin };
 }
 
 function applyDocumentUrl(targetId, facts) {
@@ -833,7 +827,7 @@ async function findTabNow(query = {}) {
   for (const tab of matches) {
     const decision = await tabDecision(tab, { listed: true });
     denied = decision.denied;
-    if (!denied && (!re || !decision.origin || re.test(decision.origin)))
+    if (!denied && (!re || decision.origin === undefined || re.test(decision.origin)))
       return visibleTab(tab, decision.origin);
   }
   if (denied) throw new Error(denied);
@@ -857,7 +851,7 @@ async function ensureTabNow(url, options = {}) {
   for (const tab of tabs) {
     if (!(re ? re.test(tab.url) : wanted && originOf(tab.url) === wanted)) continue;
     const decision = await tabDecision(tab, { listed: true });
-    if (!decision.denied && (!re || !decision.origin || re.test(decision.origin)))
+    if (!decision.denied && (!re || decision.origin === undefined || re.test(decision.origin)))
       return visibleTab(tab, decision.origin);
   }
   const client = await openClient();
