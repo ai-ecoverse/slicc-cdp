@@ -2979,10 +2979,15 @@ test('a socket announced while the tab document is protected does not route afte
   const docABack = 'https://example.test/back';
   const sessions = { OK: 'S-OK', TWO: 'S-TWO' };
   let attaches = 0;
-  let resume;
+  let reportReturn;
+  let commitReturn;
   const fake = await fakeCdp({
     answers: wsAnswers(page, other),
     intercept: (message, send) => {
+      if (message.method === 'Target.getTargets') {
+        send({ id: message.id, result: { targetInfos: [page, other].map(info) } });
+        return true;
+      }
       if (message.method === 'Target.attachToTarget') {
         attaches += 1;
         const targetId = message.params?.targetId;
@@ -2997,14 +3002,16 @@ test('a socket announced while the tab document is protected does not route afte
         typeof message.params?.expression === 'string' ? message.params.expression : '';
       const sessionId = message.sessionId;
       if (expression === '"R17"') {
-        resume = () => {
+        reportReturn = () => {
           send({
             method: 'Network.webSocketCreated',
             params: { requestId: 'PS2', url: ALLOWED_WS },
             ...(sessionId ? { sessionId } : {}),
           });
-          emitTargetInfo(send, 'Target.targetInfoChanged', page.targetId, docABack);
+          page.url = docABack;
+          emitTargetInfo(send, 'Target.targetInfoChanged', page.targetId, page.url);
         };
+        commitReturn = () => emitMainFrame(send, sessionId, page.targetId, docABack);
         emitMainFrame(send, sessionId, page.targetId, page.url);
         send({
           method: 'Network.webSocketCreated',
@@ -3030,6 +3037,7 @@ test('a socket announced while the tab document is protected does not route afte
           '{"kind":"tick","n":162}',
           'Network.webSocketFrameReceived'
         );
+        announceSocket(send, sessionId, 'PS3', ALLOWED_WS, '{"kind":"tick","n":163}');
         replyEvaluate(message, send, 'ok');
         return true;
       }
@@ -3060,10 +3068,9 @@ test('a socket announced while the tab document is protected does not route afte
       true
     );
     assert.equal(attaches, attachesBefore);
-    resume();
-    await settle();
-
-    await settle();
+    reportReturn();
+    await assert.rejects(browser.websocket.on(tab).forward({ sink: 'log' }), { message: REFUSAL });
+    commitReturn();
     const { logged, restore } = captureLog();
     try {
       handle = await browser.websocket
@@ -3079,6 +3086,10 @@ test('a socket announced while the tab document is protected does not route afte
       assert.equal(
         logged.some((line) => line.includes('"n":162')),
         false
+      );
+      assert.equal(
+        logged.some((line) => line.includes('"n":163')),
+        true
       );
       assert.equal(attaches, attachesBefore);
     } finally {
