@@ -2,10 +2,24 @@ import { engine } from './protected.js';
 
 const guard = engine();
 export const refusal = guard.refusal;
+export const inheritingDocumentUrl = guard.inheriting;
 export const urlOrigin = (url) => guard.urlClass(url).origin;
 export const REFUSAL = refusal('surface.protected');
 const invalid = refusal('url.invalid');
 const failure = refusal('engine.failure');
+
+export function failedUrlRefusal(url, discovered) {
+  if (!url) return undefined;
+  try {
+    const verdict = guard.urlClass(url);
+    if (verdict.role === 'unparseable') return invalid;
+    return (discovered ? verdict.protected : verdict.role === 'seven' || verdict.role === 'slicc')
+      ? REFUSAL
+      : undefined;
+  } catch {
+    return failure;
+  }
+}
 
 export function documentRefusal(facts, discovered = true, frame = false) {
   try {

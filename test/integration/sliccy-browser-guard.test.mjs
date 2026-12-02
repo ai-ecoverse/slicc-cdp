@@ -555,7 +555,20 @@ test('a confirmed error exposes only the failed origin, and a reload cannot reus
     assert.deepEqual(await browser.findTab({ urlMatch: '.*' }), redacted);
     assert.equal(await browser.findTab({ urlMatch: 'ticket=VALUE' }), null);
     assert.deepEqual(await browser.ensureTab(ok.url, { matchUrl: '.*' }), redacted);
-    assert.equal(await browser.eval(redacted, '1'), 'fake-eval');
+    const start = fake.calls.length;
+    for (const work of [
+      () => browser.eval(redacted, '1'),
+      () => browser.cookie(redacted, 'x'),
+      () => browser.fetch(redacted, ok.url),
+      () => browser.websocket.on(redacted).forward({ sink: 'log' }),
+    ]) {
+      await assert.rejects(work(), { message: REFUSAL });
+    }
+    assert.ok(
+      !fake.calls
+        .slice(start)
+        .some((call) => ['Runtime.evaluate', 'Network.getCookies'].includes(call.method))
+    );
     target.frame = { id: 'ERROR', url, securityOrigin: new URL(url).origin };
     const before = fake.calls.length;
     await assert.rejects(browser.eval(redacted, '2'), { message: REFUSAL });
@@ -563,26 +576,71 @@ test('a confirmed error exposes only the failed origin, and a reload cannot reus
   });
 });
 
-test('unavailable or missing root evidence is ordinary unless another fact protects the target', async () => {
-  for (const reply of [
-    { error: { code: -32000, message: 'no tree' } },
-    { result: { frameTree: {} } },
-  ]) {
-    const fake = await fakeCdp({
-      intercept(message, send) {
-        if (message.method !== 'Page.getFrameTree') return false;
-        send({ id: message.id, sessionId: message.sessionId, ...reply });
-        return true;
-      },
-    });
-    after(() => fake.close());
-    fake.targets.push({ targetId: 'UNKNOWN', url: 'about:blank', openerId: seven.targetId }, seven);
-    await withDiscovered(fake, async () => {
-      assert.equal((await browser.findTab({ urlMatch: '^about:blank$' })).targetId, 'UNKNOWN');
-      assert.equal(await browser.eval('UNKNOWN', '1'), 'fake-eval');
+test('failed protected and unparseable destinations refuse error content without preventing recovery navigation', async () => {
+  const url = 'chrome-error://chromewebdata/';
+  const target = {
+    targetId: 'FAILED',
+    url,
+    frame: { id: 'FAILED', url, unreachableUrl: 'http://[', securityOrigin: '://' },
+  };
+  const fake = await fakeCdp();
+  after(() => fake.close());
+  fake.targets.push(target);
+  await withDiscovered(fake, async () => {
+    for (const failed of ['http://[', seven.url, 'file:///private']) {
+      target.frame.unreachableUrl = failed;
+      await assert.rejects(browser.eval(target, '1'), /slicc: refused:/);
+    }
+    const recovery = await browser.ensureTab(ok.url);
+    assert.equal(recovery.url, ok.url);
+    assert.equal(await browser.eval(recovery, '1'), 'fake-eval');
+    assert.ok(
+      fake.calls.some((call) => call.method === 'Page.navigate' && call.params.url === ok.url)
+    );
+  });
+});
+
+test('a failed origin read on a blank document refuses content, not listing, until a read answers', async () => {
+  let answer;
+  const fake = await fakeCdp({
+    intercept(message, send) {
+      if (message.method !== 'Page.getFrameTree') return false;
+      send({ id: message.id, sessionId: message.sessionId, ...answer });
+      return true;
+    },
+  });
+  after(() => fake.close());
+  const tab = { targetId: 'UNKNOWN', url: 'about:blank', openerId: seven.targetId };
+  fake.targets.push(tab, seven);
+  await withDiscovered(fake, async () => {
+    for (const url of ['', 'about:blank', 'about:srcdoc']) {
+      await settle();
+      tab.url = url;
+      answer = { error: { code: -32000, message: 'origin read timed out' } };
+      assert.equal((await browser.findTab({ urlMatch: '.*' })).targetId, tab.targetId);
+      const from = fake.calls.length;
+      for (const work of [
+        () => browser.eval(tab, '1'),
+        () => browser.cookie(tab, 'name'),
+        () => browser.fetch(tab, 'https://ordinary.test/'),
+        () => browser.websocket.on(tab).forward({ sink: 'log' }),
+      ]) {
+        await assert.rejects(work(), { message: refusal('session.unguarded') });
+      }
+      assert.ok(
+        !fake.calls
+          .slice(from)
+          .some((call) => ['Runtime.evaluate', 'Network.getCookies'].includes(call.method))
+      );
+      for (const securityOrigin of ['', null]) {
+        answer = { result: { frameTree: { frame: { id: tab.targetId, url, securityOrigin } } } };
+        assert.equal(await browser.eval(tab, '1'), 'fake-eval');
+      }
+      answer = { result: { frameTree: {} } };
+      assert.equal(await browser.eval(tab, '1'), 'fake-eval');
       await assert.rejects(browser.eval(seven, '1'), { message: REFUSAL });
-    });
-  }
+    }
+  });
 });
 
 test('a target notice cannot clear a reported protected origin, but a committed ordinary document can', async () => {

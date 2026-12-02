@@ -27,6 +27,12 @@ hook.deregister();
 const blocked = (verdict, explicit) =>
   explicit ? ['seven', 'slicc'].includes(verdict.role) : verdict.protected;
 
+function sealed(failed, explicit) {
+  if (!failed) return false;
+  const verdict = guard.urlClass(failed);
+  return verdict.role === 'unparseable' || blocked(verdict, explicit);
+}
+
 test('the frozen matcher and the engine agree apart from the listed decision changes', (t) => {
   const { count, exceptions } = differential();
   t.diagnostic(
@@ -134,7 +140,8 @@ for (const explicit of [false, true])
           checked++;
         }
         const evalResult = browser.eval(targetId, '42');
-        if (denied) await assert.rejects(evalResult, /slicc: refused:/, JSON.stringify(row));
+        if (denied || sealed(row.unreachableURL, explicit))
+          await assert.rejects(evalResult, /slicc: refused:/, JSON.stringify(row));
         else assert.equal(await evalResult, 'fake-eval', JSON.stringify(row));
         checked++;
       }
@@ -160,7 +167,7 @@ for (const explicit of [false, true])
           tree: { frame: { id: targetId, url }, childFrames: [{ frame }] },
         });
         const result = browser.websocket.on(targetId).forward({ sink: 'log' });
-        if (blocked(guard.frameClass(facts), explicit))
+        if (blocked(guard.frameClass(facts), explicit) || sealed(facts.unreachableURL, explicit))
           await assert.rejects(result, /slicc: refused:/, JSON.stringify(row));
         else await (await result).close();
         checked++;
