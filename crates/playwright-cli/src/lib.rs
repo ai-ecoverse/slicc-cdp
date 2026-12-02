@@ -207,10 +207,7 @@ mod tests {
             assert!(output.stderr.contains("returned ws://203.0.113.9:9223/devtools/browser/x, a host other than this machine; refusing to dial it"), "{via}: {}", output.stderr);
         }
         assert_eq!(foreign_hits.load(std::sync::atomic::Ordering::SeqCst), count);
-        let dead = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("http://127.0.0.1:{}/json/version", listener.local_addr().unwrap().port())
-        };
+        let dead = "http://127.0.0.1:0/json/version".to_string();
         launch::TEST_FINDER.with(|cell| *cell.borrow_mut() = Some(Listed { saved: Some(dead.clone()), ..Listed::default() }));
         let output = execute(&["tab-list".to_string()], None);
         launch::TEST_FINDER.with(|cell| *cell.borrow_mut() = None);
@@ -251,10 +248,10 @@ mod tests {
             let open = execute(&["--cdp=auto".into(), "--verbose".into(), "open".into()], None);
             assert!(open.stderr.contains("browser launch is not available in tests"), "{}", open.stderr);
         }
-        let verbose = execute(&["--verbose".into(), "--cdp".into(), "ws://127.0.0.1:1/devtools/browser/x".into(), "snapshot".into()], None);
+        let verbose = execute(&["--verbose".into(), "--cdp".into(), "ws://127.0.0.1:0/devtools/browser/x".into(), "snapshot".into()], None);
         assert_eq!(verbose.code, 1);
-        assert!(verbose.stderr.starts_with("* CDP ws://127.0.0.1:1/devtools/browser/x (via --cdp)\n"), "{}", verbose.stderr);
-        let quiet = execute(&["--cdp".into(), "ws://127.0.0.1:1/devtools/browser/x".into(), "snapshot".into()], None);
+        assert!(verbose.stderr.starts_with("* CDP ws://127.0.0.1:0/devtools/browser/x (via --cdp)\n"), "{}", verbose.stderr);
+        let quiet = execute(&["--cdp".into(), "ws://127.0.0.1:0/devtools/browser/x".into(), "snapshot".into()], None);
         assert!(!quiet.stderr.contains("* CDP"));
     }
 

@@ -3,6 +3,7 @@ mod batch_test;
 pub mod cdp;
 pub mod connect;
 pub mod contract;
+mod dial_guard;
 pub mod discover;
 pub mod fetch;
 #[cfg(test)]

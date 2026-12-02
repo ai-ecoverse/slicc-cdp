@@ -896,12 +896,14 @@ fn secure<S: ReadWrite + std::fmt::Debug + 'static>(
 
 fn refuse_real_debug_port(parts: &Parts) {
     if (cfg!(test) || crate::ports::testing()) && crate::ports::real_debug_port(&parts.host, parts.port) {
+        crate::dial_guard::refused(&format!("{}:{}", parts.host, parts.port));
         panic!("test dialed {}:{}", parts.host, parts.port);
     }
 }
 
 fn refuse_real_debug_addr(addr: SocketAddr) {
     if (cfg!(test) || crate::ports::testing()) && crate::ports::real_debug_port(&addr.ip().to_string(), addr.port()) {
+        crate::dial_guard::refused(&addr.to_string());
         panic!("test dialed {addr}");
     }
 }
@@ -970,7 +972,7 @@ fn connect_any(
         if timeout.is_zero() {
             break;
         }
-        match TcpStream::connect_timeout(addr, timeout) {
+        match crate::dial_guard::check(addr).and_then(|()| TcpStream::connect_timeout(addr, timeout)) {
             Ok(tcp) => return Ok(tcp),
             Err(err) => last = Some(err),
         }
@@ -2066,22 +2068,28 @@ mod tests {
 
     #[test]
     fn tests_do_not_dial_reserved_debug_ports() {
-        let err = std::panic::catch_unwind(|| {
-            let _ = http_get("http://127.0.0.1:9222/json/version");
+        let ((), seen) = crate::dial_guard::armed_here(|| {
+            let err = std::panic::catch_unwind(|| {
+                let _ = http_get("http://127.0.0.1:9222/json/version");
+            });
+            assert!(err.is_err());
+            let err = std::panic::catch_unwind(|| {
+                let _ = ws_connect("ws://localhost:9229/devtools/browser/abc");
+            });
+            assert!(err.is_err());
+            for url in [
+                "http://127.1:9223/json/version",
+                "http://2130706433:9224/json/version",
+                "http://[::ffff:127.0.0.1]:9225/json/version",
+                "http://0.0.0.0:9226/json/version",
+            ] {
+                assert!(std::panic::catch_unwind(|| http_get(url)).is_err(), "{url}");
+            }
         });
-        assert!(err.is_err());
-        let err = std::panic::catch_unwind(|| {
-            let _ = ws_connect("ws://localhost:9229/devtools/browser/abc");
-        });
-        assert!(err.is_err());
-        for url in [
-            "http://127.1:9223/json/version",
-            "http://2130706433:9224/json/version",
-            "http://[::ffff:127.0.0.1]:9225/json/version",
-            "http://0.0.0.0:9226/json/version",
-        ] {
-            assert!(std::panic::catch_unwind(|| http_get(url)).is_err(), "{url}");
-        }
+        assert_eq!(
+            seen,
+            ["127.0.0.1:9222", "localhost:9229", "127.0.0.1:9223", "127.0.0.1:9224", "::ffff:127.0.0.1:9225", "0.0.0.0:9226"]
+        );
     }
 
     #[test]
@@ -2105,7 +2113,30 @@ mod tests {
         let err = connect_any(&[v6, v4], Duration::from_secs(10), Some(late)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         drop(listener);
-        assert!(connect_any(&[v4], Duration::from_secs(10), None).is_err());
+        let (closed, seen) = crate::dial_guard::armed_here(|| connect_any(&[v4], Duration::from_secs(10), None));
+        assert!(closed.is_err());
+        assert_eq!(seen, if cfg!(unix) { vec![v4.to_string()] } else { Vec::new() });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_armed_dial_guard_stops_connect_any_before_the_socket() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let own = listener.local_addr().unwrap();
+        let closed: SocketAddr = {
+            let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            gone.local_addr().unwrap()
+        };
+        let (outcome, seen) = crate::dial_guard::armed_here(|| {
+            let refused = connect_any(&[closed], Duration::from_secs(10), None).unwrap_err();
+            let dialed = connect_any(&[closed, own], Duration::from_secs(10), None).map(|tcp| tcp.peer_addr().unwrap());
+            (refused.kind(), refused.to_string(), dialed.map_err(|err| err.to_string()))
+        });
+        assert_eq!(outcome.0, std::io::ErrorKind::PermissionDenied);
+        assert!(outcome.1.starts_with(&format!("dial guard refused {closed}")), "{}", outcome.1);
+        assert_eq!(outcome.2, Ok(own));
+        assert_eq!(seen, vec![closed.to_string(), closed.to_string()]);
+        listener.accept().unwrap();
     }
 
     #[test]
@@ -2366,10 +2397,13 @@ mod tests {
 
     #[test]
     fn probe_does_not_dial_reserved_ports() {
-        let err = std::panic::catch_unwind(|| {
-            let _ = http_probe("http://127.0.0.1:9222/.well-known/ard.json", "application/json");
+        let (err, seen) = crate::dial_guard::armed_here(|| {
+            std::panic::catch_unwind(|| {
+                let _ = http_probe("http://127.0.0.1:9222/.well-known/ard.json", "application/json");
+            })
         });
         assert!(err.is_err(), "probe must not dial 9222");
+        assert_eq!(seen, ["127.0.0.1:9222"]);
     }
 
     #[cfg(not(target_os = "wasi"))]

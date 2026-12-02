@@ -638,10 +638,7 @@ mod tests {
             assert!(output.stderr.contains("returned ws://203.0.113.9:9223/devtools/browser/x, a host other than this machine; refusing to dial it"), "{via}: {}", output.stderr);
         }
         assert_eq!(foreign_hits.load(std::sync::atomic::Ordering::SeqCst), count);
-        let dead = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("http://127.0.0.1:{}/json/version", listener.local_addr().unwrap().port())
-        };
+        let dead = "http://127.0.0.1:0/json/version".to_string();
         FINDER.with(|cell| *cell.borrow_mut() = Some(listed(None, Some(dead.clone()), None)));
         let output = execute(&["https://app.example/x".to_string()], None);
         FINDER.with(|cell| *cell.borrow_mut() = None);
@@ -704,10 +701,10 @@ mod tests {
 
     #[test]
     fn verbose_names_the_endpoint_and_why_even_when_connect_fails() {
-        let output = run(&["-v", "--cdp", "ws://127.0.0.1:1/devtools/browser/x", "https://app.example/x"]);
+        let output = run(&["-v", "--cdp", "ws://127.0.0.1:0/devtools/browser/x", "https://app.example/x"]);
         assert_eq!(output.code, 1);
-        assert!(output.stderr.starts_with("* CDP ws://127.0.0.1:1/devtools/browser/x (via --cdp)\n"), "{}", output.stderr);
-        let quiet = run(&["--cdp", "ws://127.0.0.1:1/devtools/browser/x", "https://app.example/x"]);
+        assert!(output.stderr.starts_with("* CDP ws://127.0.0.1:0/devtools/browser/x (via --cdp)\n"), "{}", output.stderr);
+        let quiet = run(&["--cdp", "ws://127.0.0.1:0/devtools/browser/x", "https://app.example/x"]);
         assert!(!quiet.stderr.contains("* CDP"));
         let zero = run(&["--cdp", "0", "https://app.example/x"]);
         assert_eq!(zero.code, 1);

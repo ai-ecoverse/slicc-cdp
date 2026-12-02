@@ -1,16 +1,25 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 
-test('the Rust workspace tests pass on the locked dependencies', () => {
+test('the Rust workspace tests pass on the locked dependencies and dial only their own sockets', () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'slicc-dial-guard-'));
+  const dials = join(scratch, 'dials.log');
   const result = spawnSync('cargo', ['test', '--locked', '--workspace'], {
     cwd: root,
     encoding: 'utf8',
     maxBuffer: 256 * 1024 * 1024,
+    env: { ...process.env, SLICC_DIAL_GUARD: dials },
   });
+  const dialed = existsSync(dials) ? readFileSync(dials, 'utf8') : '';
+  rmSync(scratch, { recursive: true, force: true });
+  assert.equal(dialed, '', `tests dialed a port this process does not hold:\n${dialed}`);
   const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
   assert.equal(result.status, 0, output.slice(-20000));
   const passed = [...output.matchAll(/^test result: ok\. (\d+) passed; 0 failed/gm)].reduce(

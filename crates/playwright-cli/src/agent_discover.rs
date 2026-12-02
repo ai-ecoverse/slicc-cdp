@@ -1570,7 +1570,7 @@ fn poppy_redirect_probe(
     origin: &str,
     cdp: &Cdp,
 ) -> Option<(u16, String, String)> {
-    let resp = cdp_client::net::http_probe(url, accept).ok()?;
+    let resp = probe_get(url, accept).ok()?;
     if resp.status == 200 {
         let ct = resp.content_type().to_string();
         let body = String::from_utf8_lossy(&resp.body).into_owned();
@@ -1601,7 +1601,7 @@ fn poppy_redirect_probe(
     if cdp.guard().url(&resolved_str) {
         return None;
     }
-    let resp2 = cdp_client::net::http_probe(&resolved_str, accept).ok()?;
+    let resp2 = probe_get(&resolved_str, accept).ok()?;
     let ct = resp2.content_type().to_string();
     let body = String::from_utf8_lossy(&resp2.body).into_owned();
     Some((resp2.status, ct, body))
@@ -1766,9 +1766,29 @@ fn isolated_world_fetch(
     IsolatedProbeResult::Ok(status, ct, body)
 }
 
+#[cfg(all(not(target_os = "wasi"), not(test)))]
+fn probe_get(url: &str, accept: &str) -> Result<cdp_client::net::ProbeResponse, String> {
+    cdp_client::net::http_probe(url, accept)
+}
+
+#[cfg(all(not(target_os = "wasi"), test))]
+fn probe_get(url: &str, accept: &str) -> Result<cdp_client::net::ProbeResponse, String> {
+    tests::offline_or(url, || cdp_client::net::http_probe(url, accept))
+}
+
+#[cfg(all(not(target_os = "wasi"), not(test)))]
+fn probe_post(url: &str, body: &str) -> Result<cdp_client::net::ProbeResponse, String> {
+    cdp_client::net::http_post_json(url, body)
+}
+
+#[cfg(all(not(target_os = "wasi"), test))]
+fn probe_post(url: &str, body: &str) -> Result<cdp_client::net::ProbeResponse, String> {
+    tests::offline_or(url, || cdp_client::net::http_post_json(url, body))
+}
+
 #[cfg(not(target_os = "wasi"))]
 fn native_probe(url: &str, accept: &str) -> Option<(u16, String, String)> {
-    let resp = cdp_client::net::http_probe(url, accept).ok()?;
+    let resp = probe_get(url, accept).ok()?;
     let ct = resp.content_type().to_string();
     let body = String::from_utf8_lossy(&resp.body).into_owned();
     Some((resp.status, ct, body))
@@ -2389,7 +2409,7 @@ fn initialize_response(message: &Value) -> Option<String> {
 
 #[cfg(not(target_os = "wasi"))]
 fn nlweb_mcp_probe_native(url: &str, body: &str) -> Option<String> {
-    let resp = cdp_client::net::http_post_json(url, body).ok()?;
+    let resp = probe_post(url, body).ok()?;
     mcp_init_payload(
         resp.status,
         resp.content_type(),
@@ -2492,6 +2512,43 @@ pub fn extract_origin(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static OFFLINE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn offline_or<T>(url: &str, dial: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let local = Url::parse(url).ok().and_then(|parsed| parsed.host_str().map(cdp_client::ports::local_host)).unwrap_or(false);
+        if local {
+            return dial();
+        }
+        OFFLINE.with(|offline| offline.borrow_mut().push(url.to_string()));
+        Err(format!("test: {url} is not on this machine; not dialed\n"))
+    }
+
+    fn offline_urls() -> Vec<String> {
+        OFFLINE.with(|offline| offline.borrow_mut().drain(..).collect())
+    }
+
+    #[test]
+    fn a_probe_off_this_machine_is_recorded_and_never_dialed() {
+        offline_urls();
+        let dialed = std::cell::Cell::new(0);
+        let remote = offline_or("https://example.com/.well-known/ard.json", || {
+            dialed.set(dialed.get() + 1);
+            Ok(())
+        });
+        assert!(remote.unwrap_err().contains("not dialed"));
+        for url in ["http://127.0.0.1:7/x", "http://[::1]:7/x", "http://localhost:7/x"] {
+            offline_or(url, || {
+                dialed.set(dialed.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(dialed.get(), 3);
+        assert_eq!(offline_urls(), ["https://example.com/.well-known/ard.json"]);
+    }
 
     #[test]
     fn extract_origin_https() {
@@ -4257,7 +4314,10 @@ mod tests {
             }
         });
         let mut cdp = Cdp::from_transport(Box::new(FakeTransport));
+        offline_urls();
         let output = handle_response(&mut cdp, &mut state, "S1", &params);
+        let offline = offline_urls();
+        assert!(!offline.is_empty() && offline.iter().all(|url| url.starts_with("https://example.com/")), "{offline:?}");
         assert!(output.contains("auth-md"), "expected auth-md: {output}");
         let parsed: Value = serde_json::from_str(output.trim_end().lines().next().unwrap()).unwrap();
         let schemes = parsed["summary"]["schemes"].as_array().unwrap();
@@ -4577,7 +4637,7 @@ mod tests {
     fn an_unavailable_isolated_world_falls_back_to_native() {
         let (mut cdp, _) = scripted_cdp(vec![]);
         let mut state = nlweb_state();
-        let output = run_nlweb_probes(&mut cdp, &mut state, "S1", "http://127.0.0.1:1");
+        let output = run_nlweb_probes(&mut cdp, &mut state, "S1", "http://127.0.0.1:0");
         assert!(output.is_empty(), "{output}");
     }
 
@@ -4693,8 +4753,8 @@ mod tests {
     fn nlweb_probes_run_once_and_skip_guarded_or_unknown_sessions() {
         let (mut cdp, _) = scripted_cdp(vec![]);
         let mut state = nlweb_state();
-        assert!(run_nlweb_probes(&mut cdp, &mut state, "S1", "http://127.0.0.1:1").is_empty());
-        assert!(run_nlweb_probes(&mut cdp, &mut state, "S1", "http://127.0.0.1:1").is_empty());
+        assert!(run_nlweb_probes(&mut cdp, &mut state, "S1", "http://127.0.0.1:0").is_empty());
+        assert!(run_nlweb_probes(&mut cdp, &mut state, "S1", "http://127.0.0.1:0").is_empty());
         assert!(run_nlweb_probes(&mut cdp, &mut state, "S1", "https://vault.sliccy.ai").is_empty());
         assert!(run_nlweb_probes(&mut cdp, &mut state, "NONE", "http://127.0.0.1:2").is_empty());
         state.sessions.get_mut("S1").unwrap().top_frame_id = None;
@@ -4787,7 +4847,7 @@ mod tests {
     #[test]
     fn repeated_probe_options_reach_the_connection_step() {
         let argv: Vec<String> = [
-            "discover", "--json", "--cdp", "ws://127.0.0.1:1/devtools/browser/x",
+            "discover", "--json", "--cdp", "ws://127.0.0.1:0/devtools/browser/x",
             "--probe", "robots", "--probe", "nlweb",
         ]
         .iter()
