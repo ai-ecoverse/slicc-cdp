@@ -6,12 +6,10 @@ const VAULT_ORIGIN: &str = "https://vault.sliccy.ai";
 
 struct CarrierState {
     tree: Value,
-    verify_tree: Option<Value>,
     resources: Value,
     history: Value,
     inbox: VecDeque<String>,
     tree_serves: usize,
-    fail_tree_after: Option<usize>,
 }
 
 struct CarrierTransport {
@@ -24,35 +22,15 @@ impl Transport for CarrierTransport {
         let mut state = self.state.borrow_mut();
         if call["method"] == "Page.getFrameTree" {
             state.tree_serves += 1;
-            if state.fail_tree_after == Some(state.tree_serves) {
-                state.inbox.push_back(
-                    json!({
-                        "id": call["id"],
-                        "sessionId": call.get("sessionId"),
-                        "error": { "message": "Page.getFrameTree timed out" },
-                    })
-                    .to_string(),
-                );
-                return Ok(());
-            }
         }
         let result = match call["method"].as_str().unwrap_or("") {
-            "Page.getFrameTree" => {
-                let tree = if state.tree_serves > 1 {
-                    state
-                        .verify_tree
-                        .clone()
-                        .unwrap_or_else(|| state.tree.clone())
-                } else {
-                    state.tree.clone()
-                };
-                json!({ "frameTree": tree })
-            }
+            "Page.getFrameTree" => json!({ "frameTree": state.tree.clone() }),
             "Page.getResourceTree" => {
                 state.tree_serves += 1;
                 json!({ "frameTree": state.resources.clone() })
             }
             "Page.getNavigationHistory" => state.history.clone(),
+            "Target.getTargets" => json!({"targetInfos":[{"targetId":"T","type":"page","url":ORDINARY}]}),
             _ => json!({}),
         };
         state.inbox.push_back(
@@ -95,7 +73,6 @@ fn carrier_cdp(tree: Value) -> (Cdp, Rc<RefCell<CarrierState>>) {
     let resources = tree.clone();
     let state = Rc::new(RefCell::new(CarrierState {
         tree,
-        verify_tree: None,
         resources,
         history: json!({
             "currentIndex": 0,
@@ -109,7 +86,6 @@ fn carrier_cdp(tree: Value) -> (Cdp, Rc<RefCell<CarrierState>>) {
         }),
         inbox: VecDeque::new(),
         tree_serves: 0,
-        fail_tree_after: None,
     }));
     let mut cdp = Cdp::from_transport(Box::new(CarrierTransport {
         state: state.clone(),
@@ -249,7 +225,6 @@ fn frame_carrier_ordinary_named_iframe_keeps_names_with_zero_extra_reads() {
         "playwright-frame"
     );
     assert_eq!(state.borrow().tree_serves, 1);
-    assert_eq!(cdp.frame_carrier_tree_reads, 0);
 }
 
 #[test]
@@ -263,7 +238,6 @@ fn frame_carrier_blank_child_with_parent_origin_keeps_name_with_zero_reads() {
     let (mut cdp, state) = carrier_cdp(tree);
     state.borrow_mut().tree_serves = 0;
     let result = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
-    assert_eq!(cdp.frame_carrier_tree_reads, 0);
     assert_eq!(state.borrow().tree_serves, 1);
     assert_eq!(result["frameTree"]["frame"]["name"], "main-name");
     assert_eq!(result["frameTree"]["childFrames"][0]["frame"]["name"], "blank-name");
@@ -280,41 +254,8 @@ fn frame_carrier_srcdoc_child_with_parent_origin_keeps_name_with_zero_reads() {
     let (mut cdp, state) = carrier_cdp(tree);
     state.borrow_mut().tree_serves = 0;
     let result = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
-    assert_eq!(cdp.frame_carrier_tree_reads, 0);
     assert_eq!(state.borrow().tree_serves, 1);
     assert_eq!(result["frameTree"]["childFrames"][0]["frame"]["name"], "srcdoc-name");
-}
-
-#[test]
-fn frame_carrier_opaque_origin_blank_child_measures_one_extra_read_and_blanks_name() {
-    let tree = json!({
-        "frame": frame("MAIN", ORDINARY, ORDINARY_ORIGIN, "main-name", "L0"),
-        "childFrames": [{
-            "frame": frame("CHILD", "about:blank", "://", "sandboxed-blank", "L1"),
-        }],
-    });
-    let (mut cdp, state) = carrier_cdp(tree);
-    state.borrow_mut().tree_serves = 0;
-    let result = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
-    assert_eq!(cdp.frame_carrier_tree_reads, 1);
-    assert_eq!(state.borrow().tree_serves, 2);
-    assert_eq!(result["frameTree"]["childFrames"][0]["frame"]["name"], "");
-}
-
-#[test]
-fn frame_carrier_opaque_origin_non_blank_measures_one_extra_read() {
-    let tree = json!({
-        "frame": frame("MAIN", ORDINARY, ORDINARY_ORIGIN, "main-name", "L0"),
-        "childFrames": [{
-            "frame": frame("CHILD", "https://ordinary.example/embed", "://", "opaque-name", "L1"),
-        }],
-    });
-    let (mut cdp, state) = carrier_cdp(tree);
-    state.borrow_mut().tree_serves = 0;
-    let result = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
-    assert_eq!(cdp.frame_carrier_tree_reads, 1);
-    assert_eq!(state.borrow().tree_serves, 2);
-    assert_eq!(result["frameTree"]["childFrames"][0]["frame"]["name"], "");
 }
 
 #[test]
@@ -489,36 +430,6 @@ fn frame_carrier_ordinary_page_with_protected_subresource_returns_without_latch(
 }
 
 #[test]
-fn frame_carrier_verify_read_failure_blanks_names_without_refusal() {
-    let tree = json!({
-        "frame": frame("MAIN", ORDINARY, ORDINARY_ORIGIN, "main-name", "L0"),
-        "childFrames": [{
-            "frame": frame("CHILD", "https://ordinary.example/embed", "://", "opaque-name", "L1"),
-        }],
-    });
-    let (mut cdp, state) = carrier_cdp(tree);
-    state.borrow_mut().fail_tree_after = Some(2);
-    for _ in 0..3 {
-        let listed = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
-        assert_eq!(
-            listed
-                .pointer("/frameTree/frame/name")
-                .and_then(Value::as_str),
-            Some("main-name")
-        );
-        assert_eq!(
-            listed
-                .pointer("/frameTree/childFrames/0/frame/name")
-                .and_then(Value::as_str),
-            Some("")
-        );
-        assert!(!cdp.is_protected_target("T"));
-        assert!(!cdp.session_blocked("S"));
-    }
-    assert_eq!(cdp.frame_carrier_tree_reads, 1);
-}
-
-#[test]
 fn frame_carrier_ordinary_data_documents_are_not_guard_url() {
     let guard = crate::protected::Protected::default();
     for text in [
@@ -597,85 +508,6 @@ fn frame_carrier_get_frame_tree_protected_origin_ordinary_url_child_scrubs_in_pl
 }
 
 #[test]
-fn frame_carrier_verify_race_blanks_stale_name_when_fresh_child_is_protected() {
-    let tree = json!({
-        "frame": frame("MAIN", ORDINARY, ORDINARY_ORIGIN, "main-name", "L0"),
-        "childFrames": [{
-            "frame": frame("CHILD", "https://ordinary.example/embed", "://", CARRIER_MARK, "L1"),
-        }],
-    });
-    let (mut cdp, state) = carrier_cdp(tree);
-    state.borrow_mut().verify_tree = Some(json!({
-        "frame": frame("MAIN", ORDINARY, ORDINARY_ORIGIN, "main-name", "L0"),
-        "childFrames": [{
-            "frame": frame("CHILD", VAULT, VAULT_ORIGIN, "fresh-protected", "L1"),
-        }],
-    }));
-    state.borrow_mut().tree_serves = 0;
-    let listed = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
-    assert_eq!(cdp.frame_carrier_tree_reads, 1);
-    assert_eq!(
-        listed
-            .pointer("/frameTree/childFrames/0/frame/name")
-            .and_then(Value::as_str),
-        Some("")
-    );
-    assert!(!listed.to_string().contains(CARRIER_MARK));
-    assert!(!cdp.is_protected_target("T"));
-    assert!(!cdp.session_blocked("S"));
-}
-
-#[test]
-fn frame_carrier_empty_fresh_tree_blanks_unclassified_names() {
-    let tree = json!({
-        "frame": frame("MAIN", ORDINARY, ORDINARY_ORIGIN, "main-name", "L0"),
-        "childFrames": [{
-            "frame": frame("CHILD", "https://ordinary.example/embed", "://", CARRIER_MARK, "L1"),
-        }],
-    });
-    let (mut cdp, state) = carrier_cdp(tree);
-    state.borrow_mut().verify_tree = Some(json!({}));
-    state.borrow_mut().tree_serves = 0;
-    let listed = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
-    assert_eq!(cdp.frame_carrier_tree_reads, 1);
-    assert_eq!(
-        listed
-            .pointer("/frameTree/childFrames/0/frame/name")
-            .and_then(Value::as_str),
-        Some("")
-    );
-    assert!(!listed.to_string().contains(CARRIER_MARK));
-    assert!(!cdp.is_protected_target("T"));
-}
-
-#[test]
-fn frame_carrier_child_without_mime_type_is_classified_and_blanked() {
-    let tree = json!({
-        "frame": frame("MAIN", ORDINARY, ORDINARY_ORIGIN, "main-name", "L0"),
-        "childFrames": [{
-            "frame": {
-                "id": "CHILD",
-                "loaderId": "L1",
-                "url": "about:blank",
-                "securityOrigin": "://",
-                "name": CARRIER_MARK,
-            },
-        }],
-    });
-    let (mut cdp, state) = carrier_cdp(tree);
-    state.borrow_mut().tree_serves = 0;
-    let listed = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
-    assert_eq!(cdp.frame_carrier_tree_reads, 1);
-    assert_eq!(
-        listed
-            .pointer("/frameTree/childFrames/0/frame/name")
-            .and_then(Value::as_str),
-        Some("")
-    );
-    assert!(!listed.to_string().contains(CARRIER_MARK));
-}
-
-#[test]
 fn frame_carrier_stock_inherited_blank_iframes_keep_names_with_zero_extra_reads() {
     let tree = json!({
         "frame": frame("MAIN", ORDINARY, ORDINARY_ORIGIN, "main", "L0"),
@@ -688,29 +520,10 @@ fn frame_carrier_stock_inherited_blank_iframes_keep_names_with_zero_extra_reads(
     let (mut cdp, state) = carrier_cdp(tree);
     state.borrow_mut().tree_serves = 0;
     let listed = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
-    assert_eq!(cdp.frame_carrier_tree_reads, 0, "inherited-origin blank/srcdoc must not verify-read");
     assert_eq!(state.borrow().tree_serves, 1);
     assert_eq!(listed["frameTree"]["childFrames"][0]["frame"]["name"], "one");
     assert_eq!(listed["frameTree"]["childFrames"][1]["frame"]["name"], "two");
     assert_eq!(listed["frameTree"]["childFrames"][2]["frame"]["name"], "three");
-}
-
-#[test]
-fn frame_carrier_stock_repeated_calls_on_unchanged_page_reuse_verify_cache() {
-    let tree = json!({
-        "frame": frame("MAIN", ORDINARY, ORDINARY_ORIGIN, "main", "L0"),
-        "childFrames": [{
-            "frame": frame("CHILD", "https://ordinary.example/embed", "://", "opaque-name", "L1"),
-        }],
-    });
-    let (mut cdp, state) = carrier_cdp(tree);
-    state.borrow_mut().tree_serves = 0;
-    let first = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
-    let second = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
-    assert_eq!(cdp.frame_carrier_tree_reads, 1, "second call on same generation must use cache");
-    assert_eq!(state.borrow().tree_serves, 3);
-    assert_eq!(first["frameTree"]["childFrames"][0]["frame"]["name"], "");
-    assert_eq!(second["frameTree"]["childFrames"][0]["frame"]["name"], "");
 }
 
 #[test]
@@ -724,7 +537,6 @@ fn frame_carrier_verify_cache_invalidates_on_navigation() {
     let (mut cdp, state) = carrier_cdp(tree);
     state.borrow_mut().tree_serves = 0;
     let _ = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
-    assert_eq!(cdp.frame_carrier_tree_reads, 1);
     cdp.absorb(json!({
         "method": "Page.frameStartedNavigating",
         "sessionId": "S",
@@ -736,7 +548,6 @@ fn frame_carrier_verify_cache_invalidates_on_navigation() {
         }
     }));
     let _ = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
-    assert_eq!(cdp.frame_carrier_tree_reads, 2, "navigation must invalidate verify cache");
 }
 
 #[test]
@@ -899,92 +710,176 @@ fn frame_carrier_event_history_shaped_non_url_cleared_only_when_original_protect
     }));
 }
 
-
 #[test]
-fn frame_carrier_blank_root_of_ordinary_tracked_doc_skips_verify_read_and_blanks_name() {
-    let tree = json!({
-        "frame": frame("MAIN", "about:blank", "://", "blank-root-name", "L0"),
-    });
-    let (mut cdp, state) = carrier_cdp(tree);
-    state.borrow_mut().tree_serves = 0;
-    let first = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
-    let second = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
-    assert_eq!(cdp.frame_carrier_tree_reads, 0, "blank root of ordinary tracked doc needs no nested verify");
-    assert_eq!(state.borrow().tree_serves, 2);
-    assert_eq!(first["frameTree"]["frame"]["name"], "");
-    assert_eq!(second["frameTree"]["frame"]["name"], "");
-}
-
-#[test]
-fn frame_carrier_blank_root_plus_opaque_child_still_verifies_child_only() {
-    let tree = json!({
-        "frame": frame("MAIN", "about:blank", "://", "blank-root-name", "L0"),
-        "childFrames": [{
-            "frame": frame("CHILD", "https://ordinary.example/embed", "://", "opaque-name", "L1"),
-        }],
-    });
-    let (mut cdp, state) = carrier_cdp(tree);
-    state.borrow_mut().tree_serves = 0;
-    let result = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
-    assert_eq!(cdp.frame_carrier_tree_reads, 1, "opaque child still needs one nested verify");
-    assert_eq!(state.borrow().tree_serves, 2);
-    assert_eq!(result["frameTree"]["frame"]["name"], "");
-    assert_eq!(result["frameTree"]["childFrames"][0]["frame"]["name"], "");
-}
-
-#[test]
-fn frame_carrier_blank_root_plus_opaque_child_cache_hit_keeps_both_names_blank() {
-    let tree = json!({
-        "frame": frame("MAIN", "about:blank", "://", "blank-root-name", "L0"),
-        "childFrames": [{
-            "frame": frame("CHILD", "https://ordinary.example/embed", "://", "opaque-name", "L1"),
-        }],
-    });
-    let (mut cdp, state) = carrier_cdp(tree);
-    state.borrow_mut().tree_serves = 0;
-    for round in 1..=3 {
-        let listed = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
-        assert_eq!(
-            listed["frameTree"]["frame"]["name"],
-            "",
-            "root blank on call {round}"
-        );
-        assert_eq!(
-            listed["frameTree"]["childFrames"][0]["frame"]["name"],
-            "",
-            "child blank on call {round}"
-        );
+fn frame_carrier_unclassified_frames_keep_their_names_with_a_single_read() {
+    let opaque_child = frame("CHILD", "https://ordinary.example/embed", "://", "opaque-name", "L1");
+    let blank_child = frame("CHILD", "about:blank", "://", "sandboxed-blank", "L1");
+    let no_mime = json!({ "id": "CHILD", "loaderId": "L1", "url": "about:blank", "securityOrigin": "://", "name": "no-mime" });
+    let null_srcdoc = frame("CHILD", "about:srcdoc", "null", "sandboxed-srcdoc", "L1");
+    let data_child = frame("CHILD", "data:text/html,x", "null", "data-name", "L1");
+    let ordinary_root = frame("MAIN", ORDINARY, ORDINARY_ORIGIN, "main-name", "L0");
+    let blank_root = frame("MAIN", "about:blank", "://", "blank-root-name", "L0");
+    let cases = [
+        (ordinary_root.clone(), Some(opaque_child.clone())),
+        (ordinary_root.clone(), Some(blank_child)),
+        (ordinary_root.clone(), Some(no_mime)),
+        (ordinary_root.clone(), Some(null_srcdoc)),
+        (ordinary_root, Some(data_child)),
+        (blank_root.clone(), None),
+        (blank_root, Some(opaque_child)),
+    ];
+    for (root, child) in cases {
+        let mut tree = json!({ "frame": root.clone() });
+        if let Some(child) = &child {
+            tree["childFrames"] = json!([{ "frame": child }]);
+        }
+        let (mut cdp, state) = carrier_cdp(tree);
+        state.borrow_mut().tree_serves = 0;
+        for round in 1..=2 {
+            let listed = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
+            assert_eq!(listed["frameTree"]["frame"]["name"], root["name"], "{root} round {round}");
+            if let Some(child) = &child {
+                assert_eq!(listed["frameTree"]["childFrames"][0]["frame"]["name"], child["name"], "{child} round {round}");
+            }
+            assert_eq!(state.borrow().tree_serves, round, "{root} {child:?}");
+        }
+        assert!(!cdp.is_protected_target("T") && !cdp.session_blocked("S"));
     }
-    assert_eq!(cdp.frame_carrier_tree_reads, 1);
-    assert_eq!(state.borrow().tree_serves, 4);
 }
 
 #[test]
-fn frame_carrier_blank_root_plus_opaque_child_failed_verify_cache_keeps_both_names_blank() {
+fn frame_carrier_nested_protected_frames_each_get_a_placeholder_and_ordinary_grandchildren_keep_names() {
+    let nested = "https://seven.sliccy.ai/os/NESTED_SECRET_PATH";
     let tree = json!({
-        "frame": frame("MAIN", "about:blank", "://", "blank-root-name", "L0"),
+        "frame": frame("MAIN", ORDINARY, ORDINARY_ORIGIN, "main", "L0"),
         "childFrames": [{
-            "frame": frame("CHILD", "https://ordinary.example/embed", "://", "opaque-name", "L1"),
+            "frame": frame("PROT", VAULT, VAULT_ORIGIN, CARRIER_MARK, "L1"),
+            "resources": [{ "url": "https://vault.sliccy.ai/own.js", "type": "Script", "mimeType": "text/javascript" }],
+            "childFrames": [
+                { "frame": frame("GRAND", "https://ordinary.example/grand", ORDINARY_ORIGIN, "grand-name", "L2") },
+                {
+                    "frame": frame("NESTED", nested, "https://seven.sliccy.ai", "NESTED_NAME", "L3"),
+                    "resources": [{ "url": "https://seven.sliccy.ai/os/NESTED_RESOURCE.js", "type": "Script", "mimeType": "text/javascript", "contentSize": 4242 }],
+                },
+            ],
         }],
     });
-    let (mut cdp, state) = carrier_cdp(tree);
-    state.borrow_mut().tree_serves = 0;
-    state.borrow_mut().fail_tree_after = Some(2);
-    for round in 1..=3 {
-        let listed = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
+    let (mut cdp, state) = carrier_cdp(tree.clone());
+    state.borrow_mut().resources = tree;
+    for method in ["Page.getFrameTree", "Page.getResourceTree"] {
+        let listed = cdp.call(method, json!({}), Some("S")).unwrap();
+        let text = listed.to_string();
+        for secret in [CARRIER_MARK, "NESTED_SECRET_PATH", "NESTED_NAME", "NESTED_RESOURCE", "4242", "own.js"] {
+            assert!(!text.contains(secret), "{method} {secret}: {text}");
+        }
+        let nested = listed.pointer("/frameTree/childFrames/0/childFrames/1").unwrap();
+        assert_eq!(nested.pointer("/frame/url").and_then(Value::as_str), Some("https://seven.sliccy.ai"), "{method}");
+        assert_eq!(nested.pointer("/frame/name").and_then(Value::as_str), Some(""), "{method}");
         assert_eq!(
-            listed["frameTree"]["frame"]["name"],
-            "",
-            "root blank on call {round} after failed verify"
-        );
-        assert_eq!(
-            listed["frameTree"]["childFrames"][0]["frame"]["name"],
-            "",
-            "child blank on call {round} after failed verify"
+            listed.pointer("/frameTree/childFrames/0/childFrames/0/frame/name").and_then(Value::as_str),
+            Some("grand-name"),
+            "{method}"
         );
         assert!(!cdp.is_protected_target("T"));
-        assert!(!cdp.session_blocked("S"));
     }
-    assert_eq!(cdp.frame_carrier_tree_reads, 1);
 }
 
+#[test]
+fn round1_loaderless_probe_projects_the_bound_child_in_both_trees() {
+    for url in ["about:blank", "about:srcdoc"] {
+        let mut tree = ordinary_tree_with_named_iframe();
+        tree["childFrames"][0]["frame"] = frame("IFRAME", url, "://", "child", "L1");
+        let (mut cdp, _) = carrier_cdp(tree);
+        cdp.observe_probed_root("CHILD_TARGET", &json!({"id":"IFRAME","url":url,"securityOrigin":VAULT_ORIGIN}));
+        for method in ["Page.getFrameTree", "Page.getResourceTree"] {
+            let reply = cdp.call(method, json!({}), Some("S")).unwrap();
+            let child = &reply["frameTree"]["childFrames"][0]["frame"];
+            assert_eq!(child["url"], VAULT_ORIGIN, "{method}");
+            assert_eq!(child["name"], "");
+        }
+        cdp.observe_probed_root("CHILD_TARGET", &frame("IFRAME", ORDINARY, ORDINARY_ORIGIN, "child", "L2"));
+        assert!(!cdp.frame_node_protected(&frame("IFRAME", ORDINARY, ORDINARY_ORIGIN, "child", "L2")));
+    }
+}
+
+#[test]
+fn round1_guard_context_replay_after_the_first_tree_identifies_the_inline_child() {
+    let mut tree = ordinary_tree_with_named_iframe();
+    tree["childFrames"][0]["frame"] = frame("MID", VAULT, VAULT_ORIGIN, "mid", "L1");
+    tree["childFrames"][0]["childFrames"] = json!([{"frame":frame("C", "about:srcdoc", "://", "child", "L2")}]);
+    let (mut cdp, _) = carrier_cdp(tree.clone());
+    cdp.guards.insert("T".into(), "G".into());
+    cdp.guard_sessions.insert("G".into());
+    cdp.record_frames(&json!({"frameTree":tree}), "G");
+    cdp.absorb(json!({"method":"Runtime.executionContextCreated","sessionId":"G","params":{"context":{"id":4,"uniqueId":"U4","origin":VAULT_ORIGIN,"auxData":{"isDefault":true,"frameId":"C"}}}}));
+    let reply = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
+    assert_eq!(reply["frameTree"]["childFrames"][0]["childFrames"][0]["frame"]["url"], VAULT_ORIGIN);
+}
+
+#[test]
+fn round1_child_context_is_not_the_page_even_before_its_first_tree() {
+    for attached in [true, false] {
+        let (mut cdp, _) = carrier_cdp(ordinary_tree_with_named_iframe());
+        if attached {
+            cdp.absorb(json!({"method":"Page.frameAttached","sessionId":"S","params":{"frameId":"C","parentFrameId":"MAIN"}}));
+        }
+        cdp.absorb(json!({"method":"Runtime.executionContextCreated","sessionId":"S","params":{"context":{"id":9,"uniqueId":"UC","origin":VAULT_ORIGIN,"auxData":{"isDefault":true,"frameId":"C"}}}}));
+        assert!(!cdp.is_protected_target("T"));
+        assert!(cdp.frame_protected("C"));
+        if attached { assert_eq!(cdp.frame_parents["C"], "MAIN"); }
+    }
+}
+
+#[test]
+fn round1_incomplete_duplicate_commit_keeps_origin_only_for_that_document() {
+    for root in [true, false] {
+        let (mut cdp, _) = carrier_cdp(ordinary_tree_with_named_iframe());
+        let mut child = frame(if root { "MAIN" } else { "IFRAME" }, "about:srcdoc", VAULT_ORIGIN, "", "L1");
+        if !root { child["parentId"] = json!("MAIN"); }
+        for (loader, origin, expected) in [("L1", VAULT_ORIGIN, true), ("L1", "", true), ("L2", "", false)] {
+            child["loaderId"] = json!(loader);
+            child["securityOrigin"] = json!(origin);
+            cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":child}}));
+            assert_eq!(cdp.frame_node_protected(&child), expected, "root={root} loader={loader} origin={origin}");
+            assert_eq!(cdp.is_protected_target("T"), root && expected);
+        }
+    }
+}
+
+#[test]
+fn page_lock_uses_the_loader_matched_default_context() {
+    let node = json!({"frame":{"id":"CHILD","parentId":"P","loaderId":"L","url":"about:srcdoc","securityOrigin":"null"}});
+    let (mut cdp, _) = carrier_cdp(node.clone());
+    for (loader, expected) in [("OLD", false), ("L", true)] {
+        cdp.context_proofs.insert(("S".into(), "u".into()), crate::cdp::ContextProof { id:5, frame:"CHILD".into(), origin:"https://vault.sliccy.ai".into(), name:String::new(), loader:Some(loader.into()), default:true });
+        assert_eq!(cdp.seven_frames(&node), expected);
+    }
+}
+
+#[test]
+fn frame_carrier_a_frame_whose_loader_matched_default_context_reports_a_protected_origin_is_a_placeholder() {
+    let srcdoc = |id: &str, name: &str, loader: &str| json!({ "frame": { "id": id, "parentId": "MAIN", "loaderId": loader, "url": "about:srcdoc", "securityOrigin": "", "name": name, "mimeType": "text/html" } });
+    let tree = json!({
+        "frame": frame("MAIN", ORDINARY, ORDINARY_ORIGIN, "main", "L0"),
+        "childFrames": [srcdoc("SRC", "SRCDOC_SECRET_NAME", "L1"), srcdoc("OLD", "old-name", "L6"), srcdoc("NONE", "none-name", "L7")],
+    });
+    let context = |cdp: &mut Cdp, frame: &str, loader: &str, unique: &str, id: i64| {
+        cdp.document_versions.insert(("T".into(), frame.into()), loader.into());
+        cdp.absorb(json!({"method":"Runtime.executionContextCreated","sessionId":"S","params":{"context":{"id":id,"uniqueId":unique,"origin":"https://seven.sliccy.ai","name":"","auxData":{"frameId":frame,"isDefault":true}}}}));
+    };
+    let (mut cdp, _) = carrier_cdp(tree);
+    cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
+    context(&mut cdp, "SRC", "L1", "u-src", 31);
+    context(&mut cdp, "OLD", "L5", "u-old", 32);
+    let listed = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
+    let text = listed.to_string();
+    assert!(!text.contains("SRCDOC_SECRET_NAME"), "{text}");
+    assert!(text.contains("\"main\"") && text.contains("\"OLD\"") && text.contains("\"NONE\""), "{text}");
+    assert!(text.contains("old-name") && text.contains("none-name"), "{text}");
+    assert!(!cdp.is_protected_target("T"));
+
+    let (mut cdp, _) = carrier_cdp(json!({ "frame": { "id": "MAIN", "loaderId": "L0", "url": "about:blank", "securityOrigin": "", "name": "ROOT_SECRET_NAME", "mimeType": "text/html" } }));
+    context(&mut cdp, "MAIN", "L0", "u-main", 33);
+    let refused = cdp.call("Page.getFrameTree", json!({}), Some("S"));
+    assert!(refused.as_ref().is_err_and(|error| !error.contains("ROOT_SECRET_NAME")), "{refused:?}");
+}

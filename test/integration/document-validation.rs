@@ -524,7 +524,7 @@ fn inherited_child_documents_require_verified_unprotected_origins() {
             }
             let from = backend.borrow().calls.len();
             let result = cdp.call("DOM.getDocument", json!({"pierce":true}), Some(&session));
-            if shape == "ordinary" { result.unwrap(); } else {
+            if shape == "ordinary" || shape == "unknown-origin" && url.starts_with("data:") { result.unwrap(); } else {
                 refused(result);
                 assert!(!backend.borrow().calls[from..].iter().any(|call| call["method"] == "DOM.getDocument"));
             }

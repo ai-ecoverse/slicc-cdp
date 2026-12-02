@@ -59,7 +59,7 @@ async function until(read, accept, label) {
   throw new Error(label);
 }
 
-test('Chrome: protected-page srcdoc and cross-site OOPIF children stay unlistable and unattachable', {
+test('Chrome: the sandboxed srcdoc child and the cross-site child of a protected page are ordinary unknown tabs', {
   timeout: 180000,
 }, async () => {
   const server = await site();
@@ -121,17 +121,17 @@ test('Chrome: protected-page srcdoc and cross-site OOPIF children stay unlistabl
       );
     }
     for (const child of children) {
+      const refusal = new RegExp(`Unknown tab "${child.targetId}"`);
       const frames = await runner.playwright(['frames', '--tab', child.targetId], cwd);
       assert.notEqual(frames.code, 0, child.url);
-      assert.match(frames.stderr, /slicc: refused:/);
-      assert.doesNotMatch(frames.stdout + frames.stderr, new RegExp(child.targetId));
+      assert.match(frames.stderr, refusal);
       assert.doesNotMatch(frames.stdout + frames.stderr, /srcdoc-secret|cross-secret/);
       const evalResult = await runner.playwright(
         ['eval', '--tab', child.targetId, 'document.documentElement.outerHTML'],
         cwd
       );
       assert.notEqual(evalResult.code, 0, child.url);
-      assert.match(evalResult.stderr, /slicc: refused:/);
+      assert.match(evalResult.stderr, refusal);
       assert.doesNotMatch(
         evalResult.stdout + evalResult.stderr,
         /srcdoc-secret|cross-secret|foreign\.test/
@@ -141,13 +141,14 @@ test('Chrome: protected-page srcdoc and cross-site OOPIF children stay unlistabl
         cwd
       );
       assert.notEqual(goto.code, 0, child.url);
-      assert.match(goto.stderr, /slicc: refused:/);
+      assert.match(goto.stderr, refusal);
       assert.doesNotMatch(goto.stdout + goto.stderr, /srcdoc-secret|cross-secret/);
     }
     const harFile = path.join(await mkdtemp(path.join(tmpdir(), 'slicc-iframe-har-')), 'out.har');
-    const har = await runner.playwright(['har-start', '--tab', children[0].targetId, harFile], cwd);
+    const srcdocChild = children.find((child) => child.url === 'about:srcdoc');
+    const har = await runner.playwright(['har-start', '--tab', srcdocChild.targetId, harFile], cwd);
     assert.notEqual(har.code, 0);
-    assert.match(har.stderr, /slicc: refused:/);
+    assert.match(har.stderr, new RegExp(`Unknown tab "${srcdocChild.targetId}"`));
     assert.doesNotMatch(har.stdout + har.stderr, /srcdoc-secret|cross-secret|foreign\.test/);
   } finally {
     await settle(raw?.close?.());

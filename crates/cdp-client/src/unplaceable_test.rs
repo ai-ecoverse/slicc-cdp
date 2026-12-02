@@ -81,13 +81,13 @@ fn resize(children: Vec<Value>) -> Result<Value, String> {
 }
 
 #[test]
-fn a_sandboxed_blank_frame_is_refused_as_unplaceable_not_as_sevens() {
-    assert_eq!(scoped(vec![ordinary(), sandboxed()]).unwrap_err(), UNPLACEABLE);
-    assert_eq!(forward(vec![ordinary(), sandboxed()]).unwrap_err(), UNPLACEABLE);
-    assert_eq!(resize(vec![ordinary(), sandboxed()]).unwrap_err(), UNPLACEABLE);
+fn a_sandboxed_opaque_frame_is_ordinary_and_never_unplaceable() {
     let srcdoc = child("SRCDOC", "about:srcdoc", "null");
-    assert_eq!(scoped(vec![srcdoc.clone(), sandboxed()]).unwrap_err(), UNPLACEABLE);
-    assert_eq!(forward(vec![srcdoc]).unwrap_err(), UNPLACEABLE);
+    for children in [vec![ordinary(), sandboxed()], vec![srcdoc.clone(), sandboxed()], vec![srcdoc]] {
+        assert!(scoped(children.clone()).is_ok());
+        assert!(forward(children.clone()).is_ok());
+        assert!(resize(children).is_ok());
+    }
     assert!(UNPLACEABLE.starts_with("slicc: refused: ") && !UNPLACEABLE.contains("seven"));
 }
 
@@ -129,7 +129,6 @@ fn other_frame_faults_keep_the_old_text_and_ordinary_pages_stay_admitted() {
     assert!(resize(vec![ordinary()]).is_ok());
 }
 
-
 #[test]
 fn a_closed_connection_still_names_itself_over_an_unplaceable_frame() {
     let (mut cdp, _) = crest(vec![sandboxed()]);
@@ -137,4 +136,110 @@ fn a_closed_connection_still_names_itself_over_an_unplaceable_frame() {
     assert_eq!(cdp.document_refusal(), UNPLACEABLE);
     cdp.closed = Some("websocket closed 1006\n".to_string());
     assert_eq!(cdp.document_refusal(), "websocket closed 1006\n");
+}
+
+#[test]
+fn an_in_process_protected_child_locks_its_page_and_opaque_children_stay_ordinary() {
+    let cases = [
+        (child("PO", "https://example.test/child", "https://vault.sliccy.ai"), true),
+        (seven(), true),
+        (child("CB", "about:blank", "null"), false),
+        (child("SD", "about:srcdoc", "null"), false),
+        (child("DA", "data:text/html,x", "null"), false),
+    ];
+    for (frame, protected) in cases {
+        let id = frame["frame"]["id"].as_str().unwrap().to_string();
+        let (mut cdp, session) = crest(vec![frame]);
+        assert_eq!(cdp.call("DOM.getDocument", json!({"pierce":true}), Some(&session)).is_err(), protected, "{id}");
+        for (method, params) in [("Accessibility.getFullAXTree", json!({})), ("DOM.describeNode", json!({"backendNodeId":1}))] {
+            let answer = cdp.call(method, params, Some(&session));
+            assert_eq!(answer.is_err_and(|error| error.starts_with("slicc: refused: ")), protected, "{id} {method}");
+        }
+        let tree = cdp.call("Page.getFrameTree", json!({}), Some(&session)).unwrap().to_string();
+        let own = cdp.call("Accessibility.getFullAXTree", json!({"frameId": id}), Some(&session));
+        let shot = cdp.call("Page.captureScreenshot", json!({}), Some(&session));
+        if protected {
+            assert!(!tree.contains("/child") && !tree.contains("/app"), "{id}: {tree}");
+            assert!(own.is_err_and(|error| error.starts_with("slicc: refused: ")), "{id}");
+            assert!(shot.is_err_and(|error| error.starts_with("slicc: refused: ")), "{id}");
+        } else {
+            assert!(tree.contains(&format!("\"id\":\"{id}\"")), "{id}: {tree}");
+            assert!(shot.is_ok(), "{id}: {shot:?}");
+        }
+    }
+}
+
+#[test]
+fn an_unproven_child_does_not_lock_the_verified_root_or_authorize_the_child() {
+    for (url, origin, loader) in [("about:srcdoc", "", "LC"), ("about:srcdoc", "://", "LC"), ("", "", "")] {
+        let mut frame = child("CHILD", url, origin);
+        frame["frame"]["loaderId"] = json!(loader);
+        let (mut cdp, session) = crest(vec![frame]);
+        let until = Instant::now() + super::DOCUMENT_CHECK;
+        let proof = cdp.prepare("Runtime.evaluate", &json!({"expression":"document.title"}), Some(&session), until).unwrap();
+        assert!(proof.iter().any(|(_, state)| state.frames.contains_key("T") && !state.frames.contains_key("CHILD")));
+        assert!(cdp.call("Page.createIsolatedWorld", json!({"frameId":"CHILD"}), Some(&session)).is_err_and(|error| error.starts_with("slicc: refused:")));
+        assert!(cdp.call("DOM.getDocument", json!({"pierce":true}), Some(&session)).is_err());
+        assert!(!cdp.is_protected_target("T") && !cdp.is_protected_target("CHILD"));
+    }
+}
+
+#[test]
+fn context_origin_proof_is_required_at_every_frame_depth() {
+    let mut parent = ordinary();
+    let mut inner = child("INNER", "about:blank", "null");
+    inner["frame"]["parentId"] = json!("PLAIN");
+    parent["childFrames"] = json!([inner]);
+    let (mut cdp, session) = crest(vec![parent]);
+    let (_, state) = cdp.verify_page_scope_state(Some(&session)).unwrap();
+    for frame in ["T", "PLAIN", "INNER"] {
+        assert!(state.frames.contains_key(frame));
+        let mut proof = super::ContextProof { id:7, frame:frame.into(), loader:Some(state.frames[frame][0].clone()), name:String::new(), origin:String::new(), default:false };
+        assert!(!cdp.execution_origin_verified(&session, "T", &state, &proof));
+        cdp.created_contexts.insert((session.clone(), 7));
+        assert!(cdp.execution_origin_verified(&session, "T", &state, &proof));
+        proof.origin = "null".into();
+        assert!(!cdp.execution_origin_verified(&session, "T", &state, &proof));
+        proof.default = true;
+        assert!(!cdp.execution_origin_verified(&session, "T", &state, &proof));
+        cdp.created_contexts.remove(&(session.clone(), 7));
+    }
+}
+
+#[test]
+fn traversal_requires_typed_positive_placement_and_does_not_unlock_content() {
+    let (mut cdp, session) = crest(vec![seven()]);
+    assert!(matches!(cdp.eval_attach_placement(&session, "SEVEN", "T", "LSEVEN").unwrap(), super::FramePlacement::WithheldOwnOrigin));
+    assert!(matches!(cdp.eval_attach_placement(&session, "SEVEN", "T", "OLD").unwrap(), super::FramePlacement::Unverified));
+    assert!(cdp.call("DOM.getDocument", json!({}), Some(&session)).is_err());
+}
+
+#[test]
+fn g2r6_origin_probe_preserves_ordinary_events() {
+    let (mut cdp, session) = crest(Vec::new());
+    cdp.origin_probing = true;
+    cdp.absorb(json!({"sessionId":session,"method":"Log.entryAdded","params":{}}));
+    cdp.origin_probing = false;
+    cdp.flush_probe_events();
+    assert!(cdp.events().iter().any(|event| event["method"] == "Log.entryAdded"));
+}
+
+#[test]
+fn g2r5_queued_pause_checks_blocked_before_release() {
+    let (mut cdp, session) = crest(Vec::new());
+    cdp.paused.push_back(super::Paused { session_id:session.clone(), ..Default::default() });
+    cdp.blocked.insert(session.clone());
+    assert!(cdp.next_paused(Some(&session), std::time::Duration::ZERO).is_err());
+}
+
+#[test]
+fn g2_events_of_an_abandoned_protected_target_are_dropped() {
+    let (mut cdp, session) = crest(Vec::new());
+    cdp.absorb(json!({"sessionId":session,"method":"Log.entryAdded","params":{}}));
+    assert!(cdp.events().iter().any(|event| event["method"] == "Log.entryAdded"));
+    cdp.abandoned.insert("T".into());
+    cdp.protected_targets.insert("T".into());
+    let before = cdp.events().len();
+    cdp.absorb(json!({"sessionId":session,"method":"Log.entryAdded","params":{}}));
+    assert!(!cdp.events()[before..].iter().any(|event| event["method"] == "Log.entryAdded"));
 }

@@ -168,7 +168,7 @@ fn protected_tab_type_target_is_listed_redacted_and_attach_refused() {
 }
 
 #[test]
-fn protected_oopif_raw_id_attach_is_refused_and_target_info_is_redacted() {
+fn protected_oopif_raw_id_attach_is_refused_and_target_info_is_hidden() {
     const MARK: &str = "OOPIF_LOCK_MARK";
     let parent = json!({
         "targetId": "PARENT",
@@ -204,21 +204,14 @@ fn protected_oopif_raw_id_attach_is_refused_and_target_info_is_redacted() {
         cdp.absorb(json!({ "method": method, "params": params }));
         for event in &cdp.events()[before..] {
             assert!(!event.to_string().contains(MARK), "{method}: {event}");
-            if let Some(info) = event.pointer("/params/targetInfo") {
-                assert_eq!(info["url"], "https://seven.sliccy.ai");
-                assert_eq!(info["title"], "https://seven.sliccy.ai");
-            }
+            assert_ne!(event.pointer("/params/targetInfo/targetId"), Some(&json!("OOPIF")));
         }
     }
     assert!(cdp.is_protected_target("OOPIF"));
     let listed = cdp.call(&get_targets, json!({ "filter": [{}] }), None).unwrap();
     assert!(!listed.to_string().contains(MARK), "{listed}");
-    let info = listed_info(&listed, "OOPIF").expect("protected OOPIF stays listed redacted");
-    assert_eq!(info["url"], "https://seven.sliccy.ai");
-    assert_eq!(info["title"], "https://seven.sliccy.ai");
-    let detail = cdp.call(&get_info, json!({ "targetId": "OOPIF" }), None).unwrap();
-    assert_eq!(detail["targetInfo"]["url"], "https://seven.sliccy.ai");
-    assert!(!detail.to_string().contains(MARK), "{detail}");
+    assert!(listed_info(&listed, "OOPIF").is_none());
+    assert!(cdp.call(&get_info, json!({ "targetId": "OOPIF" }), None).is_err());
     let refused = cdp
         .call(&attach, json!({ "targetId": "OOPIF", "flatten": true }), None)
         .unwrap_err();
@@ -227,7 +220,7 @@ fn protected_oopif_raw_id_attach_is_refused_and_target_info_is_redacted() {
 }
 
 #[test]
-fn iframe_of_protected_parent_is_hidden_and_attach_refused() {
+fn an_ordinary_iframe_of_a_protected_parent_is_listed_delivered_and_attachable() {
     let parent = json!({
         "targetId": "PARENT",
         "type": "page",
@@ -243,7 +236,8 @@ fn iframe_of_protected_parent_is_hidden_and_attach_refused() {
         "parentFrameId": "PARENT",
         "browserContextId": "CTX",
     });
-    let (mut cdp, _) = interim_client(vec![parent.clone(), child.clone()]);
+    let (mut cdp, browser) = interim_client(vec![parent.clone(), child.clone()]);
+    browser.borrow_mut().trees.insert("CHILD".into(), json!({ "frameTree": { "frame": { "id": "CHILDFRAME", "parentId": "PARENT", "url": "https://ordinary.test/child", "securityOrigin": "https://ordinary.test", "loaderId": "LC" } } }));
     cdp.targets.insert("PARENT".into(), parent);
     cdp.targets.insert("CHILD".into(), child.clone());
     cdp.documents.insert(
@@ -267,25 +261,23 @@ fn iframe_of_protected_parent_is_hidden_and_attach_refused() {
     let attach = cdp_method("Target", "attachToTarget");
     let listed = cdp.call(&get_targets, json!({}), None).unwrap();
     assert!(
-        !listed_ids(&listed).contains(&"CHILD".into()),
-        "iframe under protected parent must be hidden: {listed}"
+        listed_ids(&listed).contains(&"CHILD".into()),
+        "an ordinary iframe under a protected parent is listed: {listed}"
     );
+    assert_eq!(listed_info(&listed, "CHILD").unwrap()["url"], "https://ordinary.test/child");
     cdp.absorb(json!({
         "method": cdp_method("Target", "targetCreated"),
         "params": { "targetInfo": child }
     }));
     assert!(
-        !cdp
-            .events()
-            .iter()
-            .any(|event| event["method"] == cdp_method("Target", "targetCreated")
-                && event["params"]["targetInfo"]["targetId"] == "CHILD"),
-        "discovery must hide iframe-of-protected-parent"
+        cdp.events().iter().any(|event| event["method"] == cdp_method("Target", "targetCreated")
+            && event["params"]["targetInfo"]["targetId"] == "CHILD"
+            && event["params"]["targetInfo"]["url"] == "https://ordinary.test/child"),
+        "discovery delivers the ordinary iframe of a protected parent"
     );
-    assert!(cdp
-        .call(&attach, json!({ "targetId": "CHILD", "flatten": true }), None)
-        .unwrap_err()
-        .starts_with("slicc: refused:"));
+    assert!(!cdp.is_protected_target("CHILD"));
+    let attached = cdp.call(&attach, json!({ "targetId": "CHILD", "flatten": true }), None);
+    assert!(attached.as_ref().is_ok_and(|value| value["sessionId"].is_string()), "{attached:?}");
 }
 
 const WORKER_MARK: &str = "WORKER_LOCK_MARK";
@@ -369,7 +361,7 @@ fn assert_worker_discovery_redacted_no_mark(cdp: &mut Cdp, info: &Value, origin:
 }
 
 #[test]
-fn workers_of_a_protected_page_are_hidden_from_get_targets_but_redacted_in_discovery_events_by_design() {
+fn workers_with_an_ordinary_own_url_of_a_protected_page_are_listed_delivered_and_attachable() {
     let page = json!({
         "targetId": "SEVEN",
         "type": "page",
@@ -407,23 +399,17 @@ fn workers_of_a_protected_page_are_hidden_from_get_targets_but_redacted_in_disco
     }
     cdp.protected_targets.insert("SEVEN".into());
     let get_targets = cdp_method("Target", "getTargets");
+    let attach = cdp_method("Target", "attachToTarget");
     let listed = cdp.call(&get_targets, json!({ "filter": [{}] }), None).unwrap();
-    assert_no_worker_mark("getTargets listing", &listed);
     for worker in &workers {
         let id = worker["targetId"].as_str().unwrap();
-        assert!(
-            !listed_ids(&listed).contains(&id.into()),
-            "{id} must be hidden from getTargets (opener-page branch): {listed}"
-        );
-    }
-    for worker in &workers {
-        assert_worker_discovery_redacted_no_mark(&mut cdp, worker, "https://ordinary.test");
-        let listed_again = cdp.call(&get_targets, json!({ "filter": [{}] }), None).unwrap();
-        assert!(
-            !listed_ids(&listed_again).contains(&worker["targetId"].as_str().unwrap().into()),
-            "getTargets must keep hiding after discovery events: {listed_again}"
-        );
-        assert_no_worker_mark("getTargets after events", &listed_again);
+        assert_eq!(listed_info(&listed, id).map(|info| info["url"].clone()), Some(worker["url"].clone()), "{id}: {listed}");
+        let before = cdp.events().len();
+        cdp.absorb(json!({ "method": cdp_method("Target", "targetCreated"), "params": { "targetInfo": worker } }));
+        assert!(cdp.events()[before..].iter().any(|event| event["params"]["targetInfo"]["url"] == worker["url"]), "{id} event");
+        assert!(!cdp.is_protected_target(id), "{id}");
+        let attached = cdp.call(&attach, json!({ "targetId": id, "flatten": true }), None);
+        assert!(attached.as_ref().is_ok_and(|value| value["sessionId"].is_string()), "{id}: {attached:?}");
     }
 }
 

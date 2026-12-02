@@ -415,13 +415,7 @@ pub fn yaml_value(text: &str) -> String {
     out
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct FrameRec {
-    pub frame_id: String,
-    pub parent_frame_id: Option<String>,
-    pub url: String,
-    pub target: Option<String>,
-}
+pub use cdp_client::cdp::FrameRec;
 
 pub fn flatten_frame_tree(tree: &Value) -> Vec<FrameRec> {
     let mut out = Vec::new();

@@ -17,17 +17,10 @@ fn hundreds_of_targets() -> Vec<Value> {
     infos
 }
 
-fn redacted_in_discovery(id: &str) -> bool {
+fn hidden_in_discovery(id: &str) -> bool {
     id.starts_with("VAULT")
 }
 
-fn hidden_from_discovery(id: &str) -> bool {
-    id.starts_with("INNER") || id.starts_with("VWORKER")
-}
-
-fn refused_lookup(id: &str) -> bool {
-    id.starts_with("INNER")
-}
 
 #[test]
 fn guard_keeps_up_with_hundreds_of_targets() {
@@ -73,35 +66,31 @@ fn guard_keeps_up_with_hundreds_of_targets() {
         .map(|info| info["targetId"].as_str().unwrap().to_string())
         .collect();
     let expected: std::collections::BTreeSet<String> = infos
-        .iter()
+        .iter().filter(|info| !hidden_in_discovery(info["targetId"].as_str().unwrap()))
         .map(|info| info["targetId"].as_str().unwrap().to_string())
-        .filter(|id| !hidden_from_discovery(id))
         .collect();
-    assert_eq!(expected.len(), 708);
+    assert_eq!(expected.len(), 716);
     assert!(shown == expected, "listed {} of {} targets", shown.len(), expected.len());
     for info in listed["targetInfos"].as_array().unwrap() {
         let id = info["targetId"].as_str().unwrap();
         let original = infos.iter().find(|item| item["targetId"] == id).unwrap();
-        assert_eq!(info["url"] == original["url"], !redacted_in_discovery(id), "{id}: {}", info["url"]);
+        assert_eq!(info["url"], original["url"], "{id}");
     }
     for (id, answer) in &answers {
-        if refused_lookup(id) {
-            assert!(answer.is_err(), "{id} was answered: {answer:?}");
-            continue;
-        }
+        if hidden_in_discovery(id) { assert!(answer.is_err(), "{id}"); continue }
         let answer = answer.as_ref().unwrap_or_else(|error| panic!("{id} was refused: {error}"));
         let original = infos.iter().find(|item| item["targetId"] == id.as_str()).unwrap();
-        let redacted = redacted_in_discovery(id) || hidden_from_discovery(id);
         assert_eq!(answer["targetInfo"]["targetId"], id.as_str());
-        assert_eq!(answer["targetInfo"]["url"] == original["url"], !redacted, "{id}: {}", answer["targetInfo"]["url"]);
+        assert_eq!(answer["targetInfo"]["url"], original["url"], "{id}");
     }
     for vault in 0..8 {
-        for id in [format!("VAULT{vault}"), format!("INNER{vault}"), format!("VWORKER{vault}")] {
-            assert!(cdp.is_protected_target(&id), "{id}");
+        assert!(cdp.is_protected_target(&format!("VAULT{vault}")), "VAULT{vault}");
+        for id in [format!("INNER{vault}"), format!("VWORKER{vault}")] {
+            assert!(!cdp.is_protected_target(&id), "{id}");
         }
     }
     let events = serde_json::to_string(cdp.events()).unwrap();
     assert!(!events.contains("vault.sliccy.ai/app"));
-    assert!(!events.contains("/worker.js"));
-    assert!(!events.contains("\"INNER"));
+    assert!(events.contains("inner0.test/worker.js"));
+    assert!(events.contains("\"INNER0\""));
 }

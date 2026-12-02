@@ -127,6 +127,7 @@ export async function fakeCdp({
   consoleLines = [],
   answers = {},
   attachEvents = false,
+  attachReplyDelay,
   tabSessions = false,
   discoverEvents = false,
   delayHistoryEvents = false,
@@ -319,6 +320,8 @@ export async function fakeCdp({
               targetInfo: info(found),
               waitingForDebugger: false,
             });
+          const delay = attachReplyDelay?.(found.targetId);
+          if (delay) return setTimeout(() => answer({ sessionId: session }), delay);
           return answer({ sessionId: session });
         }
         case 'Target.setAutoAttach': {

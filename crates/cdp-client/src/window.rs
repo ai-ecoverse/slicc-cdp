@@ -25,9 +25,8 @@ impl Cdp {
     fn window_page(&mut self, target: &str) -> Result<(), String> {
         let listed = self.raw_call("Target.getTargets", json!({}), None, DOCUMENT_CHECK)?;
         let all = listed.get("targetInfos").and_then(Value::as_array).cloned().ok_or_else(|| self.refusal())?;
-        let infos = Listing::new(&all);
         let own = all.iter().find(|info| info.get("targetId").and_then(Value::as_str) == Some(target)).ok_or_else(|| self.refusal())?;
-        if own.get("type").and_then(Value::as_str) != Some("page") || self.info_protected(own, &infos) { return Err(self.refusal()) }
+        if own.get("type").and_then(Value::as_str) != Some("page") || self.info_protected(own) { return Err(self.refusal()) }
         Ok(())
     }
 

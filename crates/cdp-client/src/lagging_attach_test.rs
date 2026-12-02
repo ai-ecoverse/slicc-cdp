@@ -500,7 +500,8 @@ fn mutation_rows_each_attach_gate_is_necessary() {
         "SecondRead+Never must not depend on reported-url latch alone"
     );
 
-    let (mut exclusive, _) = lag_client(&live, LagTreeMode::AlwaysBlank, LagInfoTiming::AfterAttachReply);
+    let (mut exclusive, exclusive_state) = lag_client(&live, LagTreeMode::AlwaysBlank, LagInfoTiming::Never);
+    exclusive_state.borrow_mut().pending_info = Some(lag_info(&live));
     exclusive.created_blanks.insert("T".into(), ("T".into(), "L0".into(), 0));
     exclusive.documents.insert(
         "T".into(),

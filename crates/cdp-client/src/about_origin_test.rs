@@ -54,6 +54,7 @@ fn default_context_marks(origin: &str, aux: Value) -> bool {
     let created = json!({"method":"Runtime.executionContextCreated","sessionId":"S","params":{"context":{"id":1,"origin":origin,"name":"","uniqueId":"U","auxData":aux}}});
     let mut cdp = Cdp::from_transport(Box::new(Pending { inbox: VecDeque::from([created.to_string()]), answer: |_| Vec::new() }));
     cdp.fixture_session("S");
+    cdp.main_commit("S", &json!({"id":"F","loaderId":"L","url":"about:blank","securityOrigin":"://"}));
     while cdp.pump(Instant::now()).unwrap() {}
     cdp.is_protected_target("fixture:S")
 }

@@ -78,6 +78,18 @@ mod tests {
             .collect()
     }
 
+    fn test_only_paths(source: &str) -> Vec<String> {
+        let marker = "#[cfg(test)]\n#[path = \"";
+        source
+            .match_indices(marker)
+            .map(|(at, _)| &source[at + marker.len()..])
+            .filter_map(|tail| {
+                let (path, rest) = tail.split_once("\"]\nmod ")?;
+                rest[module_name(rest).len()..].starts_with(';').then(|| path.to_string())
+            })
+            .collect()
+    }
+
     fn production(source: &str) -> &str {
         let marker = "\n#[cfg(test)]\nmod ";
         for (at, _) in source.match_indices(marker) {
@@ -107,6 +119,14 @@ mod tests {
             }
             let mut files = Vec::new();
             rust_files(&src, &mut files);
+            for file in &files {
+                let text = fs::read_to_string(file).unwrap();
+                let tests = &text[production(&text).len()..];
+                let included = tests.match_indices("include!(\"").filter_map(|(at, _)| tests[at + 10..].split_once('"').map(|(path, _)| path.to_string()));
+                for path in test_only_paths(&text).into_iter().chain(included) {
+                    skip.insert(file.parent().unwrap().join(path));
+                }
+            }
             for file in files {
                 if skip.contains(&file) || file.ends_with("cdp-client/src/contract.rs") {
                     continue;
@@ -357,6 +377,18 @@ mod tests {
             set(BROWSER_METHODS),
             "BROWSER_METHODS names a method no code sends without a session"
         );
+    }
+
+    #[test]
+    fn only_test_gated_path_modules_leave_the_production_scan() {
+        let gated = "#[cfg(test)]\n#[path = \"probe_test.rs\"]\nmod probe_test;\n";
+        let shipped = "#[path = \"probe.rs\"]\nmod probe;\n#[cfg(test)]\n#[path = \"inline.rs\"]\nmod inline {}\n";
+        assert_eq!(test_only_paths(gated), vec!["probe_test.rs".to_string()]);
+        assert!(test_only_paths(shipped).is_empty());
+        let skipped: BTreeSet<String> = sources().into_iter().map(|(name, _)| name).collect();
+        assert!(!skipped.iter().any(|name| name.ends_with("cdp-client/src/unplaceable_test.rs")));
+        assert!(!skipped.iter().any(|name| name.ends_with("cdp-client/src/nested_oopif_test.rs")));
+        assert!(skipped.iter().any(|name| name.ends_with("cdp-client/src/page_scope.rs")));
     }
 
     #[test]

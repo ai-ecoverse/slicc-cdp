@@ -605,8 +605,7 @@ pub struct Interception<'a> {
 
 impl<'a> Interception<'a> {
     pub fn attach(cdp: &'a mut Cdp, target_id: &str, patterns: &[Pattern]) -> Result<Self, String> {
-        refuse_target(cdp, target_id)?;
-        let session_id = cdp::attach(cdp, target_id)?;
+        let session_id = cdp.attach_interception(target_id)?;
         if let Err(message) = enable(cdp, &session_id, patterns) {
             cdp::detach(cdp, &session_id);
             return Err(message);
@@ -1453,7 +1452,7 @@ mod tests {
                 ],
                 "Target.attachToTarget" => {
                     *attaches.borrow_mut() += 1;
-                    let session = if *attaches.borrow() == 1 { "S1" } else { "G1" };
+                    let session = match *attaches.borrow() { 1 => "P1", 2 => "S1", _ => "G1" };
                     vec![json!({ "id": message["id"], "result": { "sessionId": session } })]
                 }
                 "Fetch.enable" if message["sessionId"] == "S1" => {
@@ -1487,6 +1486,9 @@ mod tests {
             methods(&log),
             [
                 "Target.getTargetInfo",
+                "Target.attachToTarget",
+                "Page.getFrameTree",
+                "Target.detachFromTarget",
                 "Target.getTargetInfo",
                 "Target.attachToTarget",
                 "Target.setDiscoverTargets",
@@ -1509,23 +1511,57 @@ mod tests {
     }
 
     #[test]
+    fn interception_does_not_authorize_a_live_document_from_the_detached_probe() {
+        for change in ["opener", "origin", "missing-root"] {
+            let mut infos = 0;
+            let mut attachments = 0;
+            let (mut cdp, log) = fake(Vec::new(), Box::new(move |command| {
+                let result = match command["method"].as_str().unwrap() {
+                    "Target.getTargetInfo" => {
+                        infos += 1;
+                        let mut info = json!({"targetId":"T1","type":"page","url":"about:blank"});
+                        if change == "opener" && infos == 2 { info["openerId"] = json!("NEW"); }
+                        json!({"targetInfo":info})
+                    }
+                    "Target.attachToTarget" => {
+                        attachments += 1;
+                        json!({"sessionId":format!("A{attachments}")})
+                    }
+                    "Page.getFrameTree" if command["sessionId"] == "A1" || change == "origin" => {
+                        let origin = if command["sessionId"] == "A1" { "https://ordinary.example" } else { "https://vault.sliccy.ai" };
+                        json!({"frameTree":{"frame":{"id":"F1","loaderId":"L1","url":"about:blank","securityOrigin":origin}}})
+                    }
+                    _ => json!({}),
+                };
+                vec![json!({"id":command["id"],"result":result})]
+            }));
+            let attempt = Interception::attach(&mut cdp, "T1", &[Pattern::request("*")]);
+            assert!(attempt.is_err(), "{change}");
+            let calls = log.borrow();
+            assert!(!calls.iter().any(|c| c["sessionId"] == "A2" && c["method"] == "Fetch.enable"), "{change}");
+            assert_eq!(calls.iter().any(|c| c["method"] == "Page.getFrameTree" && c["sessionId"] == "A3"), change != "opener", "{change}");
+            assert_eq!(calls.iter().filter(|c| c["method"] == "Target.attachToTarget").count(), if change == "opener" { 1 } else { 3 }, "{change}");
+        }
+    }
+
+    #[test]
     fn an_interception_refuses_a_seven_tab_or_its_blank_popup() {
         let (mut cdp, log) = fake(
             Vec::new(),
-            Box::new(|message| {
-                let url = match message["params"]["targetId"].as_str() {
-                    Some("SEVEN") => "https://lars.sliccy.ai/",
-                    Some("POPUP") => "about:blank",
-                    _ => "",
-                };
-                let opener = if message["params"]["targetId"] == "POPUP" {
-                    json!("SEVEN")
-                } else {
-                    Value::Null
-                };
-                vec![
-                    json!({ "id": message["id"], "result": { "targetInfo": { "url": url, "openerId": opener } } }),
-                ]
+            Box::new(|message| match message["method"].as_str().unwrap() {
+                "Target.attachToTarget" => vec![json!({ "id": message["id"], "result": { "sessionId": "PROBE" } })],
+                "Page.getFrameTree" => vec![json!({ "id": message["id"], "result": { "frameTree": { "frame": { "id": "POPUP", "loaderId": "LP", "url": "about:blank", "securityOrigin": "https://lars.sliccy.ai" } } } })],
+                "Target.getTargetInfo" => {
+                    let target = message["params"]["targetId"].as_str().unwrap_or("");
+                    let url = match target {
+                        "SEVEN" => "https://lars.sliccy.ai/",
+                        "POPUP" => "about:blank",
+                        _ => "",
+                    };
+                    let opener = if target == "POPUP" { json!("SEVEN") } else { Value::Null };
+                    vec![json!({ "id": message["id"], "result": { "targetInfo": { "targetId": target, "type": "page", "url": url, "openerId": opener } } })]
+                }
+                _ => vec![ok(message)],
             }),
         );
         for target in ["SEVEN", "POPUP"] {
@@ -1534,9 +1570,9 @@ mod tests {
                 .unwrap();
             assert!(refused.starts_with("slicc: refused"), "{target}: {refused}");
         }
-        assert!(methods(&log)
-            .iter()
-            .all(|method| method == "Target.getTargetInfo"));
+        let sent = log.borrow();
+        assert!(sent.iter().all(|call| call["sessionId"].is_null() || call["sessionId"] == "PROBE"), "{sent:?}");
+        assert!(sent.iter().filter(|call| call["sessionId"] == "PROBE").all(|call| call["method"] == "Page.getFrameTree"), "{sent:?}");
     }
 
     #[test]

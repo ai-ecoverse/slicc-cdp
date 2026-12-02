@@ -739,9 +739,13 @@ fn a_slicc_hide_target_event_is_never_delivered() {
     cdp.protect_target("O");
     let mark = cdp.events().len();
     cdp.absorb(json!({"method":"Target.targetCreated","params":{"targetInfo":{
-        "targetId":"IF","type":"iframe","url":"chrome-error://private/","title":"private","openerId":"O","parentFrameId":"O","attached":false
+        "targetId":"IF","type":"iframe","url":"chrome-error://private/","title":"private","openerId":"O","parentFrameId":"IF","attached":false
     }}}));
     assert!(cdp.events()[mark..].iter().all(|event| event["params"]["targetInfo"]["targetId"] != "IF"), "{:?}", &cdp.events()[mark..]);
+    cdp.absorb(json!({"method":"Target.targetCreated","params":{"targetInfo":{
+        "targetId":"CHILD","type":"iframe","url":"chrome-error://private/","title":"private","openerId":"O","parentFrameId":"O","attached":false
+    }}}));
+    assert!(cdp.events()[mark..].iter().all(|event| event["params"]["targetInfo"]["targetId"] != "CHILD"), "{:?}", &cdp.events()[mark..]);
 }
 
 const STALE_MARKER: &str = "STALE_PROOF_MARKER";
@@ -1734,7 +1738,7 @@ fn watch_scrub_error_alone_hides_unproven_chrome_error_when_redact_does_not() {
         "targetId":"E","type":"page","url":POPUP_ERROR,"title":"ordinary.invalid","attached":false,"canAccessOpener":false
     });
     assert!(cdp.error_unproven(&info), "chrome-error without proof must be unproven");
-    assert!(!cdp.info_protected(&info, &[]), "own chrome-error without protected url must not be info_protected (scrub_error-only lock)");
+    assert!(!cdp.info_protected(&info), "own chrome-error without protected url must not be info_protected (scrub_error-only lock)");
     assert!(!cdp.discovery_redacted(&info), "discovery redact must not already mask this shape");
     let mark = cdp.events().len();
     cdp.absorb(json!({"method":"Target.targetCreated","params":{"targetInfo":info.clone()}}));

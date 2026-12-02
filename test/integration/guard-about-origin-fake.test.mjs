@@ -54,13 +54,13 @@ for (const [transport, runner] of Object.entries(runners)) {
       assert.equal(evaluated.code, 0, evaluated.stderr);
     });
   });
-  test(`${transport}: an opaque child frame still refuses its page when contexts read about://`, async () => {
+  test(`${transport}: an opaque child frame leaves its page drivable when contexts read about://`, async () => {
     const sandbox = {
       id: 'SANDBOX',
       parentId: 'TAB',
       loaderId: 'SL',
       url: 'about:blank',
-      securityOrigin: '://',
+      securityOrigin: 'null',
     };
     await withBrowser(runner, { blankOrigin: 'about://' }, async (run, fake) => {
       fake.targets.push({
@@ -70,8 +70,7 @@ for (const [transport, runner] of Object.entries(runners)) {
       });
       for (const args of [['eval', '1'], ['snapshot']]) {
         const result = await run(args);
-        assert.equal(result.code, 1, args[0]);
-        assert.match(result.stderr, /slicc: refused/, args[0]);
+        assert.equal(result.code, 0, `${args[0]}: ${result.stderr}`);
       }
     });
   });
@@ -100,19 +99,19 @@ const twins = {
     { targetId: 'TAB', url: 'about:blank', openerId: 'OPENER' },
     { targetId: 'OPENER', url: SEVEN },
   ],
-  'a blank frame under an unplaced blank frame': [
-    {
-      targetId: 'TAB',
-      url: 'http://example.test/',
-      childFrames: [
-        {
-          ...child('P', 'TAB', 'about:blank', '://'),
-          childFrames: [child('C', 'P', 'about:blank', '://')],
-        },
-      ],
-    },
-  ],
 };
+const nestedBlanks = [
+  {
+    targetId: 'TAB',
+    url: 'http://example.test/',
+    childFrames: [
+      {
+        ...child('P', 'TAB', 'about:blank', '://'),
+        childFrames: [child('C', 'P', 'about:blank', '://')],
+      },
+    ],
+  },
+];
 
 for (const [transport, runner] of Object.entries(runners)) {
   for (const [name, targets] of Object.entries(twins)) {
@@ -132,6 +131,26 @@ for (const [transport, runner] of Object.entries(runners)) {
       }
     });
   }
+
+  test(`${transport}: nested blanks without origin proof do not lock root eval or authorize a snapshot`, async () => {
+    for (const blankOrigin of ['://', 'about://']) {
+      await withBrowser(runner, { blankOrigin }, async (run, fake) => {
+        fake.targets.push(...nestedBlanks);
+        for (const args of [
+          ['eval', '1', '--tab', 'TAB'],
+          ['snapshot', '--tab', 'TAB'],
+        ]) {
+          const result = await run(args);
+          assert.equal(
+            result.code,
+            args[0] === 'eval' ? 0 : 1,
+            `${blankOrigin} ${args[0]}: ${result.stderr}`
+          );
+          if (args[0] === 'snapshot') assert.match(result.stderr, /slicc: refused/);
+        }
+      });
+    }
+  });
 
   test(`${transport}: a later protected context for the same blank frame still marks the tab protected`, async () => {
     for (const blankOrigin of ['://', 'about://']) {

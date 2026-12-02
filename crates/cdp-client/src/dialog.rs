@@ -18,17 +18,16 @@ impl Cdp {
     pub fn dialog_targets(&mut self) -> Result<Vec<String>, String> {
         let result = self.raw_call("Target.getTargets", json!({}), None, DOCUMENT_CHECK)?;
         let infos = result.get("targetInfos").and_then(Value::as_array).ok_or_else(|| self.refusal())?;
-        let listing = Listing::new(infos);
         Ok(infos.iter().filter(|info| {
             info.get("type").and_then(Value::as_str) == Some("page")
                 && info.get("url").and_then(Value::as_str).is_some_and(|url| self.dialog_url(url))
-                && !self.info_protected(info, &listing)
+                && !self.info_protected(info)
         }).filter_map(|info| info.get("targetId").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_string)).collect())
     }
 
     pub fn attach_dialog(&mut self, target: &str) -> Result<String, String> {
         self.dialog_target(target)?;
-        let result = self.raw_call("Target.attachToTarget", json!({"targetId":target,"flatten":true}), None, DOCUMENT_CHECK)?;
+        let result = self.raw_call_execution("Target.attachToTarget", json!({"targetId":target,"flatten":true}), None, DOCUMENT_CHECK, false)?;
         let session = result.get("sessionId").and_then(Value::as_str).filter(|session| !session.is_empty())
             .ok_or("Target.attachToTarget returned no sessionId\n".to_string())?.to_string();
         self.session_targets.insert(session.clone(), target.to_string());
@@ -108,7 +107,7 @@ impl Cdp {
         let info = result.get("targetInfo").ok_or_else(|| self.refusal())?;
         let text = |key| info.get(key).and_then(Value::as_str).unwrap_or("");
         if text("targetId") != target || text("type") != "page" || !self.dialog_url(text("url"))
-            || self.info_protected(info, &[]) { return Err(self.refusal()) }
+            || self.info_protected(info) { return Err(self.refusal()) }
         let url = text("url").to_string();
         self.targets.insert(target.to_string(), info.clone());
         Ok(url)
