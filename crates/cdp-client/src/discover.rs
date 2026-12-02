@@ -1011,9 +1011,20 @@ mod tests {
 
     const FAKE_SLICC_TIMEOUT: Duration = Duration::from_secs(30);
 
-    fn env_lock() -> &'static Mutex<()> {
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
+        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[test]
+    fn a_panic_under_the_env_lock_does_not_fail_the_next_holder() {
+        let crashed = std::thread::spawn(|| {
+            let _guard = env_lock();
+            panic!("a failing discovery test");
+        })
+        .join();
+        assert!(crashed.is_err());
+        drop(env_lock());
     }
 
     fn env(platform: &'static str) -> HostEnv {
@@ -1333,7 +1344,7 @@ mod tests {
     #[cfg(all(not(target_arch = "wasm32"), not(target_os = "wasi")))]
     #[test]
     fn fake_slicc_on_path_and_devtools_fallthrough() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = env_lock();
         let scratch = std::env::temp_dir().join(format!(
             "slicc-cdp-discover-{}-{}",
             std::process::id(),
@@ -1725,17 +1736,57 @@ mod tests {
     }
 
     #[cfg(all(not(target_arch = "wasm32"), not(target_os = "wasi")))]
-    fn cache_scratch() -> std::path::PathBuf {
+    struct Scratch(std::path::PathBuf);
+
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "wasi")))]
+    impl std::ops::Deref for Scratch {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "wasi")))]
+    impl AsRef<std::path::Path> for Scratch {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "wasi")))]
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "wasi")))]
+    fn cache_scratch() -> Scratch {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
-            "slicc-cdp-browsers-cache-{}-{}",
+            "slicc-cdp-browsers-cache-{}-{}-{}",
             std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir_all(&path).unwrap();
-        path
+        std::fs::create_dir(&path).unwrap();
+        Scratch(path)
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "wasi")))]
+    #[test]
+    fn cache_scratch_directories_are_distinct_and_removed_on_drop() {
+        let first = cache_scratch();
+        let second = cache_scratch();
+        assert_ne!(first.0, second.0);
+        let gone = first.0.clone();
+        std::fs::write(first.join("file"), "x").unwrap();
+        drop(first);
+        assert!(!gone.exists());
+        assert!(second.exists());
     }
 
     #[cfg(all(not(target_arch = "wasm32"), not(target_os = "wasi")))]
@@ -1808,7 +1859,7 @@ mod tests {
     #[cfg(all(not(target_arch = "wasm32"), not(target_os = "wasi")))]
     #[test]
     fn empty_slicc_listing_is_cached_short_so_a_later_browser_is_seen_quickly() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = env_lock();
         let scratch = cache_scratch();
         let home = scratch.join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -1958,7 +2009,7 @@ mod tests {
     #[cfg(all(not(target_arch = "wasm32"), not(target_os = "wasi")))]
     #[test]
     fn stale_cached_endpoint_is_dropped_and_slicc_runs_once_more() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = env_lock();
         let scratch = cache_scratch();
         let home = scratch.join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -2014,7 +2065,7 @@ mod tests {
     #[cfg(all(not(target_arch = "wasm32"), not(target_os = "wasi")))]
     #[test]
     fn two_attached_calls_within_positive_ttl_spawn_slicc_once() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = env_lock();
         let scratch = cache_scratch();
         let home = scratch.join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -2067,21 +2118,13 @@ mod tests {
     #[cfg(all(not(target_arch = "wasm32"), not(target_os = "wasi")))]
     #[test]
     fn hanging_slicc_is_cached_negative_so_second_call_skips_timeout() {
-        let _guard = env_lock().lock().unwrap();
+        let _guard = env_lock();
         let scratch = cache_scratch();
         let home = scratch.join("home");
         std::fs::create_dir_all(&home).unwrap();
         let _env = EnvGuard::isolate(&home);
         let cache = scratch.join(CACHE_FILE);
-        let count = scratch.join("count");
-        let slicc = make_fake_slicc(
-            &scratch,
-            "slicc",
-            &format!(
-                "#!/bin/sh\nprintf . >> '{}' || true\n/bin/sleep 5\n",
-                count.display()
-            ),
-        );
+        let slicc = make_fake_slicc(&scratch, "slicc", "#!/bin/sh\nexec /bin/sleep 60\n");
         let timeout = Duration::from_millis(200);
         let started = std::time::Instant::now();
         let first = attached_with(Some(&slicc), Some(&cache), timeout, CLI_MAX_STDOUT, &mut |_| {
@@ -2090,24 +2133,25 @@ mod tests {
         .unwrap();
         let first_elapsed = started.elapsed();
         assert_eq!(first, None);
-        assert!(first_elapsed >= timeout);
-        assert!(first_elapsed < Duration::from_millis(800));
+        assert!(first_elapsed >= timeout, "returned before the deadline: {first_elapsed:?}");
+        assert!(first_elapsed < Duration::from_secs(30), "waited for the hanging slicc: {first_elapsed:?}");
         assert_eq!(
             read_browsers_cache(&cache, std::time::SystemTime::now()),
             BrowsersCache::Negative
         );
-        let started = std::time::Instant::now();
-        let second = attached_with(Some(&slicc), Some(&cache), timeout, CLI_MAX_STDOUT, &mut |_| {
+        let marked = std::time::SystemTime::now() - Duration::from_secs(1);
+        filetime_set(&cache, marked);
+        let before = std::fs::metadata(&cache).unwrap().modified().unwrap();
+        assert_eq!(read_browsers_cache(&cache, std::time::SystemTime::now()), BrowsersCache::Negative);
+        let second = attached_with(Some(&slicc), Some(&cache), FAKE_SLICC_TIMEOUT, CLI_MAX_STDOUT, &mut |_| {
             Err("unused\n".to_string())
         })
         .unwrap();
         assert_eq!(second, None);
-        assert!(
-            started.elapsed() < Duration::from_millis(100),
-            "negative cache still waited {:?}",
-            started.elapsed()
+        assert_eq!(
+            std::fs::metadata(&cache).unwrap().modified().unwrap(),
+            before,
+            "the second call ran slicc and rewrote the negative cache"
         );
-        assert_eq!(std::fs::read_to_string(&count).unwrap().len(), 1);
-        let _ = std::fs::remove_dir_all(&scratch);
     }
 }
