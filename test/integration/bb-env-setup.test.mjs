@@ -246,6 +246,9 @@ test('.bb-env-setup.sh is neither shipped in the package nor run by an npm scrip
     encoding: 'utf8',
     env: cleanEnv(),
   });
-  const shipped = JSON.parse(packed)[0].files.map((file) => file.path);
+  const parsed = JSON.parse(packed.slice(packed.search(/^[[{]/m)));
+  const [{ files }] = Array.isArray(parsed) ? parsed : Object.values(parsed).flat();
+  const shipped = files.map((file) => file.path);
+  assert.ok(shipped.includes('src/index.js'), shipped.join('\n'));
   assert.ok(!shipped.some((file) => file.includes('bb-env')), shipped.join('\n'));
 });
