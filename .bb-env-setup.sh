@@ -17,23 +17,38 @@ run() {
   return 1
 }
 
+source_for_clone() {
+  local here common candidate
+  here="$(pwd -P)"
+  common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
+  {
+    dirname "$common"
+    git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p'
+  } | while IFS= read -r candidate; do
+    candidate="$(cd "$candidate" 2>/dev/null && pwd -P)" || continue
+    [ "$candidate" != "$here" ] || continue
+    [ -f "$candidate/node_modules/.package-lock.json" ] || continue
+    cmp -s package-lock.json "$candidate/package-lock.json" || continue
+    [ "$(stat -f %d .)" = "$(stat -f %d "$candidate")" ] || continue
+    printf '%s\n' "$candidate"
+    break
+  done | grep .
+}
+
 can_clone() {
   [ "$(uname -s)" = Darwin ] || return 1
   [ ! -e node_modules ] && [ ! -L node_modules ] || return 1
-  common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
-  main="$(cd "$(dirname "$common")" 2>/dev/null && pwd -P)" || return 1
-  [ "$main" != "$(pwd -P)" ] || return 1
-  [ -d "$main/node_modules" ] || return 1
-  cmp -s package-lock.json "$main/package-lock.json" || return 1
-  [ "$(stat -f %d .)" = "$(stat -f %d "$main")" ] || return 1
-  mp="$(df -P . | awk 'NR==2 {print $NF}')"
-  mount | grep -q " on $mp (apfs" || return 1
+  mp="$(df -P . | awk 'NR==2 { for (i = 0; i < 5; i++) sub(/^[^ ]+ +/, ""); print }')"
+  [ -n "$mp" ] || return 1
+  mount | grep -qF " on $mp (apfs" || return 1
+  src="$(source_for_clone)" || return 1
 }
 
 if can_clone; then
-  if run cp -c -R "$main/node_modules" node_modules; then
+  if run cp -c -R "$src/node_modules" node_modules; then
+    log "cloned node_modules from $src"
     run npm install --prefer-offline --no-audit --no-fund ||
-      log 'kept the node_modules cloned from the main checkout; run npm install by hand'
+      log "kept the node_modules cloned from $src; run npm install by hand"
     git diff --quiet -- package-lock.json 2>/dev/null || git checkout -q -- package-lock.json
     exit 0
   fi
