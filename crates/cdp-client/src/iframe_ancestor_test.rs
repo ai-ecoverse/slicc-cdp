@@ -2611,7 +2611,7 @@ fn round2_creation_destroyed_in_its_own_probe_is_not_announced() {
 }
 
 #[test]
-fn round2_attachment_uses_metadata_current_at_its_probe_reply() {
+fn round2_attachment_keeps_current_inventory_but_not_its_title_after_a_failed_probe() {
     let mut cdp = pending(|call| {
         if call["method"] == "Target.attachToTarget" {
             return vec![round2_notice("Target.targetInfoChanged", &json!({"type":"page","targetId":"X","url":"https://ordinary.test/new","title":"current"})),
@@ -2621,7 +2621,12 @@ fn round2_attachment_uses_metadata_current_at_its_probe_reply() {
     });
     cdp.absorb(round2_notice("Target.attachedToTarget", &json!({"type":"page","targetId":"X","url":"about:blank","title":"stale"})));
     assert_eq!(cdp.events().len(), 2);
-    for event in cdp.events() { assert_eq!(event["params"]["targetInfo"]["title"], "current"); }
+    assert_eq!(cdp.targets["X"]["title"], "current");
+    for event in cdp.events() { assert_eq!(event["params"]["targetInfo"]["title"], "about:blank"); }
+    cdp.session_targets.insert("LIVE".into(), "X".into());
+    cdp.absorb(json!({"sessionId":"LIVE","method":"Page.frameNavigated","params":{"frame":{"id":"X","loaderId":"L2","url":"https://ordinary.test/new","securityOrigin":"https://ordinary.test"}}}));
+    assert!(!cdp.content_blocked("LIVE"));
+    assert_eq!(cdp.redact(&cdp.targets["X"].clone())["title"], "current");
 }
 
 #[test]

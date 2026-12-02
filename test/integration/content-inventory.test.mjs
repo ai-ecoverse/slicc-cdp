@@ -41,6 +41,7 @@ const events = new Set([
   'Network.responseReceived',
   'Network.responseReceivedExtraInfo',
   'Network.webSocketCreated',
+  'Network.webSocketFrameReceived',
   'Network.webSocketHandshakeResponseReceived',
   'Network.webSocketWillSendHandshakeRequest',
   'Page.documentOpened',
@@ -246,6 +247,15 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Runtime.evaluate',
       ],
       events: ['Target.attachedToTarget', 'Target.targetCreated', 'Target.targetInfoChanged'],
+    },
+    'seal_boundary_test.rs': {
+      sent: ['Page.enable', 'Page.getFrameTree', 'Page.getNavigationHistory', 'Page.reload'],
+      events: [
+        'Network.webSocketFrameReceived',
+        'Page.javascriptDialogOpening',
+        'Network.responseReceived',
+        'Fetch.requestPaused',
+      ],
     },
     'sealed_test.rs': {
       sent: [

@@ -53,6 +53,9 @@ impl Cdp {
                 else { self.document_versions.get(&(target.clone(), root.clone())).map(String::as_str) };
             Some((root, loader.filter(|loader| frame_text_known(loader))?.to_string()))
         });
+        if frame.get("parentId").is_none() && frame_text_known(&id) {
+            self.unchecked_documents.retain(|(owner, peer, old), doc| owner != &target || peer != session || old == &id || doc.frame.get("parentId").is_some());
+        }
         self.unchecked_documents.insert((target, session.to_string(), id), ObservedDocument { frame, epoch:self.frame_epoch, root });
     }
 
@@ -108,6 +111,15 @@ impl Cdp {
                     matched.entry(id.clone()).and_modify(|epoch| *epoch = (*epoch).max(observed.epoch)).or_insert(observed.epoch);
                 }
             }
+            let detached_confirmed: Vec<_> = self.unchecked_documents.iter().filter(|((owner, peer, id), observed)| {
+                owner == &target && self.session_target(peer).is_none() && self.observed_seal(owner, &observed.frame).is_some()
+                    && frames.get(id.as_str()).is_some_and(|fresh| document_matches(&self.guard, &observed.frame, fresh))
+                    && if observed.frame.get("parentId").is_some() { self.sealed_children.contains_key(id) } else {
+                        self.documents.get(owner).is_some_and(|doc| doc.frame_id == *id && doc.loader_id == observed.frame["loaderId"].as_str().unwrap_or("")
+                            && doc.unreachable_url == observed.frame["unreachableUrl"].as_str().unwrap_or("") && self.document_class_for(self.targets.get(owner).unwrap_or(&Value::Null), Some(doc)).sealed)
+                    }
+            }).map(|(key, _)| key.clone()).collect();
+            for key in detached_confirmed { self.unchecked_documents.remove(&key); }
             let guard = &self.guard;
             let sessions = &self.guard_sessions;
             let main = &tree["frameTree"]["frame"];
@@ -150,7 +162,7 @@ impl Cdp {
                 return Err(self.refusal());
             }
             let text = |key| fresh.get(key).and_then(Value::as_str).unwrap_or("");
-            verified &= !self.unverified_error(text("url"), text("unreachableUrl"));
+            verified &= !self.unverified_error(text("url"), text("unreachableUrl")) && self.observed_seal(&target, fresh).is_none();
         }
         if verified { self.unchecked_documents.retain(|(owner, _, _), _| owner != &target); }
         Ok(())

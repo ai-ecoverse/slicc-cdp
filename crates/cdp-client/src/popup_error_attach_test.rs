@@ -677,6 +677,9 @@ fn a_noopener_or_user_tab_error_page_is_attachable_like_an_own_tab_with_origin_o
         state.popup = own_info("https://example.test/away", "away");
         state.frame = PopupFrame::Frame(json!({"id":"T","loaderId":"L1","url":"https://example.test/away","securityOrigin":"https://example.test","mimeType":"text/html"}));
     }
+    let guard = cdp.guards["T"].clone();
+    let committed = json!({"id":"T","loaderId":"L1","url":"https://example.test/away","securityOrigin":"https://example.test"});
+    for peer in [&guard, &session] { cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":peer,"params":{"frame":committed}})); }
     let after = cdp.call("Page.getNavigationHistory", json!({}), Some(&session)).unwrap();
     assert!(!after.to_string().contains(MARKER), "{after}");
     assert!(!after.to_string().contains("sliccy"), "{after}");
@@ -1381,6 +1384,8 @@ fn a_stale_ordinary_proof_must_not_release_frame_name_or_history_title_on_a_late
         state.frame = PopupFrame::Frame(json!({"id":"T","loaderId":"L3","url":"https://example.test/away","securityOrigin":"https://example.test","mimeType":"text/html","name":""}));
         state.sessions.insert(live.clone(), "T".into());
     }
+    let committed = json!({"id":"T","loaderId":"L3","url":"https://example.test/away","securityOrigin":"https://example.test"});
+    for peer in [&guard, &live] { cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":peer,"params":{"frame":committed}})); }
     let after = cdp.call("Page.getNavigationHistory", json!({}), Some(&live)).unwrap();
     assert!(!after.to_string().contains(STALE_MARKER), "{after}");
     assert!(!after["entries"].to_string().contains(host) || after["entries"].as_array().unwrap().iter().all(|entry| {

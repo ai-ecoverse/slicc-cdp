@@ -108,7 +108,29 @@ struct ContextProof {
     default: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct DocumentStamp {
+    target: String,
+    lifetime: Option<u64>,
+    epoch: u64,
+    root: Option<(String, String)>,
+}
+
+#[derive(Clone, Debug)]
+struct QueuedPause {
+    value: Paused,
+    document: EventDocument,
+}
+
+type EventDocument = (Option<DocumentStamp>, u64);
+
+impl std::ops::Deref for QueuedPause {
+    type Target = Paused;
+    fn deref(&self) -> &Paused { &self.value }
+}
+
 struct Navigation {
+    document: Option<DocumentStamp>,
     params: Value,
     session: Option<String>,
     reply: Option<Value>,
@@ -146,6 +168,7 @@ struct OriginNotice {
 }
 
 struct PendingEvent {
+    document: Option<EventDocument>,
     event: Value,
     public_detach: Option<String>,
     origin: Option<OriginNotice>,
@@ -187,9 +210,9 @@ pub struct Cdp {
     dialog_epoch: u64,
     trace_cookies: Vec<Value>,
     guard: Protected,
-    paused: VecDeque<Paused>,
+    paused: VecDeque<QueuedPause>,
     deciders: BTreeMap<String, Decider>,
-    decided: BTreeMap<i64, (String, String)>,
+    decided: BTreeMap<i64, (String, String, Option<DocumentStamp>)>,
     fetch_errors: Vec<String>,
     blocked: BTreeSet<String>,
     crashed_sessions: BTreeSet<String>,
@@ -224,6 +247,7 @@ pub struct Cdp {
     private_timeouts: BTreeSet<i64>,
     probe_echo: bool,
     origin_probing: bool,
+    probe_revisions: BTreeMap<String, u64>,
     failed_origin_reads: BTreeSet<String>,
     sealed_children: BTreeMap<String, String>,
     delivering: usize,
@@ -246,7 +270,7 @@ pub struct Cdp {
     source_resources: BTreeMap<(String, String), String>,
     handed: BTreeSet<(String, String)>,
     answering: BTreeMap<i64, (String, String)>,
-    held: BTreeMap<String, Vec<Value>>,
+    held: BTreeMap<String, Vec<(Value, EventDocument)>>,
     streams: BTreeMap<String, (Option<String>, Option<DocumentState>)>,
     document_epochs: BTreeMap<String, u64>,
     unchecked_documents: BTreeMap<(String, String, String), document_order::ObservedDocument>,
@@ -272,6 +296,7 @@ pub struct Cdp {
     frame_epoch: u64,
     frame_versions: BTreeMap<String, u64>,
     frame_loaders: BTreeMap<String, String>,
+    committed_failed_urls: BTreeMap<String, String>,
     documents: BTreeMap<String, MainDocument>,
     unobserved: BTreeSet<String>,
     route_attested: bool,
@@ -472,6 +497,7 @@ impl Cdp {
             private_timeouts: BTreeSet::new(),
             probe_echo: false,
             origin_probing: false,
+            probe_revisions: BTreeMap::new(),
             failed_origin_reads: BTreeSet::new(),
             sealed_children: BTreeMap::new(),
             delivering: 0,
@@ -520,6 +546,7 @@ impl Cdp {
             frame_epoch: 0,
             frame_versions: BTreeMap::new(),
             frame_loaders: BTreeMap::new(),
+            committed_failed_urls: BTreeMap::new(),
             documents: BTreeMap::new(),
             unobserved: BTreeSet::new(),
             route_attested: false,
@@ -672,7 +699,7 @@ impl Cdp {
         match decider {
             Some(decider) => {
                 self.deciders.insert(session_id.to_string(), decider);
-                let queued: Vec<Paused> = self.paused.drain(..).collect();
+                let queued: Vec<_> = self.paused.drain(..).collect();
                 for paused in queued {
                     if paused.session_id == session_id {
                         self.decide_inline(paused);
@@ -1214,7 +1241,7 @@ impl Cdp {
     ) -> Result<(), String> {
         let mut own = BTreeMap::new();
         if let Some(tree) = result.get("frameTree") {
-            self.own_context_protected_frames(tree, &mut own);
+            self.own_context_protected_frames(tree, false, &mut own);
         }
         let root = result.pointer("/frameTree/frame");
         let root_protected = root.is_some_and(|frame| self.frame_node_protected(frame));
@@ -1371,6 +1398,7 @@ impl Cdp {
         } else { None };
         if let Some(target) = interception { self.confirm_interception_target(target)?; }
         let frame_epoch = self.frame_epoch;
+        let error_document = self.reply_document(session_id);
         #[cfg(test)]
         self.runtime_stage(method, "forward");
         let result = match self.raw_call_execution(&forwarded, sent, compile_session.as_deref().or(session_id), timeout, executed) {
@@ -1383,10 +1411,12 @@ impl Cdp {
                         "context_missing":text.contains("cannot find context") || text.contains("cannot find execution context"),
                         "context_destroyed":text.contains("context was destroyed"),"transport":transport_error(&message)}));
                 }
-                if executed && !message.starts_with("slicc: refused:") && !transport_error(&message) {
+                if message.starts_with(&format!("{forwarded}: ")) {
                     #[cfg(test)]
                     self.runtime_stage(method, "error-page-proof");
-                    self.verify_checks(&checks, false, true)?;
+                    self.verify_checks(&checks, true, true)?;
+                    if self.reply_document(session_id) != error_document { return Err(self.refusal()) }
+                    if checks.is_empty() && error_document.is_some() && !self.verify_error_root(session_id) { return Err(self.refusal()) }
                 }
                 return Err(message);
             }
@@ -1466,6 +1496,7 @@ impl Cdp {
         let checks = self.page_scope_admit_prepare(method, batch, &batch[0], session_id, BATCH_WAIT, false, true)?;
         if first.is_some_and(|first| !same_proof(first, &checks)) { return Err(self.refusal()) }
         if self.renderer_crashed(session_id, None) { return Err(RENDERER_CRASHED.to_string()) }
+        let document = self.reply_document(session_id);
         let deadline = Instant::now() + self.batch_wait;
         let mut ids = Vec::with_capacity(batch.len());
         let mut replies = Vec::with_capacity(batch.len());
@@ -1493,11 +1524,9 @@ impl Cdp {
             self.call_replies.remove(id);
         }
         if let Some(message) = failed {
-            let keep = message.starts_with("slicc: refused:")
-                || transport_error(&message)
-                || message.ends_with(" timed out\n");
-            if !keep {
-                self.verify_checks(&checks, false, true)?;
+            if message.starts_with(&format!("{method}: ")) {
+                if document.is_none() || self.reply_document(session_id) != document { return Err(self.refusal()) }
+                self.verify_checks(&checks, true, true)?;
             }
             return Err(message);
         }
@@ -1574,7 +1603,7 @@ impl Cdp {
         self.admit("Page.navigate", &params, session)?;
         self.remember_navigation(&params, session);
         let id = self.send("Page.navigate", params.clone(), session)?;
-        self.navigations.insert(id, Navigation { params, session: session.map(str::to_string), reply: None, detached: false });
+        self.navigations.insert(id, Navigation { document:self.reply_document(session), params, session: session.map(str::to_string), reply: None, detached: false });
         Ok(id)
     }
 
@@ -1592,9 +1621,9 @@ impl Cdp {
         navigation.reply.as_ref()?;
         let navigation = self.navigations.remove(&id).unwrap();
         let reply = navigation.reply.unwrap();
-        if let Some(error) = reply.get("error") {
-            let (message, _) = shield::redact_text(&self.guard, error.get("message").and_then(Value::as_str).unwrap_or("CDP error"));
-            return Some(Err(format!("Page.navigate: {message}\n")));
+        if reply.get("error").is_some() {
+            if navigation.document.is_none() || navigation.document != self.reply_document(navigation.session.as_deref()) { return Some(Err(self.refusal())) }
+            return Some(Err("Page.navigate: CDP error\n".into()));
         }
         Some(self.after("Page.navigate", &navigation.params, navigation.session.as_deref(), reply.get("result").cloned().unwrap_or(Value::Null)))
     }
@@ -1679,6 +1708,7 @@ impl Cdp {
         if debugger_domain(method) && (!holder_debugger || !matches!(debugger_lifetime(method), Some(DebuggerLifetime::Persistent | DebuggerLifetime::Cleanup | DebuggerLifetime::Control))) { return Err(PERSISTENT.into()); }
         if self.renderer_crashed(session_id, params.get("targetId").and_then(Value::as_str)) { return Err(RENDERER_CRASHED.to_string()) }
         if method == "Page.handleJavaScriptDialog" {
+            if session_id.is_some_and(|s| self.sealed_session(s)) && !self.sealed_method_allowed(method, params) { return Err(self.refusal()) }
             if params.get("accept").and_then(Value::as_bool).is_none()
                 || params.get("promptText").is_some_and(|text| !text.is_string())
                 || !params.as_object().is_some_and(|object| object.keys().all(|key| matches!(key.as_str(), "accept" | "promptText"))) {
@@ -1699,10 +1729,10 @@ impl Cdp {
             }
             if let Some(target) = self.session_target(session) {
                 if self.failed_origin_reads.contains(&target) && !self.guard.sealed_allowed(method) { self.retry_origin_read(&target, refresh_left); }
-                if !self.refresh(&target, refresh_left)? { return Err(self.refusal()) }
+                if !self.refresh(&target, refresh_left)? && !(self.sealed_session(session) && self.sealed_method_allowed(method, params)) { return Err(self.refusal()) }
             }
             if self.sealed_session(session) {
-                if !self.sealed_method_allowed(method) { return Err(self.refusal()) }
+                if !self.sealed_method_allowed(method, params) { return Err(self.refusal()) }
             } else if !recovery(method, params) && self.session_target(session).and_then(|target| self.documents.get(&target)).is_some_and(|doc| self.sealed(doc)) {
                 return Err(self.refusal());
             }
@@ -2358,7 +2388,7 @@ impl Cdp {
         session_id: Option<&str>,
         mut result: Value,
     ) -> Result<Value, String> {
-        if self.content_refused(method, params, session_id.unwrap_or("")) || !self.sealed_method_allowed(method) && session_id.is_some_and(|s| self.sealed_session(s)) {
+        if self.content_refused(method, params, session_id.unwrap_or("")) || !self.sealed_method_allowed(method, params) && session_id.is_some_and(|s| self.sealed_session(s)) {
             return Err(self.refusal());
         }
         if shield::reply_storage_key_refused(&self.guard, method, &result) {
@@ -2589,17 +2619,25 @@ impl Cdp {
         }
         let history_flags = if method == "Page.getNavigationHistory" {
             let flags = self.history_protected_flags(&result);
+            let target = session_id.and_then(|s| self.session_target(s));
+            let origins = self.history_origins(target.as_deref(), &result)?;
             self.strip_protected_history_carriers(&mut result, &flags);
-            Some(flags)
+            Some((flags, origins))
         } else {
             None
         };
         let target = session_id.and_then(|session| self.session_target(session));
         self.scrub_failed_load_carriers(&mut result, target.as_deref());
         shield::redact_strings(&self.guard, &mut result);
-        if let Some(flags) = history_flags.as_deref() {
-            Self::clear_protected_history_non_urls(&mut result, flags);
-            self.project_sealed_history(target.as_deref(), &mut result);
+        if let Some((flags, origins)) = history_flags {
+            Self::clear_protected_history_non_urls(&mut result, &flags);
+            for (entry, origin) in result["entries"].as_array_mut().ok_or_else(|| self.unverified())?.iter_mut().zip(origins) {
+                if let Some(origin) = origin {
+                    if entry.get("userTypedURL").is_some() { entry["userTypedURL"] = json!(origin); }
+                    entry["url"] = json!(origin);
+                    entry["title"] = json!("");
+                }
+            }
         }
         Ok(result)
     }
@@ -3133,7 +3171,7 @@ impl Cdp {
             let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
             self.latch_kept_target_url(target_id, url);
             if self.documents.get(target_id).is_some_and(|doc| doc.probed) {
-                self.documents.remove(target_id);
+                self.probe_revisions.insert(target_id.to_string(), 0);
             } else if !self.refresh(target_id, OPTIONAL_STEP)? {
                 return Ok(true);
             }
@@ -3797,7 +3835,7 @@ impl Cdp {
                 self.protected_targets.insert(target.clone());
             }
         }
-        let queued: Vec<Paused> = self.paused.drain(..).collect();
+        let queued: Vec<_> = self.paused.drain(..).collect();
         for paused in queued {
             if paused.session_id == session_id {
                 self.answer_protected(&paused);
@@ -3821,6 +3859,38 @@ impl Cdp {
             json!({ "sessionId": session_id }),
             None,
         );
+    }
+
+    fn root_identity(&self, target: &str) -> Option<(String, String)> {
+        self.documents.get(target).map(|doc| (doc.frame_id.clone(), doc.loader_id.clone()))
+    }
+
+    fn document_stamp(&self, session: &str) -> Option<DocumentStamp> {
+        let target = self.session_target(session)?;
+        Some(DocumentStamp { lifetime:self.targets.lifetime(&target), epoch:self.document_epochs.get(&target).copied().unwrap_or(0), root:self.root_identity(&target), target })
+    }
+
+    fn event_document(&self, session: &str) -> EventDocument {
+        let stamp = self.document_stamp(session);
+        let epoch = if stamp.is_none() { self.frame_epoch } else { 0 };
+        (stamp, epoch)
+    }
+
+    fn reply_document(&self, session: Option<&str>) -> Option<DocumentStamp> {
+        let session = session?;
+        if self.content_blocked(session) || self.sealed_event_session(session) { return None }
+        self.document_stamp(session).filter(|stamp| !self.unchecked_document(&stamp.target) && !self.is_protected_target(&stamp.target)
+            && self.documents.get(&stamp.target).is_some_and(|doc| !doc.navigating && !doc.probed))
+    }
+
+    fn verify_error_root(&mut self, session: Option<&str>) -> bool {
+        let Some(before) = self.reply_document(session) else { return false };
+        let Some(guard) = self.guards.get(&before.target).cloned() else { return false };
+        let Ok(tree) = self.raw_call("Page.getFrameTree", json!({}), Some(&guard), DOCUMENT_CHECK) else { return false };
+        let frame = &tree["frameTree"]["frame"];
+        self.reply_document(session).as_ref() == Some(&before) && !self.tree_node_refused(&tree["frameTree"], false)
+            && self.documents.get(&before.target).is_some_and(|doc| frame["id"] == doc.frame_id && frame["loaderId"] == doc.loader_id
+                && frame["url"] == doc.url && frame["securityOrigin"] == doc.origin && frame["unreachableUrl"].as_str().unwrap_or("") == doc.unreachable_url)
     }
 
     fn session_target(&self, session_id: &str) -> Option<String> {
@@ -3873,6 +3943,7 @@ impl Cdp {
                 || self.page_scope_origin(frame).is_some_and(|origin| self.guard.url(origin))
         };
         doc.previous = protected;
+        self.probe_revisions.remove(&target);
         self.documents.insert(target.clone(), doc);
         if prior && !protected && !error && self.guard.inheriting(&url) {
             self.close_kept.insert(target.clone());
@@ -4081,7 +4152,7 @@ impl Cdp {
         let data = self.guard.data_document(text("url"));
         let opaque = self.guard.opaque_document(text("url"), root) || allowed_error || data;
         let unplaceable = text("securityOrigin").is_empty() || root && text("securityOrigin") == "null" || text("securityOrigin") == "://" && !opaque;
-        let protected = !root && (self.frame_node_protected(frame) || !allowed_error && (self.guard.url(text("url")) || self.guard.url(text("securityOrigin"))));
+        let protected = !root && (self.frame_in_tree_protected(frame, true) || !allowed_error && (self.guard.url(text("url")) || self.guard.url(text("securityOrigin"))));
         if content && (needs_document && (text("loaderId") == "null" || text("loaderId").is_empty() && !initial_blank || unplaceable)
             || protected
             || self.unverified_error(text("url"), text("unreachableUrl"))) {
@@ -4116,7 +4187,12 @@ impl Cdp {
         })
     }
 
+    fn stale_probe(&self, target: &str) -> bool {
+        self.documents.get(target).is_some_and(|doc| doc.probed) && self.probe_revisions.get(target).is_some_and(|revision| *revision != self.targets.revision(target))
+    }
+
     fn probe_candidate(&self, info: &Value) -> bool {
+        if info["targetId"].as_str().is_some_and(|t| self.stale_probe(t) && !self.guards.contains_key(t) && !self.abandoned.contains(t)) { return true }
         let text = |key: &str| info.get(key).and_then(Value::as_str).unwrap_or("");
         let target = text("targetId");
         !target.is_empty() && text("type") == "page" && (self.targets.verdicts(info, &self.guard).protected
@@ -4133,6 +4209,8 @@ impl Cdp {
         }
         let epoch = self.frame_epoch;
         let lifetime = self.targets.lifetime(&target);
+        let revision = self.targets.revision(&target);
+        let revalidate = self.stale_probe(&target);
         self.probing.insert(target.clone());
         self.guarding.insert(target.clone());
         let attached = self.raw_call("Target.attachToTarget", json!({ "targetId": target, "flatten": true }), None, OPTIONAL_STEP);
@@ -4145,17 +4223,28 @@ impl Cdp {
         let frame = self.raw_call("Page.getFrameTree", json!({}), Some(&session), OPTIONAL_STEP).ok()
             .and_then(|tree| tree.pointer("/frameTree/frame").cloned())
             .filter(|frame| frame_text_known(&text(frame, "id")) && frame.get("parentId").is_none()
-                && self.guard.error_document(&text(frame, "url"), &text(frame, "securityOrigin")));
-        let sealed = frame.as_ref().is_some_and(|f| self.guard.url(&text(f, "unreachableUrl")) || self.guard.url(&url));
-        let history = if frame.is_some() && !sealed { self.raw_call("Page.getNavigationHistory", json!({}), Some(&session), OPTIONAL_STEP).ok() } else { None };
+                && (self.guard.error_document(&text(frame, "url"), &text(frame, "securityOrigin")) || revalidate && frame["url"].as_str() == Some(&url)
+                    && frame["securityOrigin"].as_str().is_some_and(|s| Self::reported_probe_origin(s) || s == "://")
+                    && frame.get("unreachableUrl").is_none_or(|v| v == "") && {
+                        let class = self.root_frame_class(info, frame);
+                        !class.protected && !class.sealed && !self.guard.error_page_url(&url)
+                    }));
+        let ordinary_root = frame.as_ref().is_some_and(|f| !self.guard.error_page_url(&text(f, "url")));
+        let sealed = frame.as_ref().is_some_and(|f| self.root_frame_class(info, f).sealed);
+        let history = if frame.is_some() && !ordinary_root && !sealed { self.raw_call("Page.getNavigationHistory", json!({}), Some(&session), OPTIONAL_STEP).ok() } else { None };
         let _ = self.raw_call("Target.detachFromTarget", json!({ "sessionId": session }), None, OPTIONAL_STEP);
         self.probing.remove(&target);
         self.connected()?;
         let Some(frame) = frame else { return Ok(()) };
         let unreachable_url = text(&frame, "unreachableUrl");
-        if self.documents.contains_key(&target) || self.frame_epoch != epoch || self.targets.lifetime(&target) != lifetime
-            || self.targets.get(&target).is_none_or(|current| current["url"] != info["url"])
-            || !sealed && !(self.reported_unreachable(&unreachable_url, &url) || self.guard.error_page_url(&url))
+        if self.documents.contains_key(&target) && !(revalidate && self.stale_probe(&target)) || self.frame_epoch != epoch
+            || self.targets.lifetime(&target) != lifetime || self.targets.revision(&target) != revision { return Ok(()) }
+        if ordinary_root {
+            self.documents.remove(&target);
+            self.probe_revisions.remove(&target);
+            return Ok(());
+        }
+        if !sealed && !(self.reported_unreachable(&unreachable_url, &url) || self.guard.error_page_url(&url))
             || !sealed && history.as_ref().is_none_or(|history| !self.ordinary_history(history, &unreachable_url)) { return Ok(()) }
         if sealed { self.release_target_latch(&target); }
         let frame_id = text(&frame, "id");
@@ -4169,6 +4258,7 @@ impl Cdp {
         } else {
             (String::new(), String::new())
         };
+        self.probe_revisions.insert(target.clone(), revision);
         self.documents.insert(target, MainDocument {
             frame_id, loader_id, proof_frame_id, proof_loader_id, url: text(&frame, "url"), origin: text(&frame, "securityOrigin"), unreachable_url,
             navigating: false, navigation_url: String::new(), previous: false, probed: true,
@@ -4197,7 +4287,7 @@ impl Cdp {
     fn probe_origin(&mut self, info: &Value) {
         let target = info["targetId"].as_str().unwrap_or("");
         let url = info["url"].as_str().unwrap_or("");
-        if self.guard.inheriting(url) || self.probed_roots.contains_key(target) || info["type"] == "iframe" && (self.guard.error_page_url(url) || self.own_frame_ids(target).any(|id| self.sealed_children.contains_key(id))) {
+        if self.guard.inheriting(url) || self.failed_origin_reads.contains(target) || self.probed_roots.contains_key(target) || info["type"] == "iframe" && (self.guard.error_page_url(url) || self.own_frame_ids(target).any(|id| self.sealed_children.contains_key(id))) {
             self.read_probe_root(info);
         }
     }
@@ -4244,6 +4334,7 @@ impl Cdp {
             return None;
         }
         let epoch = self.frame_epoch;
+        let root = self.root_identity(&target);
         self.origin_probing = true;
         self.probing.insert(target.clone());
         let lifetime = self.targets.lifetime(&target);
@@ -4275,7 +4366,7 @@ impl Cdp {
             let released = detached || kept && self.notice_sessions.get(&target) != Some(session);
             let live = !released && self.probing.contains(&target) && !self.blocked.contains(session);
             if let Ok(mut tree) = tree {
-                if let Some(frame) = tree.pointer_mut("/frameTree/frame").filter(|_| live && self.frame_epoch == epoch) {
+                if let Some(frame) = tree.pointer_mut("/frameTree/frame").filter(|f| live && self.main_frame_current(f, epoch) && lifetime == self.targets.lifetime(&target) && self.root_identity(&target) == root) {
                     self.observe_probed_root(&target, frame);
                     observed = Some(frame.take());
                 }
@@ -4291,8 +4382,8 @@ impl Cdp {
             self.pending_events.retain(|p| !(p.session_event("Target.detachedFromTarget", session)
                 || p.target() == Some(&target) && p.session_event("Target.attachedToTarget", session)));
         }
-        if lifetime.is_some() && lifetime == self.targets.lifetime(&target) && self.frame_epoch == epoch {
-            self.note_origin_read(&target, observed.as_ref());
+        if lifetime.is_some() && lifetime == self.targets.lifetime(&target) && self.root_identity(&target) == root {
+            self.note_origin_read(&target, self.guard.inheriting(&url), observed.as_ref());
         }
         self.probing.remove(&target);
         self.origin_probing = false;
@@ -4333,7 +4424,8 @@ impl Cdp {
             self.closed = Some(NOTICE_OVERFLOW.into());
             self.ws.shutdown();
         } else if self.closed.is_none() {
-            self.pending_events.push_back(PendingEvent { event, origin, public_detach });
+            let document = event["sessionId"].as_str().map(|s| self.event_document(s));
+            self.pending_events.push_back(PendingEvent { document, event, origin, public_detach });
         }
     }
 
@@ -4357,7 +4449,9 @@ impl Cdp {
                 }
             } else {
                 let pending = self.pending_events.pop_front().unwrap();
-                self.deliver_probe_echo(pending.event, pending.public_detach.is_some());
+                if pending.document.is_none() || pending.document == pending.event["sessionId"].as_str().map(|s| self.event_document(s)) {
+                    self.deliver_probe_echo(pending.event, pending.public_detach.is_some());
+                }
             }
         }
     }
@@ -4437,26 +4531,31 @@ impl Cdp {
             Err(_) => return Ok(true),
         };
         self.verify_page_scope(Some(session))?;
-        Ok(tree.get("frameTree").is_none_or(|node| self.tree_node_refused(node)))
+        Ok(tree.get("frameTree").is_none_or(|node| self.tree_node_refused(node, false)))
     }
 
-    fn tree_node_refused(&self, node: &Value) -> bool {
+    fn tree_node_refused(&self, node: &Value, child: bool) -> bool {
         let frame = node.get("frame").unwrap_or(&Value::Null);
         let unknown = ["id", "url", "securityOrigin"].iter().any(|key| {
             let text = if *key == "securityOrigin" { self.page_scope_origin(frame).or_else(|| frame.get(*key).and_then(Value::as_str)) } else { frame.get(*key).and_then(Value::as_str) };
             text.is_none_or(|text| !frame_text_known(text) && !(*key == "securityOrigin" && (text == "null" || text == "://" && self.guard.data_document(frame["url"].as_str().unwrap_or("")))))
         });
-        unknown || self.frame_node_protected(frame)
-            || node.get("childFrames").is_some_and(|children| children.as_array().is_none_or(|children| children.iter().any(|child| self.tree_node_refused(child))))
+        unknown || self.frame_in_tree_protected(frame, child)
+            || node.get("childFrames").is_some_and(|children| children.as_array().is_none_or(|children| children.iter().any(|child| self.tree_node_refused(child, true))))
     }
 
     pub(super) fn frame_node_protected(&self, frame: &Value) -> bool {
+        self.frame_in_tree_protected(frame, false)
+    }
+
+    fn frame_in_tree_protected(&self, frame: &Value, nested: bool) -> bool {
+        let child = nested || frame.get("parentId").is_some();
         Self::frame_carrier_protected(&self.guard, frame)
-            || frame.get("parentId").is_some() && self.sealed_frame(frame, true).is_some()
+            || child && self.sealed_frame(frame, true).is_some()
             || frame["id"].as_str().is_some_and(|id| self.protected_targets.contains(id) || self.frames.get(id).is_some_and(|known| known.iter().take(2).any(|value| self.guard.url(value))))
             || self.observed_frame_root(frame).is_some() || self.own_context_protected(frame)
             || self.page_scope_origin(frame).is_some_and(|origin| self.guard.url(origin))
-            || frame.get("parentId").is_some() && self.unverified_error(frame.get("url").and_then(Value::as_str).unwrap_or(""), frame.get("unreachableUrl").and_then(Value::as_str).unwrap_or(""))
+            || child && self.unverified_error(frame.get("url").and_then(Value::as_str).unwrap_or(""), frame.get("unreachableUrl").and_then(Value::as_str).unwrap_or(""))
     }
 
     fn record_frame_loader(&mut self, frame: &Value) {
@@ -4495,13 +4594,13 @@ impl Cdp {
         self.context_proofs.values().any(|proof| proof.default && proof.frame == id && proof.loader.as_deref() == Some(loader) && self.guard.url(&proof.origin))
     }
 
-    fn own_context_protected_frames(&mut self, node: &Value, own: &mut BTreeMap<String, String>) {
+    fn own_context_protected_frames(&mut self, node: &Value, child: bool, own: &mut BTreeMap<String, String>) {
         if let Some(frame) = node.get("frame") { self.bind_probe_loader(frame); }
-        if let Some(frame) = node.get("frame").filter(|frame| self.frame_node_protected(frame)) {
+        if let Some(frame) = node.get("frame").filter(|frame| self.frame_in_tree_protected(frame, child)) {
             if let Some(id) = frame.get("id").and_then(Value::as_str) { own.insert(id.to_string(), self.sealed_frame(frame, true).and_then(|class| class.class.origin).unwrap_or_else(|| self.frame_evidence_origin(frame))); }
         }
         for child in node.get("childFrames").and_then(Value::as_array).into_iter().flatten() {
-            self.own_context_protected_frames(child, own);
+            self.own_context_protected_frames(child, true, own);
         }
     }
 
@@ -4582,11 +4681,23 @@ impl Cdp {
         frame.get("id").and_then(Value::as_str).is_some_and(|id| self.frame_versions.get(id).is_none_or(|version| *version <= epoch))
     }
 
+    fn tree_identities_current(&self, tree: &Value, epoch: u64) -> bool {
+        if epoch == self.frame_epoch { return true }
+        let mut nodes = vec![&tree["frameTree"]];
+        while let Some(node) = nodes.pop() {
+            let frame = &node["frame"];
+            if let Some(id) = frame["id"].as_str().filter(|id| self.frame_versions.get(*id).is_some_and(|v| *v > epoch)) {
+                if self.frame_loaders.get(id).is_some_and(|loader| frame["loaderId"].as_str() != Some(loader))
+                    || frame["unreachableUrl"].as_str().unwrap_or("") != self.committed_failed_urls.get(id).map_or("", String::as_str) { return false }
+            }
+            nodes.extend(node["childFrames"].as_array().into_iter().flatten());
+        }
+        true
+    }
+
     fn tree_matches_updates(&self, tree: &Value, epoch: u64) -> bool {
         let mut frames = BTreeMap::new();
-        if let Some(node) = tree.get("frameTree") {
-            Self::collect_frames(node, &mut frames);
-        }
+        if let Some(node) = tree.get("frameTree") { Self::collect_frames(node, &mut frames); }
         let updates = self.frame_versions.iter().filter(|(_, version)| **version > epoch).collect::<Vec<_>>();
         !updates.is_empty() && updates.iter().all(|(id, _)| self.frames.get(*id).is_some_and(|known| {
             frames.get(*id).is_some_and(|fresh| known.get(..2) == fresh.get(..2)
@@ -4862,7 +4973,8 @@ impl Cdp {
                 let id = params.pointer("/frame/id").and_then(Value::as_str).unwrap_or("").to_string();
                 let loader = params.pointer("/frame/loaderId").and_then(Value::as_str).unwrap_or("").to_string();
                 let key = (target.clone(), id);
-                if loader.is_empty() || self.document_versions.get(&key) != Some(&loader) {
+                if loader.is_empty() || self.document_versions.get(&key) != Some(&loader)
+                    || self.committed_failed_urls.get(&key.1).map_or("", String::as_str) != params["frame"]["unreachableUrl"].as_str().unwrap_or("") {
                     if !loader.is_empty() { self.document_versions.insert(key, loader); }
                     *self.document_epochs.entry(target).or_default() += 1;
                 }
@@ -4969,6 +5081,7 @@ impl Cdp {
             "Page.frameAttached" | "Page.frameDetached" => {
                 if let Some(id) = params.get("frameId").and_then(Value::as_str) {
                     self.frames.remove(id);
+                    self.committed_failed_urls.remove(id);
                     self.sealed_children.remove(id);
                     self.frame_loaders.remove(id);
                     self.note_parent(id, params["parentFrameId"].as_str().filter(|_| method == "Page.frameAttached").unwrap_or(""));
@@ -5004,6 +5117,8 @@ impl Cdp {
                     self.record_tree_frame(id, &url, &origin);
                     self.note_parent(id, frame.get("parentId").and_then(Value::as_str).unwrap_or(""));
                     let unreachable = frame.get("unreachableUrl").and_then(Value::as_str).unwrap_or("");
+                    if unreachable.is_empty() { self.committed_failed_urls.remove(id); }
+                    else { self.committed_failed_urls.insert(id.to_string(), unreachable.to_string()); }
                     let child = frame.get("parentId").is_some() || self.session_target(&session).and_then(|t| self.targets.get(&t)).is_some_and(|info| info["type"] == "iframe");
                     self.note_child_seal(id, &frame, child);
                     let error = self.guard.error_document(&url, &origin);
@@ -5192,6 +5307,7 @@ impl Cdp {
                         }
                     }
                     self.targets.remove(target);
+                    self.probe_revisions.remove(target);
                     self.failed_origin_reads.remove(target);
                     self.sealed_children.remove(target);
                     self.kept_url_latch.remove(target);
@@ -5718,11 +5834,14 @@ impl Cdp {
     }
 
     fn deliver_event(&mut self, mut value: Value) {
+        let ordinary_destroy = value["method"] == "Runtime.executionContextDestroyed" && self.mixed_control("Runtime.executionContextDestroyed", value["sessionId"].as_str().unwrap_or(""), &value["params"]);
         self.watch(&mut value);
-        self.publish_event(value);
+        self.publish_observed_event(value, ordinary_destroy);
     }
 
-    fn publish_event(&mut self, mut value: Value) {
+    fn publish_event(&mut self, value: Value) { self.publish_observed_event(value, false); }
+
+    fn publish_observed_event(&mut self, mut value: Value, ordinary_destroy: bool) {
         if self.closed.as_deref() == Some(NOTICE_OVERFLOW) { return }
         let method = value.get("method").and_then(Value::as_str).unwrap_or("");
         if value.pointer("/params/targetInfo").is_some_and(Value::is_object)
@@ -5755,7 +5874,7 @@ impl Cdp {
             }
             return;
         }
-        if self.guard.sealed_event(method) && self.sealed_event_session(session) { return }
+        if self.sealed_event_session(session) && self.guard.sealed_event(method) && !ordinary_destroy && !self.mixed_control(method, session, &value["params"]) { return }
         if value.get("method").and_then(Value::as_str).is_some_and(page_scope::content_event) {
             let session = value.get("sessionId").and_then(Value::as_str);
             if session.is_some_and(|session| self.guard_sessions.contains(session)) { return }
@@ -5763,7 +5882,7 @@ impl Cdp {
             self.checking_page_events = true;
             let verified = self.verify_page_scope(session).is_ok();
             self.checking_page_events = false;
-            if !verified { return }
+            if !verified || self.sealed_event_session(session.unwrap_or("")) { return }
         }
         let key = (value.get("sessionId").and_then(Value::as_str).unwrap_or("").to_string(), value.pointer("/params/requestId").and_then(Value::as_str).unwrap_or("").to_string());
         let terminal = self.terminal_network.contains(&key);
@@ -5772,7 +5891,7 @@ impl Cdp {
         let guarded = self.blocked.contains(&key.0) || Self::params_carrier_protected(&self.guard, &value["params"]) || self.hidden(&value) || self.redirects.contains(&key.1);
         let sealed_urls = (method.starts_with("Page.") || method.starts_with("Network.")) && self.sealed_event_session(session);
         if guarded && self.visible_redirect(&mut value) {
-            if sealed_urls { self.sealed_urls(&mut value["params"]); }
+            if sealed_urls && !self.project_sealed_event(&mut value) { return }
             let hop = value.get("method").and_then(Value::as_str) == Some("Network.requestWillBeSent");
             self.events.push(value.clone());
             if hop { self.fail_seen_network(&value); }
@@ -5809,7 +5928,7 @@ impl Cdp {
         self.scrub_failed_load_carriers(&mut value, event_target.as_deref());
         shield::redact_strings(&self.guard, &mut value);
         if let Some(url) = echoed_url { value["params"]["request"]["url"] = url; }
-        if sealed_urls { self.sealed_urls(&mut value["params"]); }
+        if sealed_urls && !self.project_sealed_event(&mut value) { return }
         if self.hidden(&value) {
             self.fail_seen_network(&value);
             return;
@@ -5839,7 +5958,8 @@ impl Cdp {
         if extra {
             if let Some(id) = id.clone() {
                 if self.requests.get(&id) != Some(&false) {
-                    self.held.entry(id).or_default().push(value);
+                    let document = self.event_document(value["sessionId"].as_str().unwrap_or(""));
+                    self.held.entry(id).or_default().push((value, document));
                     return;
                 }
             }
@@ -5861,7 +5981,9 @@ impl Cdp {
         if let Some(id) = id {
             if self.requests.get(&id) == Some(&false) {
                 if let Some(held) = self.held.remove(&id) {
-                    for event in held { self.deliver(event); }
+                    for (event, document) in held {
+                        if document == self.event_document(event["sessionId"].as_str().unwrap_or("")) { self.deliver(event); }
+                    }
                 }
             }
         }
@@ -5989,17 +6111,25 @@ impl Cdp {
         pinned: bool,
     ) -> Result<Value, String> {
         let epoch = self.frame_epoch;
-        let answer = self.exchange_reply(method, params, session_id, timeout, pinned);
-        if method == "Page.getFrameTree" && self.frame_epoch == epoch {
-            if let Some(target) = session_id.and_then(|s| self.session_target(s).filter(|t| self.guards.get(t).or_else(|| self.page_scope_sessions.get(t)).is_some_and(|guard| guard == s))) {
-                self.note_origin_read(&target, answer.as_ref().ok().and_then(|tree| tree.pointer("/frameTree/frame")));
+        let read = session_id.filter(|_| method == "Page.getFrameTree").and_then(|s| self.session_target(s).filter(|t| self.guards.get(t).or_else(|| self.page_scope_sessions.get(t)).is_some_and(|guard| guard == s)))
+            .map(|t| (self.targets.lifetime(&t), self.root_identity(&t), self.inheriting_root(&t), t));
+        let answer = self.exchange_reply(method, params, session_id, timeout, pinned).and_then(|result| {
+            if method == "Page.getFrameTree" {
+                if session_id.is_some_and(|s| self.guard_sessions.contains(s)) { self.verify_document_order(&result, session_id)?; }
+                if !self.tree_identities_current(&result, epoch) { return Err(self.refusal()) }
+                if let Some(target) = session_id.and_then(|s| self.session_target(s)) {
+                    let frame = &result["frameTree"]["frame"];
+                    if !self.root_read_consistent(&target, frame) || self.failed_origin_reads.contains(&target) && !self.usable_origin_root(&target, frame) { return Err(self.refusal()) }
+                }
+            }
+            Ok(result)
+        });
+        if let Some((lifetime, root, inherited, target)) = read {
+            if lifetime == self.targets.lifetime(&target) && root == self.root_identity(&target) && session_id.and_then(|s| self.session_target(s)).as_deref() == Some(&target) {
+                self.note_origin_read(&target, inherited, answer.as_ref().ok().and_then(|tree| tree.pointer("/frameTree/frame")));
             }
         }
-        let result = answer?;
-        if method == "Page.getFrameTree" && session_id.is_some_and(|session| self.guard_sessions.contains(session)) {
-            let _ = self.verify_document_order(&result, session_id);
-        }
-        Ok(result)
+        answer
     }
 
     fn exchange_reply(&mut self, method: &str, params: Value, session_id: Option<&str>, timeout: Duration, pinned: bool) -> Result<Value, String> {
@@ -6015,6 +6145,7 @@ impl Cdp {
 
     fn raw_reply(&mut self, method: &str, id: i64, session_id: Option<&str>, timeout: Duration, pinned: bool) -> Result<Value, String> {
         let deadline = Instant::now() + timeout;
+        let document = self.reply_document(session_id);
         let was_blocked = session_id.is_some_and(|session| self.blocked.contains(session));
         loop {
             if self.renderer_crashed(session_id, None) { return Err(RENDERER_CRASHED.to_string()) }
@@ -6033,11 +6164,17 @@ impl Cdp {
                 if session_id.zip(value["sessionId"].as_str()).is_some_and(|(expected, actual)| expected != actual) { return Err(self.unverified()) }
                 self.detach_reply(id, &value);
                 if let Some(error) = value.get("error") {
-                    if pinned && session_id.is_some_and(|session| self.blocked.contains(session)) { return Err(self.refusal()) }
                     let text = error
                         .get("message")
                         .and_then(|item| item.as_str())
                         .unwrap_or("CDP error");
+                    if method == "Target.getTargetInfo" && text.starts_with("slicc: refused:") { return Err(format!("{method}: {}", self.refusal())) }
+                    if error["code"] == -32601 || text == format!("'{method}' wasn't found") || text == format!("{method} wasn't found") {
+                        return Err(format!("{method}: '{method}' wasn't found\n"));
+                    }
+                    if document.is_none() || document != self.reply_document(session_id) {
+                        return Err(if session_id.is_some_and(|s| self.sealed_event_session(s) || self.blocked.contains(s)) { self.refusal() } else { format!("{method}: CDP error\n") });
+                    }
                     let (text, _) = shield::redact_text(&self.guard, text);
                     return Err(format!("{method}: {text}\n"));
                 }
@@ -6144,15 +6281,15 @@ impl Cdp {
                 .paused
                 .iter()
                 .position(|paused| session_id.is_none_or(|id| paused.session_id == id));
-            if session_id.is_some_and(|session| self.content_blocked(session)) { return Err(self.refusal()) }
             if let Some(index) = found {
-                let placed = !self.content_blocked(&self.paused[index].session_id);
+                let placed = self.pause_current(&self.paused[index]);
                 if let Some(paused) = self.paused.remove(index) {
-                    if placed { return Ok(Some(paused)) }
+                    if placed { return Ok(Some(paused.value)) }
                     self.continue_plain(&paused.session_id, &paused.request_id);
                 }
                 continue;
             }
+            if session_id.is_some_and(|session| self.content_blocked(session)) { return Err(self.refusal()) }
             if Instant::now() >= deadline || !self.pump(deadline)? {
                 return Ok(None);
             }
@@ -6223,7 +6360,9 @@ impl Cdp {
                     self.protected_targets.insert(target.clone());
                 }
             }
-            self.unchecked_documents.retain(|(_, owner, _), _| owner != session);
+            let retired = self.unchecked_documents.iter().filter(|((target, peer, _), observed)| peer == session && self.observed_seal(target, &observed.frame).is_none())
+                .map(|(key, _)| key.clone()).collect::<Vec<_>>();
+            for key in retired { self.unchecked_documents.remove(&key); }
         }
         let guards: Vec<String> = self.guards.iter().filter(|(_, guard)| guard.as_str() == session).map(|(target, _)| target.clone()).collect();
         self.session_targets.remove(session);
@@ -6258,7 +6397,7 @@ impl Cdp {
         self.paused_documents.retain(|(owner, _)| owner != session);
         self.handed.retain(|(owner, _)| owner != session);
         self.answering.retain(|_, (owner, _)| owner != session);
-        self.decided.retain(|_, (owner, _)| owner != session);
+        self.decided.retain(|_, (owner, _, _)| owner != session);
         self.held.remove(session);
         self.navigated_blanks.retain(|_, (owner, _, _)| owner != session);
         self.seen_network.retain(|(owner, _), _| owner != session);
@@ -6299,14 +6438,15 @@ impl Cdp {
                     self.settle(&session, &request);
                 }
             }
-            if let Some((session, request)) = self.decided.remove(&id) {
+            if let Some((session, request, document)) = self.decided.remove(&id) {
                 if let Some(error) = value.get("error") {
                     let text = error
                         .get("message")
                         .and_then(|item| item.as_str())
                         .unwrap_or("CDP error");
                     let (text, _) = shield::redact_text(&self.guard, text);
-                    self.fetch_errors.push(format!("Fetch: {text}\n"));
+                    let message = if document.is_some() && document == self.reply_document(Some(&session)) { format!("Fetch: {text}\n") } else { "Fetch: CDP error\n".into() };
+                    self.fetch_errors.push(message);
                     self.continue_plain(&session, &request);
                 }
             }
@@ -6327,7 +6467,7 @@ impl Cdp {
         }
         if self.eval_attach_early_event(&value) { return; }
         if value.get("method").and_then(|item| item.as_str()) == Some("Fetch.authRequired")
-            && self.challenge_protected(&value)
+            && (self.challenge_protected(&value) || value["sessionId"].as_str().is_some_and(|s| self.sealed_event_session(s)))
         {
             let id = value.pointer("/params/requestId").cloned().unwrap_or(Value::Null);
             if let Some(key) = id.as_str() {
@@ -6424,13 +6564,13 @@ impl Cdp {
                 return;
             }
             if protected {
-                if redirect && !authority_protected && self.visible_redirect(&mut value) {
+                if redirect && !authority_protected && !self.sealed_event_session(&paused.session_id) && self.visible_redirect(&mut value) {
                     self.events.push(value);
                 }
                 self.answer_protected(&paused);
                 return;
             }
-            if self.blocked.contains(&paused.session_id)
+            if self.content_blocked(&paused.session_id) || self.sealed_event_session(&paused.session_id)
                 || self.session_is_cuttable_descendant(&paused.session_id) && self.session_subtree_protected(&paused.session_id)
                 || initiated
             {
@@ -6450,6 +6590,7 @@ impl Cdp {
                 self.paused_documents.insert((paused.session_id.clone(), paused.request_id.clone()));
             }
             self.hand(&paused.session_id, &paused.request_id);
+            let paused = self.stamp_pause(paused);
             if self.deciders.contains_key(&paused.session_id) {
                 self.decide_inline(paused);
             } else {
@@ -6462,11 +6603,20 @@ impl Cdp {
         }
     }
 
-    fn decide_inline(&mut self, paused: Paused) {
+    fn stamp_pause(&self, value: Paused) -> QueuedPause {
+        QueuedPause { document:self.event_document(&value.session_id), value }
+    }
+
+    fn pause_current(&self, paused: &QueuedPause) -> bool {
+        !self.content_blocked(&paused.session_id) && !self.sealed_event_session(&paused.session_id) && paused.document == self.event_document(&paused.session_id)
+    }
+
+    fn decide_inline(&mut self, paused: QueuedPause) {
         if self.blocked.contains(&paused.session_id) {
             self.answer_protected(&paused);
             return;
         }
+        if !self.pause_current(&paused) { self.continue_plain(&paused.session_id, &paused.request_id); return }
         if self.defer_issued(&paused) { return }
         let Some(decider) = self.deciders.get_mut(&paused.session_id) else {
             self.paused.push_back(paused);
@@ -6493,7 +6643,7 @@ impl Cdp {
         self.settle(&paused.session_id, &paused.request_id);
         if let Ok(id) = self.send(method, params, Some(&paused.session_id)) {
             self.decided
-                .insert(id, (paused.session_id.clone(), paused.request_id.clone()));
+                .insert(id, (paused.session_id.clone(), paused.request_id.clone(), self.reply_document(Some(&paused.session_id))));
         }
     }
 
@@ -7156,6 +7306,7 @@ mod tests {
     include!("sign_in_origins_test.rs");
     include!("popup_error_attach_test.rs");
     include!("sealed_test.rs");
+    include!("seal_boundary_test.rs");
     include!("interim_lock_test.rs");
     include!("lagging_attach_test.rs");
     include!("toctou_attach_read_test.rs");

@@ -427,11 +427,11 @@ impl Cdp {
         let epoch = self.page_scope_epochs.get(&page).copied().unwrap_or(0);
         let mut tree = match self.raw_call("Page.getFrameTree", json!({}), Some(&session), left) {
             Ok(tree) => tree,
-            Err(_) => {
+            Err(error) => {
                 if self.page_scope_epochs.get(&page).copied().unwrap_or(0) != epoch {
                     return Err(self.page_changed());
                 }
-                return Err(self.unverified());
+                return Err(if error == self.refusal() { error } else { self.unverified() });
             }
         };
         self.verify_document_order(&tree, Some(&session))?;

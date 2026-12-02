@@ -4,19 +4,37 @@ use slicc_browsers::engine::{DocumentClass, OriginRead, TargetFacts};
 impl Cdp {
     pub(super) fn document_class_for(&self, info: &Value, doc: Option<&MainDocument>) -> DocumentClass {
         let target = info["targetId"].as_str().unwrap_or("");
-        let reported = info["url"].as_str().unwrap_or("");
-        let url = doc.map_or(reported, |d| if self.guard.error_page_url(&d.url) { reported } else { &d.url });
-        let facts = TargetFacts {
-            url: url.to_string(), kind: info["type"].as_str().map(str::to_owned),
-            document_url: doc.map(|d| d.url.clone()), unreachable_url: doc.map(|d| d.unreachable_url.clone()),
-            context_origin: self.own_target_context_origins(target).find(|s| self.guard.url(s)).map(str::to_owned),
-            ..TargetFacts::default()
-        };
+        let context = self.own_target_context_origins(target).find(|s| self.guard.url(s));
+        self.root_class(info, doc.map(|d| d.url.as_str()), doc.map(|d| d.unreachable_url.as_str()), doc.map(|d| d.origin.as_str()), context)
+    }
+
+    pub(super) fn root_frame_class(&self, info: &Value, frame: &Value) -> DocumentClass {
+        self.root_class(info, frame["url"].as_str(), frame["unreachableUrl"].as_str(), frame["securityOrigin"].as_str(), self.page_scope_origin(frame))
+    }
+
+    fn root_class(&self, info: &Value, document: Option<&str>, failed: Option<&str>, origin: Option<&str>, context: Option<&str>) -> DocumentClass {
+        let target = info["targetId"].as_str().unwrap_or("");
         let read = if self.failed_origin_reads.contains(target) { OriginRead::Failed } else { OriginRead::None };
-        self.guard.document_class(&facts.with_security_origin(doc.map(|d| d.origin.clone())).with_origin_read(read))
+        let reported = info["url"].as_str().unwrap_or("");
+        let url = match document {
+            Some(doc) if !self.guard.error_page_url(doc) => doc,
+            None if read == OriginRead::Failed && !self.guard.url(reported) => "about:blank",
+            _ => reported,
+        };
+        let facts = TargetFacts { url:url.into(), kind:info["type"].as_str().map(str::to_owned), document_url:document.map(str::to_owned),
+            unreachable_url:failed.map(str::to_owned), context_origin:context.map(str::to_owned), ..TargetFacts::default() };
+        self.guard.document_class(&facts.with_security_origin(origin.map(str::to_owned)).with_origin_read(read))
+    }
+
+    pub(super) fn root_read_consistent(&self, target: &str, frame: &Value) -> bool {
+        let Some(doc) = self.documents.get(target).filter(|doc| !doc.probed && !doc.navigating) else { return true };
+        if !self.guard.error_page_url(&doc.url) && !self.failed_origin_reads.contains(target) { return true }
+        frame["id"].as_str() == Some(&doc.frame_id) && (doc.loader_id.is_empty() || frame["loaderId"].as_str() == Some(&doc.loader_id))
+            && frame["url"].as_str() == Some(&doc.url) && frame["unreachableUrl"].as_str().unwrap_or("") == doc.unreachable_url
     }
 
     pub(super) fn sealed_class(&self, target: &str) -> Option<DocumentClass> {
+        if let Some(class) = self.pending_seals(target).find_map(|(child, _, class)| (!child).then_some(class)) { return Some(class) }
         let doc = self.documents.get(target);
         if !self.failed_origin_reads.contains(target) && !doc.is_some_and(|d| self.guard.error_page_url(&d.url)) { return None }
         let class = self.document_class_for(self.targets.get(target).unwrap_or(&Value::Null), doc);
@@ -54,36 +72,105 @@ impl Cdp {
         self.sealed_urls(result);
     }
 
-    pub(super) fn project_sealed_history(&self, target: Option<&str>, result: &mut Value) {
-        let Some(class) = target.and_then(|t| self.sealed_class(t)) else { return };
-        self.sealed_urls(result);
-        let Some(index) = result["currentIndex"].as_u64().and_then(|i| usize::try_from(i).ok()) else { return };
-        if let Some(entry) = result["entries"].get_mut(index).and_then(Value::as_object_mut) {
-            for key in ["url", "userTypedURL", "title"] {
-                if entry.contains_key(key) { entry.insert(key.into(), json!(if key == "title" { "" } else { class.origin.as_deref().unwrap_or("about:blank") })); }
-            }
-        }
+    pub(super) fn history_origins(&self, target: Option<&str>, result: &Value) -> Result<Vec<Option<String>>, String> {
+        let sealed = target.and_then(|t| if self.stale_probe(t) { Some("about:blank".into()) }
+            else { self.sealed_class(t).map(|c| c.origin.clone().unwrap_or_else(|| "about:blank".into())) });
+        let current = result["currentIndex"].as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| self.unverified())?;
+        let entries = result["entries"].as_array().filter(|entries| current < entries.len()).ok_or_else(|| self.unverified())?;
+        entries.iter().enumerate().map(|(i, entry)| {
+            let url = entry["url"].as_str().ok_or_else(|| self.unverified())?;
+            let typed = entry.get("userTypedURL").map(|v| v.as_str().ok_or_else(|| self.unverified())).transpose()?;
+            Ok(sealed.as_ref().filter(|_| i == current).cloned().or_else(|| {
+                [Some(url), typed].into_iter().flatten().find_map(|text| {
+                    if Self::carrier_data_payload_protected(&self.guard, text) { return Some("about:blank".into()) }
+                    let http = shield::web_socket_as_http(text);
+                    let url = if self.guard.url(text) { text } else { &http };
+                    self.guard.url(url).then(|| self.guard.redaction_origin(url))
+                })
+            }))
+        }).collect()
     }
 
-    pub(super) fn sealed_event_session(&self, session: &str) -> bool {
-        self.sealed_session(session) || self.unchecked_documents.iter().any(|((_, peer, _), observed)| {
-            peer == session && self.sealed_frame(&observed.frame, observed.frame.get("parentId").is_some()).is_some()
-        }) || self.session_target(session).is_some_and(|target| {
-            self.sealed_children.keys().any(|frame| self.page_scope_owner(frame).as_deref() == Some(&target)
-                || self.frame_sessions.get(session).is_some_and(|ids| ids.contains(frame)))
+    pub(super) fn observed_seal(&self, target: &str, frame: &Value) -> Option<DocumentClass> {
+        if frame.get("parentId").is_some() { return self.sealed_frame(frame, true) }
+        if !self.guard.error_page_url(frame["url"].as_str().unwrap_or("")) && !self.failed_origin_reads.contains(target) { return None }
+        let class = self.root_frame_class(self.targets.get(target).unwrap_or(&Value::Null), frame);
+        class.sealed.then_some(class)
+    }
+
+    fn pending_seals<'a>(&'a self, target: &'a str) -> impl Iterator<Item = (bool, &'a str, DocumentClass)> {
+        self.unchecked_documents.iter().filter(move |((owner, _, _), _)| owner == target).filter_map(|((_, _, id), observed)| {
+            let child = observed.frame.get("parentId").is_some();
+            self.observed_seal(target, &observed.frame).map(|class| (child, id.as_str(), class))
         })
     }
 
-    pub(super) fn sealed_session(&self, session: &str) -> bool {
-        self.session_target(session).is_some_and(|target| self.sealed_class(&target).is_some())
+    pub(super) fn sealed_event_session(&self, session: &str) -> bool {
+        self.session_target(session).is_some_and(|target| self.sealed_session(session) || self.pending_seals(&target).next().is_some()
+            || self.sealed_children.keys().any(|frame| self.page_scope_owner(frame).as_deref() == Some(&target)
+                || self.frame_sessions.iter().any(|(peer, ids)| ids.contains(frame) && self.session_target(peer).as_deref() == Some(&target))))
     }
 
-    pub(super) fn sealed_method_allowed(&self, method: &str) -> bool {
-        matches!(method, "Page.getFrameTree" | "Page.getResourceTree") || self.guard.sealed_allowed(method)
+    pub(super) fn mixed_control(&self, method: &str, session: &str, params: &Value) -> bool {
+        let Some(target) = self.session_target(session) else { return false };
+        let Some(root) = self.documents.get(&target).filter(|d| !d.previous && !d.navigating && !d.probed && !self.sealed_session(session)) else { return false };
+        let frame = match method {
+            "DOM.documentUpdated" => Some(root.frame_id.as_str()),
+            "Runtime.executionContextCreated" => params.pointer("/context/auxData/frameId").and_then(Value::as_str),
+            "Runtime.executionContextDestroyed" => self.context_proofs.iter().find(|((owner, unique), proof)| owner == session
+                && params["executionContextId"].as_i64() == Some(proof.id) && params["executionContextUniqueId"].as_str().is_none_or(|id| id == unique)
+                && proof.loader.is_some() && proof.loader.as_ref() == self.document_versions.get(&(target.clone(), proof.frame.clone())))
+                .map(|(_, proof)| proof.frame.as_str()),
+            _ => None,
+        };
+        frame.is_some_and(|id| (id == root.frame_id || self.frame_sessions.get(session).is_some_and(|ids| ids.contains(id)))
+            && self.frame_verified(id) && !self.sealed_children.contains_key(id) && !self.pending_seals(&target).any(|(_, frame, _)| frame == id))
+    }
+
+    pub(super) fn project_sealed_event(&self, value: &mut Value) -> bool {
+        let method = value["method"].as_str().unwrap_or("");
+        let fields: &[&str] = match method {
+            "Page.frameNavigated" | "Page.documentOpened" => &["frame", "type"],
+            "Page.lifecycleEvent" => &["frameId", "loaderId", "name", "timestamp"],
+            "Page.frameAttached" | "Page.frameDetached" => &["frameId", "parentFrameId", "reason"],
+            "Page.navigatedWithinDocument" | "Page.frameStartedNavigating" | "Page.frameRequestedNavigation" => &["frameId", "loaderId", "url", "navigationType"],
+            "Page.domContentEventFired" | "Page.loadEventFired" => &["timestamp"],
+            "Page.windowOpen" => &[],
+            "Page.downloadWillBegin" => &["frameId", "guid"],
+            "Network.requestWillBeSent" | "Network.responseReceived" if value["params"]["type"] == "Document" => &["requestId", "frameId", "loaderId", "type", "documentURL", "request", "response"],
+            "Network.loadingFinished" | "Network.loadingFailed" => &["requestId", "timestamp"],
+            _ => return false,
+        };
+        let neutral = match method { "Page.windowOpen" => Some("windowName"), "Page.downloadWillBegin" => Some("suggestedFilename"), _ => None };
+        let Some(params) = value["params"].as_object_mut() else { return false };
+        params.retain(|key, v| fields.contains(&key.as_str()) && (matches!(key.as_str(), "frame" | "request" | "response") || v.is_number() || v.is_string()));
+        for key in ["request", "response"] {
+            if let Some(details) = params.get_mut(key) {
+                let Some(details) = details.as_object_mut() else { return false };
+                details.retain(|field, v| field == "url" && v.is_string() || key == "response" && field == "status" && v.is_number());
+            }
+        }
+        if let Some(field) = neutral { params.insert(field.into(), json!("")); }
+        if let Some(frame) = params.get_mut("frame") {
+            let Some(fields) = frame.as_object_mut() else { return false };
+            fields.retain(|k,v| v.is_string() && matches!(k.as_str(), "id" | "parentId" | "loaderId" | "url" | "unreachableUrl"));
+        }
+        self.sealed_urls(&mut value["params"]);
+        true
+    }
+
+    pub(super) fn sealed_session(&self, session: &str) -> bool {
+        self.session_target(session).is_some_and(|target| self.stale_probe(&target) || self.sealed_class(&target).is_some())
+    }
+
+    pub(super) fn sealed_method_allowed(&self, method: &str, params: &Value) -> bool {
+        (matches!(method, "Page.getFrameTree" | "Page.getResourceTree") || self.guard.sealed_allowed(method))
+            && !(method == "Page.reload" && params.get("scriptToEvaluateOnLoad").is_some())
     }
 
     pub(super) fn sealed_metadata(&self, info: &Value) -> Option<Value> {
         let target = info["targetId"].as_str()?;
+        if self.stale_probe(target) { return Some(shield::redacted(info)) }
         let class = self.sealed_class(target)?;
         if self.documents.get(target).is_some_and(|d| d.navigating) { return Some(shield::redacted(info)) }
         let mut out = info.clone();
@@ -100,7 +187,7 @@ impl Cdp {
                 fields.remove("urlFragment");
                 for (key, item) in fields {
                     if key.to_ascii_lowercase().ends_with("url") {
-                        if let Some(url) = item.as_str().filter(|url| self.guard.url(url)) {
+                        if let Some(url) = item.as_str().filter(|url| self.guard.url(url) || key == "unreachableUrl" && !url.is_empty()) {
                             *item = json!(self.guard.redaction_origin(url));
                         }
                     } else { self.sealed_urls(item); }
@@ -111,17 +198,25 @@ impl Cdp {
         }
     }
 
-    pub(super) fn note_origin_read(&mut self, target: &str, frame: Option<&Value>) {
-        let inherited = self.documents.get(target).map(|d| d.url.as_str())
-            .or_else(|| self.targets.get(target)?.get("url")?.as_str()).is_some_and(|url| self.guard.inheriting(url));
-        if let Some(frame) = frame.filter(|frame| frame["id"].as_str().is_some_and(frame_text_known) && frame["url"].is_string() && frame["securityOrigin"].is_string()) {
+    pub(super) fn inheriting_root(&self, target: &str) -> bool {
+        self.documents.get(target).map(|d| d.url.as_str()).or_else(|| self.targets.get(target)?["url"].as_str()).is_some_and(|url| self.guard.inheriting(url))
+    }
+
+    pub(super) fn usable_origin_root(&self, target: &str, frame: &Value) -> bool {
+        frame["id"].as_str().is_some_and(frame_text_known) && frame["url"].is_string()
+            && (frame.get("parentId").is_none() || self.targets.get(target).is_some_and(|i| i["type"] == "iframe"))
+            && self.root_read_consistent(target, frame) && frame["securityOrigin"].as_str().is_some_and(|origin| !self.failed_origin_reads.contains(target) || Self::reported_probe_origin(origin))
+    }
+
+    pub(super) fn note_origin_read(&mut self, target: &str, inherited: bool, frame: Option<&Value>) {
+        if let Some(frame) = frame.filter(|f| self.usable_origin_root(target, f)) {
             if self.failed_origin_reads.remove(target) && self.guard.inheriting(frame["url"].as_str().unwrap_or("")) { self.observe_probed_root(target, frame); }
             if self.targets.get(target).is_some_and(|i| i["type"] == "iframe") {
                 let id = frame["id"].as_str().unwrap_or("");
                 self.note_iframe_own_frame(target, id);
                 self.note_child_seal(id, frame, true);
             }
-        } else if inherited {
+        } else if inherited || self.inheriting_root(target) {
             self.failed_origin_reads.insert(target.to_string());
         }
     }
