@@ -120,8 +120,9 @@ fn round5_inheriting_notice_does_not_override_a_committed_error_document() {
     cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"X","loaderId":"E","url":"chrome-error://chromewebdata/","securityOrigin":"://","unreachableUrl":"https://seven.sliccy.ai/failed"}}}));
     let info = json!({"type":"page","targetId":"X","url":"about:blank?x","attached":false,"title":"private title"});
     cdp.absorb(round2_notice("Target.targetInfoChanged", &info));
-    assert!(cdp.info_protected(&info));
-    assert_eq!(cdp.events().last().unwrap()["params"]["targetInfo"], super::shield::redacted(&info));
+    assert!(!cdp.info_protected(&info));
+    assert!(cdp.content_blocked("S"));
+    assert_eq!(cdp.events().last().unwrap()["params"]["targetInfo"]["url"], "https://seven.sliccy.ai");
     assert!(!sent.borrow().iter().any(|call| call["method"] == "Target.attachToTarget"));
 }
 
@@ -156,7 +157,7 @@ fn check_browser_detach_during_refresh(prior_positive: bool) {
     assert_eq!(cdp.notice_sessions["X"], "private-1");
     assert_eq!(cdp.info_protected(&info), prior_positive);
     cdp.absorb(round2_notice("Target.targetInfoChanged", &info));
-    assert_eq!(cdp.info_protected(&info), prior_positive);
+    assert!(cdp.info_protected(&info));
     assert_eq!(cdp.events().iter().filter(|e| e["method"] == "Target.detachedFromTarget").collect::<Vec<_>>(), [&public]);
     assert!(!cdp.notice_sessions.contains_key("X"), "browser-detached channel is still retained");
     assert!(cdp.blocked.contains("private-1"));

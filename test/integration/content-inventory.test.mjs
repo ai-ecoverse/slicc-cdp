@@ -32,6 +32,7 @@ const events = new Set([
   'Inspector.detached',
   'Inspector.targetCrashed',
   'Log.entryAdded',
+  'Media.playerEventsAdded',
   'Network.dataReceived',
   'Network.loadingFailed',
   'Network.loadingFinished',
@@ -245,6 +246,21 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Runtime.evaluate',
       ],
       events: ['Target.attachedToTarget', 'Target.targetCreated', 'Target.targetInfoChanged'],
+    },
+    'sealed_test.rs': {
+      sent: [
+        'Runtime.enable',
+        'Log.enable',
+        'Network.enable',
+        'Page.captureScreenshot',
+        'DOM.describeNode',
+      ],
+      events: [
+        'Accessibility.nodesUpdated',
+        'Debugger.scriptParsed',
+        'Runtime.bindingCalled',
+        'Media.playerEventsAdded',
+      ],
     },
     'frame_carrier_test.rs': {
       sent: ['Page.getFrameTree', 'Page.getResourceTree'],

@@ -27,6 +27,10 @@ impl Cdp {
 
     pub(super) fn iframe_listing_origin(&self, info: &Value) -> Option<String> {
         let id = info["targetId"].as_str()?;
+        if info["type"] == "iframe" {
+            if let Some(class) = self.sealed_class(id) { return Some(class.class.origin.unwrap_or_default()) }
+            if let Some(origin) = self.own_frame_ids(id).find_map(|frame| self.sealed_children.get(frame)) { return Some(origin.clone()) }
+        }
         if !self.protected_targets.contains(id) && !self.target_own_protected(info) { return None }
         self.iframe_web_origin(info).or_else(|| self.latched_iframe_origins.get(id).cloned())
     }

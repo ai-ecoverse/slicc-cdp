@@ -83,7 +83,7 @@ fn compare_protected_corpus(pair: Pair) {
             let lost_parent = inherited && !new && (row.previous || matches!(opener, Opener::Protected | Opener::Unknown));
             let about_lookalike = inherited && !new && context.to_ascii_lowercase().starts_with("about:");
             let own_origin = inherited && new && pair.1.url(context);
-            let committed_error = row.document_url.as_deref().is_some_and(|url| pair.1.error_page_url(url)) && row.unreachable_url.as_deref() == Some(&row.url) && new == pair.1.unparseable(&row.url);
+            let committed_error = row.document_url.as_deref().is_some_and(|url| pair.1.error_page_url(url)) && !new && (row.sealed == Some(true) || row.previous && row.unreachable_url.as_deref() == Some(&row.url));
             assert!(lost_parent || about_lookalike || own_origin || committed_error || new && pair.socket_origin(&row.url), "unlisted target change: {row:?} ({old} -> {new})");
         }
     }
@@ -124,7 +124,7 @@ fn named_target_changes_have_witnesses() {
         ("about lookalike is not an origin", "about:blank", false, Opener::None, None, None, Some("ABOUT://"), true, false),
         ("reported Seven origin protects a blank document", "about:blank", false, Opener::None, None, None, Some(protected), false, true),
         ("confirmed error owns its document", protected, true, Opener::None, Some(error), Some(protected), None, true, false),
-        ("unparseable failed URL stays protected", "http://[", false, Opener::None, Some(error), Some("http://["), None, false, true),
+        ("unparseable failed URL seals rather than protects a page", "http://[", false, Opener::None, Some(error), Some("http://["), None, false, false),
         ("ordinary origin cannot clear a protected URL", protected, false, Opener::None, None, None, Some("https://ordinary.example"), true, true),
     ];
     for (reason, url, previous, opener, doc, failed, origin, old, new) in rows {

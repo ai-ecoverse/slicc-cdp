@@ -1,4 +1,4 @@
-use slicc_browsers::engine::{Engine, TargetFacts};
+use slicc_browsers::engine::{DocumentClass, Engine, ReadFrameFacts, TargetFacts};
 use slicc_browsers::{Catalog, ProtectedOrigins, ProtectedZone, CATALOG};
 use std::collections::HashSet;
 use std::fmt;
@@ -170,6 +170,28 @@ impl Protected {
 
     pub fn extension_present_refusal(&self) -> &str {
         if self.engine.is_none() { INVALID_RULES } else { &self.rules.extension_frames.present_refusal }
+    }
+
+    pub(crate) fn document_class(&self, facts: &ReadFrameFacts) -> DocumentClass {
+        self.engine.as_ref().map(|engine| engine.frame_document_class(facts)).unwrap_or_else(|| {
+            let mut class = DocumentClass::default();
+            class.class.protected = true;
+            class
+        })
+    }
+
+    pub(crate) fn redaction_origin(&self, url: &str) -> String {
+        self.engine.as_ref().and_then(|e| e.url_class(url).origin).unwrap_or_else(|| "about:blank".into())
+    }
+
+    pub(crate) fn sealed_allowed(&self, method: &str) -> bool {
+        self.engine.is_some() && self.rules.sealed_allowed.iter().flatten().any(|allowed| method == allowed)
+    }
+
+    pub(crate) fn sealed_event(&self, method: &str) -> bool {
+        self.engine.is_none() || self.rules.sealed_events.iter().flatten().any(|rule| {
+            rule == method || rule.strip_suffix('*').is_some_and(|prefix| method.starts_with(prefix))
+        })
     }
 
     pub fn target_type(&self, kind: &str) -> bool {
@@ -580,9 +602,7 @@ pub(crate) fn blanket_rules() -> ProtectedOrigins {
 #[allow(deprecated)]
 mod tests {
     use super::{Opener, Protected};
-    use slicc_browsers::protected::{
-        vectors, OPENER_PROTECTED, OPENER_UNKNOWN, OPENER_UNPROTECTED,
-    };
+    use slicc_browsers::protected::vectors;
 
     fn guard() -> Protected {
         let vectors = vectors();
@@ -677,20 +697,14 @@ mod tests {
     #[test]
     fn every_target_vector_matches_slicc_browsers() {
         let guard = guard();
-        for vector in vectors().targets {
-            let opener = match vector.opener.as_deref() {
-                None => Opener::None,
-                Some(OPENER_PROTECTED) => Opener::Protected,
-                Some(OPENER_UNPROTECTED) => Opener::Unprotected,
-                Some(OPENER_UNKNOWN) => Opener::Unknown,
-                Some(other) => panic!("unknown opener {other}"),
-            };
-            assert_eq!(
-                guard.target_type(vector.kind.as_deref().unwrap_or(""))
-                    || guard.target_with_document(&vector.url, vector.previous, opener, vector.document_url.as_deref(), vector.unreachable_url.as_deref(), vector.navigating, vector.context_origin.as_deref()),
-                vector.protected,
-                "{vector:?}"
-            );
+        let rows = vectors();
+        for vector in rows.targets.into_iter().chain(rows.frames) {
+            let facts = serde_json::from_value(serde_json::to_value(&vector).unwrap()).unwrap();
+            let class = guard.document_class(&facts);
+            assert_eq!(class.protected, vector.protected, "{vector:?}");
+            assert_eq!(class.sealed, vector.sealed.unwrap_or(false), "{vector:?}");
+            if let Some(role) = &vector.role { assert_eq!(serde_json::to_value(class.role).unwrap(), role.as_str(), "{vector:?}"); }
+            if vector.origin.is_some() { assert_eq!(class.origin, vector.origin, "{vector:?}"); }
         }
     }
 

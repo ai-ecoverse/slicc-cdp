@@ -2344,14 +2344,14 @@ fn a_fresh_client_never_shows_the_title_of_a_blank_popup_opened_by_a_protected_p
 }
 
 #[test]
-fn a_blank_popup_of_a_protected_page_is_ordinary_when_the_origin_probe_cannot_answer() {
+fn a_blank_popup_of_a_protected_page_is_sealed_when_the_origin_probe_cannot_answer() {
     let opener = json!({"targetId":"OPENER","type":"page","url":"https://seven.sliccy.ai/os/","title":"opener","browserContextId":"CTX"});
     let popup = json!({"targetId":"POPUP","type":"page","url":"about:blank","title":"POPUPTITLE","openerId":"OPENER","browserContextId":"CTX"});
     let (mut cdp, browser, sent) = logging_browser(vec![opener, popup]);
     browser.borrow_mut().trees.insert("POPUP".into(), json!({}));
     let listed = cdp.call("Target.getTargets", json!({}), None).unwrap().to_string();
     assert!(sent.borrow().iter().any(|call| call["method"] == "Page.getFrameTree" && call["sessionId"].as_str().is_some_and(|session| session.ends_with("-POPUP"))), "the popup's own origin is probed");
-    assert!(listed.contains("POPUPTITLE"), "an unanswered probe leaves the popup ordinary: {listed}");
+    assert!(listed.contains("POPUP") && !listed.contains("POPUPTITLE"), "an unanswered probe leaves the popup listed with neutral metadata: {listed}");
     assert!(!cdp.target_protected("POPUP", false).unwrap());
     let attach = cdp.call("Target.attachToTarget", json!({"targetId":"POPUP","flatten":true}), None);
     assert!(attach.is_ok() || attach.as_ref().is_err_and(|error| error == crate::cdp::UNVERIFIED), "{attach:?}");
@@ -2372,7 +2372,7 @@ fn a_blank_popup_probe_binds_its_proven_root_to_the_target_and_retries_after_a_f
         let (mut cdp, browser, _) = logging_browser(vec![popup.clone()]);
         browser.borrow_mut().trees.insert("POPUP".into(), json!({}));
         let first = cdp.call("Target.getTargets", json!({}), None).unwrap().to_string();
-        assert!(first.contains("PRIVATE_ROOT_TITLE_1020"), "{opener_url} an unreadable popup is ordinary: {first}");
+        assert!(!first.contains("PRIVATE_ROOT_TITLE_1020"), "{opener_url} an unreadable popup is sealed: {first}");
         browser.borrow_mut().trees.insert("POPUP".into(), json!({"frameTree":{"frame":{"id":"POPUP","url":"about:blank","securityOrigin":origin,"loaderId":"LP"}}}));
         let before = cdp.events().len();
         cdp.absorb(json!({"method":"Target.targetInfoChanged","params":{"targetInfo":popup.clone()}}));

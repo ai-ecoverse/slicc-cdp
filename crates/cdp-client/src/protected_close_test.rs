@@ -341,8 +341,8 @@ fn an_error_page_left_by_a_failed_vault_or_seven_ui_load_can_be_closed() {
         cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"F","url":"chrome-error://chromewebdata/","securityOrigin":"://","unreachableUrl":url,"loaderId":"L1"}}}));
         *info.borrow_mut() = json!({"targetId":"T","type":"page","url":url,"title":"SECRETTITLE"});
         *frame.borrow_mut() = json!({"id":"F","url":"chrome-error://chromewebdata/","securityOrigin":"://","unreachableUrl":url,"loaderId":"L1"});
-        assert!(cdp.target_protected("T", false).unwrap(), "{url}");
-        assert!(cdp.call("Target.attachToTarget", json!({"targetId":"T","flatten":true}), None).unwrap_err().starts_with("slicc: refused:"), "{url}");
+        assert!(!cdp.target_protected("T", false).unwrap(), "{url}");
+        assert!(cdp.content_blocked("S"));
         allow_close(&mut cdp, &sent, &format!("error {url}"));
     }
 }
@@ -411,7 +411,7 @@ fn navigating_to_the_vault_stays_unclosable() {
 }
 
 #[test]
-fn an_error_page_whose_current_target_url_is_a_kept_live_url_stays_unclosable() {
+fn an_error_page_with_a_different_reported_kept_url_stays_sealed_and_closable() {
     let failed = "https://vault.sliccy.ai/failed?k=SECRET";
     let live = "https://vault.sliccy.ai/app?k=SECRET";
     let (mut cdp, sent, info, frame) = close_probe(live);
@@ -423,8 +423,8 @@ fn an_error_page_whose_current_target_url_is_a_kept_live_url_stays_unclosable() 
     cdp.absorb(json!({"method":"Target.targetInfoChanged","params":{"targetInfo":{"targetId":"T","type":"page","url":live,"title":"SECRETTITLE"}}}));
     *info.borrow_mut() = json!({"targetId":"T","type":"page","url":live,"title":"SECRETTITLE"});
     *frame.borrow_mut() = json!({"id":"F","url":"chrome-error://chromewebdata/","securityOrigin":"://","unreachableUrl":failed,"loaderId":"L1"});
-    assert!(cdp.call("Target.activateTarget", json!({"targetId":"T"}), None).unwrap_err().starts_with("slicc: refused:"));
-    refuse_close(&mut cdp, &sent, live);
+    assert!(cdp.call("Target.activateTarget", json!({"targetId":"T"}), None).is_ok());
+    allow_close(&mut cdp, &sent, live);
 }
 
 #[test]
@@ -536,7 +536,7 @@ fn a_failed_or_timed_out_close_proof_refuses_a_protected_tab() {
     cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"F","url":"chrome-error://chromewebdata/","securityOrigin":"://","unreachableUrl":vault,"loaderId":"L1"}}}));
     *info.borrow_mut() = json!({"targetId":"T","type":"page","url":vault,"title":"SECRETTITLE"});
     *frame.borrow_mut() = json!({"id":"F","url":"chrome-error://chromewebdata/","securityOrigin":"://","unreachableUrl":vault,"loaderId":"L1"});
-    assert!(cdp.target_protected("T", false).unwrap());
+    assert!(!cdp.target_protected("T", false).unwrap());
     *frame_mode.borrow_mut() = ProbeMode::Timeout;
     refuse_close(&mut cdp, &sent, "getFrameTree timeout over stale error");
     let blank = "about:blank";
@@ -739,7 +739,7 @@ fn a_restored_protected_seven_document_that_is_not_the_live_ui_can_be_closed() {
     cdp.session_targets.insert("S".into(), "T".into());
     cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"F","url":history,"securityOrigin":"https://seven.sliccy.ai","loaderId":"L0"}}}));
     cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"F","url":"chrome-error://chromewebdata/","securityOrigin":"://","unreachableUrl":failed,"loaderId":"L1"}}}));
-    assert!(cdp.is_protected_target("T"));
+    assert!(!cdp.is_protected_target("T"));
     cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"F","url":"https://example.test/blank","securityOrigin":"https://example.test","loaderId":"L2"}}}));
     cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"type":"BackForwardCacheRestore","frame":{"id":"F","url":history,"securityOrigin":"https://seven.sliccy.ai","loaderId":"L0"}}}));
     cdp.session_targets.insert("S".into(), "T".into());
@@ -795,10 +795,10 @@ fn the_same_error_document_keeps_its_verdict_on_consecutive_reads() {
         cdp.session_targets.insert("S".into(), "T".into());
         let error = json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"F","url":"chrome-error://chromewebdata/","securityOrigin":"://","unreachableUrl":url,"loaderId":"L1"}}});
         cdp.absorb(error.clone());
-        assert!(cdp.target_protected("T", false).unwrap(), "{url} first read");
+        assert!(!cdp.target_protected("T", false).unwrap(), "{url} first read");
         cdp.absorb(error.clone());
-        assert!(cdp.target_protected("T", false).unwrap(), "{url} second read");
-        assert!(cdp.protected_targets.contains("T"), "{url}");
+        assert!(!cdp.target_protected("T", false).unwrap(), "{url} second read");
+        assert!(!cdp.protected_targets.contains("T"), "{url}");
 
         let (mut cdp, _, info, frame) = close_probe("https://example.test/start");
         cdp.session_targets.insert("S".into(), "T".into());
@@ -813,7 +813,7 @@ fn the_same_error_document_keeps_its_verdict_on_consecutive_reads() {
 }
 
 #[test]
-fn a_seven_tab_that_fails_into_an_error_page_stays_attach_refused_on_every_read() {
+fn a_seven_tab_that_fails_into_an_error_page_is_sealed_without_a_hold_on_every_read() {
     for failed in ["https://seven.sliccy.ai/os/", "https://seven.sliccy.ai/os/?q=SECRET", "https://seven.sliccy.ai/os/#SECRET"] {
         let (mut cdp, _, info, frame) = close_probe("https://example.test/blank");
         cdp.session_targets.insert("S".into(), "T".into());
@@ -826,9 +826,9 @@ fn a_seven_tab_that_fails_into_an_error_page_stays_attach_refused_on_every_read(
         *frame.borrow_mut() = json!({"id":"F","url":"chrome-error://chromewebdata/","securityOrigin":"://","unreachableUrl":failed,"loaderId":"L2"});
         for read in 0..2 {
             cdp.absorb(error.clone());
-            assert!(cdp.target_protected("T", false).unwrap(), "{failed} read {read}");
+            assert!(!cdp.target_protected("T", false).unwrap(), "{failed} read {read}");
             let attach = cdp.call("Target.attachToTarget", json!({"targetId":"T","flatten":true}), None);
-            assert!(attach.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")), "{failed} read {read}: {attach:?}");
+            assert!(attach.is_ok(), "{failed} read {read}: {attach:?}");
         }
     }
 }

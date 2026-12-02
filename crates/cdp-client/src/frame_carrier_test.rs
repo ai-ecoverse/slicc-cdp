@@ -582,7 +582,9 @@ fn frame_carrier_chrome_error_protected_unreachable_root_forwards_without_latch(
     assert!(!listed.to_string().contains(CARRIER_MARK));
     assert!(!listed.to_string().contains("vault.sliccy.ai/private"));
     assert!(!cdp.session_blocked("S"));
-    assert_refused(cdp.call("Page.getResourceTree", json!({}), Some("S")));
+    let resources = cdp.call("Page.getResourceTree", json!({}), Some("S")).unwrap();
+    assert!(!resources.to_string().contains(CARRIER_MARK));
+    assert_eq!(resources["frameTree"]["resources"], json!([]));
     assert!(!cdp.session_blocked("S"));
 }
 
