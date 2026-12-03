@@ -48,12 +48,22 @@ pub(crate) fn hold(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation) 
     match result.and(finished.map(|_| String::new())) { Ok(_) => Output::ok(""), Err(message) => Output::err(message) }
 }
 
+const RECOVERY_ATTEMPTS: u8 = 4;
+
+#[derive(Default)]
+struct Recovery {
+    loader: String,
+    replays: u8,
+    rollbacks: u8,
+}
+
 struct Tab {
     target: String,
     children: BTreeMap<String, Tab>,
     session: String,
     seen: usize,
     root_loader: String,
+    recovery: Recovery,
     finish_early: bool,
     contexts: BTreeMap<i64, Value>,
     attempted: BTreeMap<String, Option<Installed>>,
@@ -61,6 +71,18 @@ struct Tab {
     moved: bool,
     ended: BTreeSet<String>,
     installed: Option<Installed>,
+}
+
+impl Tab {
+    fn rollback(&mut self, previous: Option<&str>, unique: &str) -> bool {
+        let Some(previous) = previous.filter(|loader| !loader.is_empty()) else { return false };
+        if self.recovery.rollbacks >= RECOVERY_ATTEMPTS - 1 { return false }
+        self.recovery.rollbacks += 1;
+        previous.clone_into(&mut self.root_loader);
+        self.attempted.remove(unique);
+        self.finish_early = false;
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -161,7 +183,7 @@ impl Holder<'_> {
                 Ok(session)
             });
             match attached {
-                Ok(session) => { self.tabs.insert(target.clone(), Tab { target: target.clone(), children: BTreeMap::new(), session, seen, root_loader: String::new(), finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), moved: false, ended: BTreeSet::new(), installed: None }); }
+                Ok(session) => { self.tabs.insert(target.clone(), Tab { target: target.clone(), children: BTreeMap::new(), session, seen, root_loader: String::new(), recovery: Recovery::default(), finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), moved: false, ended: BTreeSet::new(), installed: None }); }
                 Err(_) => self.refuse(&target, "blocked", "guard")?,
             }
         }
@@ -271,7 +293,7 @@ impl Holder<'_> {
                 cdp::attach(cdp, id).and_then(|session| {
                     let enabled = ["Page.enable", "Runtime.enable", "Network.enable"].iter().try_for_each(|method| cdp.call(method, json!({}), Some(&session)).map(|_| ()));
                     if let Err(message) = enabled { cdp::detach(cdp, &session); return Err(message) }
-                    Ok(Tab { target: id.to_string(), children: BTreeMap::new(), session, seen, root_loader: String::new(), finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), moved: false, ended: BTreeSet::new(), installed: None })
+                    Ok(Tab { target: id.to_string(), children: BTreeMap::new(), session, seen, root_loader: String::new(), recovery: Recovery::default(), finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), moved: false, ended: BTreeSet::new(), installed: None })
                 })
             };
             match opened {
@@ -337,10 +359,13 @@ impl Holder<'_> {
         let early = self.early && chain.len() == 1;
         let default = default_context(tab, frame_id).cloned();
         if chain.len() == 1 && tab.moved { return Ok(()) }
+        if chain.len() == 1 && tab.recovery.loader != loader { tab.recovery = Recovery { loader:loader.into(), ..Default::default() }; }
         let changed = chain.len() == 1 && tab.root_loader != loader;
         let recovering = changed && !tab.root_loader.is_empty();
         if changed {
             if default.as_ref().is_none_or(|c| !tab.root_loader.is_empty() && tab.attempted.contains_key(text(c, "uniqueId"))) {
+                if tab.recovery.replays >= RECOVERY_ATTEMPTS { return Ok(()) }
+                tab.recovery.replays += 1;
                 if let Ok(Some(from)) = cdp.eval_attach_replay_contexts(&tab.session, loader) {
                     tab.contexts.clear();
                     tab.seen = from;
@@ -373,7 +398,8 @@ impl Holder<'_> {
                 let created = cdp.call("Page.createIsolatedWorld", json!({"frameId":frame_id,"worldName":self.key}), Some(&tab.session));
                 absorb(cdp, tab);
                 match created {
-                    Err(message) if !early && retry(tab, frame_id, unique, &message) => return Ok(()),
+                    Err(message) if message.starts_with("slicc: refused:") && tab.rollback(previous.as_deref(), unique) => return Ok(()),
+                    Err(message) if !recovering && !early && retry(tab, frame_id, unique, &message) => return Ok(()),
                     Err(err) => {
                         tab.attempted.insert(unique.to_string(), None);
                         return self.unverified_diag(target, frame, chain, unique, "create-world-failed", classify_cause(&err), frame_relation(cdp, target, &tab.session, frame_id, mark, &prior));
@@ -382,13 +408,18 @@ impl Holder<'_> {
                 }
             } else { Ok(default.clone()) };
             tab.attempted.insert(unique.to_string(), None);
-            let context = match context { Ok(context) => context, Err(site) => return self.unverified(target, frame, chain, unique, site) };
+            let context = match context {
+                Ok(context) => context,
+                Err(_) if tab.rollback(previous.as_deref(), unique) => return Ok(()),
+                Err(site) => return self.unverified(target, frame, chain, unique, site),
+            };
             let context = text(&context, "uniqueId");
             if context.is_empty() { return self.unverified(target, frame, chain, unique, "isolated-no-uniqueId") }
             if self.world == "isolated" {
                 let mark = cdp.events().len();
                 let prior = tab.contexts.clone();
                 let site = match cdp.call("Page.getFrameTree", json!({}), Some(&tab.session)) {
+                    Err(err) if err.starts_with("slicc: refused:") && tab.rollback(previous.as_deref(), unique) => return Ok(()),
                     Err(err) => {
                         return self.unverified_diag(target, frame, chain, unique, "tree-read-failed", classify_cause(&err), frame_relation(cdp, target, &tab.session, frame_id, mark, &prior));
                     }
@@ -408,10 +439,7 @@ impl Holder<'_> {
             } else { evaluate(cdp, &tab.session, context, &self.install_source(url)) });
             let outcome = match &installed { Ok(Value::Bool(true)) => Output::ok(""), _ => Output::err("eval-attach: installation refused or script threw\n") };
             report.finish(cdp, &outcome);
-            if recovering && !dispatched && installed.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")) {
-                tab.attempted.remove(unique);
-                tab.root_loader = previous.unwrap();
-                tab.finish_early = false;
+            if !dispatched && installed.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")) && tab.rollback(previous.as_deref(), unique) {
                 return Ok(());
             }
             if !matches!(installed, Ok(Value::Bool(true))) {
