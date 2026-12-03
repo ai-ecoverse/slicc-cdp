@@ -55,8 +55,7 @@ pub fn listed_pages(cdp: &mut Cdp) -> Result<Option<Vec<PageInfo>>, String> {
 pub fn is_internal(url: &str, title: &str) -> bool {
     let url = url.trim();
     let title = title.trim();
-    title == "Omnibox Popup"
-        || cdp_client::protected::Protected::default().url(url)
+    (title == "Omnibox Popup" && !url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")))        || cdp_client::protected::Protected::default().url(url)
         || url.starts_with("chrome-search://")
         || (url.is_empty() && title.to_ascii_lowercase().ends_with("popup"))
 }
@@ -1857,7 +1856,7 @@ pub fn lookup_ref<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{await_child_commits, cdp_error_response, committed_frame_url, frame_display_url, frame_tree, mime_from_name, navigation_commits, upload_call_args, upload_entry, validate_upload_path, MAX_UPLOAD_BYTES};
+    use super::{await_child_commits, cdp_error_response, committed_frame_url, frame_display_url, frame_tree, is_internal, mime_from_name, navigation_commits, upload_call_args, upload_entry, validate_upload_path, MAX_UPLOAD_BYTES};
     use crate::cdp::{Cdp, Transport};
     use crate::snapshot::FrameRec;
     use serde_json::{json, Value};
@@ -1865,6 +1864,19 @@ mod tests {
     use std::time::{Duration, Instant};
     #[cfg(not(target_arch = "wasm32"))]
     use super::upload_file_paths;
+
+    #[test]
+    fn a_browser_ui_title_hides_only_targets_without_a_web_url() {
+        for url in ["chrome://omnibox-popup.top-chrome/", "", "about:blank", "chrome-untrusted://omnibox/", "devtools://devtools/", "not a url"] {
+            assert!(is_internal(url, "Omnibox Popup"), "{url}");
+        }
+        for url in ["https://example.test/top", "http://example.test/", " https://example.test/a "] {
+            assert!(!is_internal(url, "Omnibox Popup"), "{url}");
+            assert!(!is_internal(url, " Omnibox Popup "), "{url}");
+        }
+        assert!(is_internal("", "Tab Search Popup"));
+        assert!(!is_internal("https://example.test/", "Tab Search Popup"));
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

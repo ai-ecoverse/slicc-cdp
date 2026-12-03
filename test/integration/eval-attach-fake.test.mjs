@@ -1757,6 +1757,67 @@ for (const [scope, world, shape, reply] of [
   });
 }
 
+for (const scope of ['host', 'match']) {
+  for (const world of ['main', 'isolated']) {
+    test(`eval-attach ${world} --${scope}: an ordinary tab retitled Omnibox Popup stays listed and never runs again`, async (t) => {
+      const row = documentRows['first document of a new tab'];
+      let armed = false;
+      let retitled = 0;
+      const retitle = (message, send) => {
+        if (!armed || retitled >= 2 || !pageListing(message)) return false;
+        retitled += 1;
+        const infos = [
+          {
+            targetId: 'TAB',
+            type: 'page',
+            url: 'https://example.test/top',
+            title: 'Omnibox Popup',
+            attached: true,
+            canAccessOpener: false,
+            browserContextId: 'CTX',
+          },
+        ];
+        send({ id: message.id, result: { targetInfos: infos } });
+        return true;
+      };
+      const { backend, held, settle, report } = await documentHolder(
+        t,
+        row,
+        world,
+        [undefined],
+        undefined,
+        retitle,
+        scope === 'host' ? ['--host', 'example.test'] : ['--match', 'https://example.test/*']
+      );
+      await held.event('message', (e) => e.frameId === row.frameId);
+      const { calls } = backend;
+      const session = clientSession(calls, 'TAB');
+      const attaches = () =>
+        calls.filter((c) => c.method === 'Target.attachToTarget' && c.params.targetId === 'TAB')
+          .length;
+      const attached = attaches();
+      armed = true;
+      await until(() => retitled === 2 || held.events().some((e) => e.event === 'stopped'));
+      const stopped = await settle();
+      assert.deepEqual(report(), {
+        attempts: 1,
+        installed: [uniqueFor(row, world)],
+        ready: 1,
+        messages: 1,
+        refused: [],
+      });
+      assert.equal(
+        calls
+          .slice(0, stopped)
+          .filter((c) => c.method === 'Target.detachFromTarget' && c.params.sessionId === session)
+          .length,
+        0
+      );
+      assert.equal(attaches(), attached);
+    });
+  }
+}
+
 for (const [world, listing] of [
   ['main', 'periodic tab'],
   ['isolated', 'periodic tab'],
