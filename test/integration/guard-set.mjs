@@ -8,6 +8,7 @@ import catalog from '@ai-ecoverse/slicc-browsers/catalog.json' with { type: 'jso
 import { fixtureServer } from '@ai-ecoverse/slicc-browsers/fixture';
 import { skipReason } from '@ai-ecoverse/slicc-browsers/guard-driver.mjs';
 import { run, summary } from '@ai-ecoverse/slicc-browsers/guard-runner';
+import { beaconRecord, beaconRow } from './beacon-record.mjs';
 import { launchBrowser, rawSocket } from './browser.mjs';
 import { requireChrome } from './chrome-policy.mjs';
 import { acquire, cleanup, cleanupGrace, deadline, normalizeError } from './cleanup.mjs';
@@ -434,6 +435,7 @@ export async function runPartition(t, id) {
       );
       requireRedirectRegistration(fixture);
       const targets = origins(fixture);
+      const beacons = beaconRecord(targets);
       const execution = await run(selected, {
         fixture,
         targets,
@@ -499,6 +501,7 @@ export async function runPartition(t, id) {
             )
               ? await guardDiagnostics(browser.wsUrl, metadata)
               : null;
+          const beacon = beaconRow(metadata) ? beacons.watch(rowKey(metadata)) : undefined;
           let client;
           try {
             client = await acquire(
@@ -510,7 +513,9 @@ export async function runPartition(t, id) {
                     onMessage: (message) => {
                       onMessage(message);
                       trace?.onMessage(message);
+                      beacon?.onMessage(message);
                     },
+                    onCommand: beacon?.onCommand,
                     signal,
                     deadlineAt: setupDeadline,
                   })
@@ -522,6 +527,7 @@ export async function runPartition(t, id) {
           } catch (error) {
             await cleanup([() => trace?.close()], error);
           }
+          beacon?.attach(client);
           if (vector.id === 'C8.iframe-error' || vector.id === 'C9.frame-nested') {
             const observe =
               vector.id === 'C8.iframe-error'
@@ -647,6 +653,11 @@ export async function runPartition(t, id) {
         log: (row) => {
           const witness = witnesses.get(rowKey(row))?.failure(row);
           witnesses.delete(rowKey(row));
+          const beacon = beacons.failure(row, fixture, rowKey(row));
+          if (beacon) {
+            diagnostics.push(beacon);
+            process.stdout.write(`beacon-record ${JSON.stringify(beacon)}\n`);
+          }
           if (witness) {
             witnessFailures.push(witness);
             process.stdout.write(`client-witness ${JSON.stringify(witness)}\n`);
