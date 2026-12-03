@@ -1775,6 +1775,10 @@ impl Cdp {
 
     fn admit_for(&mut self, method: &str, params: &Value, session_id: Option<&str>, holder_debugger: bool, refresh_left: Duration) -> Result<(), String> {
         if let Some(error) = self.guard.configuration_error() { return Err(format!("{error}\n")) }
+        if !holder_debugger && subscriptions::command(method) {
+            self.release_stale_subscription_pauses();
+            if session_id.is_some_and(|s| self.subscription_dialog_open(s)) { return Err(self.refusal()) }
+        }
         if debugger_domain(method) && !subscriptions::command(method) && (!holder_debugger || !matches!(debugger_lifetime(method), Some(DebuggerLifetime::Persistent | DebuggerLifetime::Cleanup | DebuggerLifetime::Control))) { return Err(PERSISTENT.into()); }
         if self.renderer_crashed(session_id, params.get("targetId").and_then(Value::as_str)) { return Err(RENDERER_CRASHED.to_string()) }
         if method == "Page.handleJavaScriptDialog" {
@@ -6589,7 +6593,12 @@ impl Cdp {
         self.har_forget(session);
     }
 
-    fn absorb(&mut self, mut value: Value) {
+    fn absorb(&mut self, value: Value) {
+        self.absorb_message(value);
+        self.release_stale_subscription_pauses();
+    }
+
+    fn absorb_message(&mut self, mut value: Value) {
         if let Some(id) = value.get("id").and_then(|item| item.as_i64()) {
             if self.private_timeouts.remove(&id) {
                 if let Some(session) = value.pointer("/result/sessionId").and_then(Value::as_str) {

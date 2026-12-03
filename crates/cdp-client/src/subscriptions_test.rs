@@ -162,6 +162,100 @@ fn public_pause_is_released_if_a_lock_arrives_before_client_resume() {
 }
 
 #[test]
+fn public_pause_resume_ack_consumes_only_the_shown_pause() {
+    let (mut cdp, _, s, sent) = subscription_seed();
+    for params in [json!({"extra":0}), json!({"maxScriptsCacheSize":-1}), json!({"maxScriptsCacheSize":"0"})] {
+        assert!(cdp.call("Debugger.enable", params, Some(&s)).is_err());
+    }
+    assert!(sent.borrow().iter().all(|c| c["method"] != "Debugger.enable"));
+    cdp.call("Debugger.enable", json!({"maxScriptsCacheSize":0}), Some(&s)).unwrap();
+    let paused = subscription_pause(&s, "replay");
+    let resumed = json!({"method":"Debugger.resumed","sessionId":s,"params":{}});
+    cdp.absorb(paused.clone());
+    assert!(cdp.events.contains(&paused));
+    cdp.call("Debugger.resume", json!({}), Some(&s)).unwrap();
+    let wire = sent.borrow().len();
+    assert!(cdp.notify("Debugger.resume", json!({}), Some(&s)).is_err());
+    assert!(sent.borrow()[wire..].iter().all(|c| c["method"] != "Debugger.resume"));
+    let mark = cdp.events.len();
+    cdp.absorb(resumed.clone());
+    cdp.absorb(resumed.clone());
+    assert_eq!(cdp.events[mark..].iter().filter(|e| **e == resumed).count(), 1);
+    cdp.absorb(paused);
+    cdp.call("Debugger.resume", json!({}), Some(&s)).unwrap();
+    let wire = sent.borrow().len();
+    let guard = cdp.guards["T"].clone();
+    cdp.absorb(json!({"method":"Page.frameStartedNavigating","sessionId":guard,"params":{"frameId":"T","url":POPUP_SEVEN,"loaderId":"LP"}}));
+    assert!(cdp.document_locked(&s));
+    assert!(sent.borrow()[wire..].iter().all(|c| c["method"] != "Debugger.resume"));
+}
+
+#[test]
+fn stale_queued_resumed_retires_the_shown_pause_without_publishing_or_resuming_again() {
+    let (mut cdp, _, s, sent) = subscription_seed();
+    cdp.call("Debugger.enable", json!({}), Some(&s)).unwrap();
+    let paused = subscription_pause(&s, "replay");
+    cdp.absorb(paused.clone());
+    assert!(cdp.events.contains(&paused));
+    let resumed = json!({"method":"Debugger.resumed","sessionId":s,"params":{}});
+    cdp.checking_page_events = true;
+    cdp.absorb(resumed.clone());
+    assert!(cdp.pending_events.iter().any(|p| p.event == resumed));
+    let wire = sent.borrow().len();
+    cdp.absorb(json!({"method":"Runtime.executionContextsCleared","sessionId":s,"params":{}}));
+    cdp.checking_page_events = false;
+    cdp.flush_probe_events();
+    assert!(!cdp.events.contains(&resumed));
+    assert!(cdp.call("Debugger.resume", json!({}), Some(&s)).is_err());
+    assert!(sent.borrow()[wire..].iter().all(|c| c["method"] != "Debugger.resume"));
+}
+
+#[test]
+fn a_guard_only_transition_releases_the_shown_pause_without_a_public_event() {
+    let (mut cdp, _, s, sent) = subscription_seed();
+    cdp.call("Debugger.enable", json!({}), Some(&s)).unwrap();
+    let paused = subscription_pause(&s, "replay");
+    cdp.absorb(paused.clone());
+    assert!(cdp.events.contains(&paused));
+    let guard = cdp.guards["T"].clone();
+    cdp.origin_probing = true;
+    let wire = sent.borrow().len();
+    let mark = cdp.events.len();
+    cdp.absorb(json!({"method":"Page.frameStartedNavigating","sessionId":guard,"params":{"frameId":"T","url":POPUP_SEVEN,"loaderId":"LP"}}));
+    assert!(cdp.document_locked(&s));
+    assert_eq!(cdp.events.len(), mark);
+    assert_eq!(sent.borrow()[wire..].iter().filter(|c| c["method"] == "Debugger.resume" && c["sessionId"] == s).count(), 1);
+    cdp.origin_probing = false;
+    assert!(cdp.call("Debugger.resume", json!({}), Some(&s)).is_err());
+    assert_eq!(sent.borrow()[wire..].iter().filter(|c| c["method"] == "Debugger.resume").count(), 1);
+}
+
+#[test]
+fn subscriptions_refuse_an_observed_dialog_and_a_crashed_renderer() {
+    let (mut cdp, _, s, sent) = subscription_seed();
+    let guard = cdp.guards["T"].clone();
+    cdp.call("Debugger.enable", json!({}), Some(&s)).unwrap();
+    cdp.absorb(subscription_pause(&s, "replay"));
+    for condition in ["dialog", "crash"] {
+        if condition == "dialog" {
+            cdp.absorb(json!({"method":"Page.javascriptDialogOpening","sessionId":guard,"params":{"url":"https://example.test/","frameId":"T"}}));
+        } else {
+            cdp.absorb(json!({"method":"Inspector.targetCrashed","sessionId":guard,"params":{}}));
+        }
+        let wire = sent.borrow().len();
+        for (method, params) in [("Debugger.disable", json!({})), ("Debugger.resume", json!({})), ("Debugger.enable", json!({})),
+            ("Runtime.addBinding", json!({"name":"bridge"})), ("Runtime.removeBinding", json!({"name":"bridge"}))] {
+            assert!(cdp.call(method, params, Some(&s)).is_err(), "{condition}: {method}");
+            assert!(sent.borrow()[wire..].iter().all(|c| c["method"] != method));
+        }
+        if condition == "dialog" {
+            cdp.absorb(json!({"method":"Page.javascriptDialogClosed","sessionId":guard,"params":{}}));
+            cdp.call("Debugger.disable", json!({}), Some(&s)).unwrap();
+        }
+    }
+}
+
+#[test]
 fn subscription_setup_does_not_admit_extra_controls_or_take_the_private_lease() {
     let (mut cdp, _, s, sent) = subscription_seed();
     cdp.call("Debugger.enable", json!({}), Some(&s)).unwrap();

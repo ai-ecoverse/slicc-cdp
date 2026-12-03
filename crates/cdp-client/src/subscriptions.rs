@@ -7,12 +7,24 @@ pub(super) enum World {
     Unique(String),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Resume {
+    Available,
+    Sent,
+    Acknowledged,
+}
+
+struct ShownPause {
+    document: EventDocument,
+    resume: Resume,
+}
+
 #[derive(Default)]
 pub(super) struct Subscriptions {
     pub(super) debugger: bool,
     bindings: BTreeMap<String, BTreeSet<World>>,
     scripts: BTreeMap<String, String>,
-    paused: Option<EventDocument>,
+    paused: Option<ShownPause>,
     generation: u64,
 }
 
@@ -28,12 +40,23 @@ pub(super) fn event(method: &str) -> bool {
 }
 
 impl Cdp {
-    fn subscription_page(&self, session: &str) -> bool {
+    pub(super) fn subscription_dialog_open(&self, session: &str) -> bool {
+        !self.dialogs.is_empty() && self.session_target(session).is_some_and(|target| {
+            self.dialogs.keys().any(|peer| self.session_target(peer).as_ref() == Some(&target))
+        })
+    }
+
+    fn subscription_client(&self, session: &str) -> bool {
         self.client_sessions.contains(session)
-            && !self.content_blocked(session)
-            && !self.document_locked(session)
             && !self.renderer_crashed(Some(session), None)
             && !self.dialog_sessions.contains(session)
+            && !self.subscription_dialog_open(session)
+    }
+
+    fn subscription_page(&self, session: &str) -> bool {
+        self.subscription_client(session)
+            && !self.content_blocked(session)
+            && !self.document_locked(session)
             && self.session_target(session).is_some_and(|t| {
                 !self.abandoned.contains(&t)
                     && !self.is_protected_target(&t)
@@ -75,8 +98,9 @@ impl Cdp {
             "Debugger.disable" => fields.is_empty(),
             "Debugger.resume" => {
                 fields.is_empty()
-                    && self.subscriptions.get(session).and_then(|sub| sub.paused.as_ref())
-                        == Some(&self.event_document(session))
+                    && self.subscriptions.get(session).and_then(|sub| sub.paused.as_ref()).is_some_and(|pause| {
+                        pause.resume == Resume::Available && pause.document == self.event_document(session)
+                    })
             }
             "Runtime.addBinding" => {
                 valid_name
@@ -100,7 +124,7 @@ impl Cdp {
         {
             return Err(crate::worlds::REFUSAL.into());
         }
-        let locked_disable = method == "Debugger.disable" && self.client_sessions.contains(session)
+        let locked_disable = method == "Debugger.disable" && self.subscription_client(session)
             && self.locked_setup(method, Some(session));
         if !valid
             || !(locked_disable || self.subscription_page(session))
@@ -140,6 +164,10 @@ impl Cdp {
         let sub = self.subscriptions.entry(session.into()).or_default();
         let added = match method {
             "Debugger.enable" => !std::mem::replace(&mut sub.debugger, true),
+            "Debugger.resume" => {
+                sub.paused.as_mut().unwrap().resume = Resume::Sent;
+                false
+            }
             "Runtime.addBinding" => {
                 sub.bindings.entry(params["name"].as_str().unwrap().into()).or_default().insert(world.clone())
             }
@@ -157,6 +185,13 @@ impl Cdp {
         ok: bool,
     ) {
         let Some(sub) = self.subscriptions.get_mut(session) else { return };
+        if method == "Debugger.resume" {
+            if let Some(pause) = sub.paused.as_mut().filter(|pause| pause.resume == Resume::Sent) {
+                pause.resume = if ok { Resume::Acknowledged } else { Resume::Available };
+            }
+            self.release_stale_subscription_pauses();
+            return;
+        }
         if method == "Debugger.disable" && ok || method == "Debugger.enable" && !ok && added.is_some() {
             sub.debugger = false;
             sub.scripts.clear();
@@ -179,24 +214,27 @@ impl Cdp {
             .subscriptions
             .iter()
             .filter_map(|(s, sub)| {
-                let document = sub.paused.as_ref()?;
-                (!self.subscription_page(s) || document != &self.event_document(s)).then(|| s.clone())
+                let pause = sub.paused.as_ref()?;
+                (pause.resume != Resume::Sent && (!self.subscription_page(s) || pause.document != self.event_document(s)))
+                    .then(|| (s.clone(), pause.resume == Resume::Available))
             })
             .collect();
-        for session in stale {
+        for (session, needs_resume) in stale {
             self.subscriptions.get_mut(&session).unwrap().paused = None;
-            let _ = self.send("Debugger.resume", json!({}), Some(&session));
+            if needs_resume {
+                let _ = self.send("Debugger.resume", json!({}), Some(&session));
+            }
         }
     }
 
     pub(super) fn rescue_subscription_pause(&mut self, event: &Value) {
+        if !matches!(event["method"].as_str(), Some("Debugger.paused" | "Debugger.resumed")) { return }
+        let Some(session) = event["sessionId"].as_str().filter(|s| !s.is_empty()) else { return };
+        if let Some(sub) = self.subscriptions.get_mut(session) {
+            sub.paused = None;
+        }
         if event["method"] == "Debugger.paused" {
-            if let Some(session) = event["sessionId"].as_str().filter(|s| !s.is_empty()) {
-                if let Some(sub) = self.subscriptions.get_mut(session) {
-                    sub.paused = None;
-                }
-                let _ = self.send("Debugger.resume", json!({}), Some(session));
-            }
+            let _ = self.send("Debugger.resume", json!({}), Some(session));
         }
     }
 
@@ -267,7 +305,7 @@ impl Cdp {
                     })
                     && known_scripts(p, &script)
             }
-            Some("Debugger.resumed") => sub.debugger && sub.paused.as_ref() == Some(&self.event_document(session)),
+            Some("Debugger.resumed") => sub.debugger && sub.paused.as_ref().is_some_and(|p| p.document == self.event_document(session)),
             _ => false,
         }
     }
@@ -307,7 +345,7 @@ impl Cdp {
                         sub.scripts.insert(id.unwrap(), unique.unwrap().into());
                     }
                     if method == "Debugger.paused" {
-                        sub.paused = Some(document);
+                        sub.paused = Some(ShownPause { document, resume: Resume::Available });
                     }
                     if method == "Debugger.resumed" {
                         sub.paused = None;
@@ -319,11 +357,6 @@ impl Cdp {
         if parsed {
             if let Some(id) = value["params"]["scriptId"].as_str() {
                 self.worlds.hide_script(&s, id);
-            }
-        }
-        if method == "Debugger.resumed" {
-            if let Some(sub) = self.subscriptions.get_mut(&s) {
-                sub.paused = None;
             }
         }
         self.rescue_subscription_pause(&value);
