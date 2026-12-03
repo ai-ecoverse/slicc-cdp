@@ -36,7 +36,7 @@ test('CI is one caller of slicc-shared-web pipeline.yml, at the release of the h
 test('CI runs on pull requests, merge groups and pushes to main, and cancels a superseded run only on a pull request', () => {
   assert.match(
     ci,
-    /\non:\n {2}pull_request:\n {2}merge_group:\n {2}push:\n {4}branches: \[main\]\n\n/
+    /\non:\n {2}pull_request:\n {4}types: \[opened, synchronize, reopened, ready_for_review\]\n {2}merge_group:\n {2}push:\n {4}branches: \[main\]\n\n/
   );
   assert.match(
     ci,
