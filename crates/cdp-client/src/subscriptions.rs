@@ -100,8 +100,10 @@ impl Cdp {
         {
             return Err(crate::worlds::REFUSAL.into());
         }
+        let locked_disable = method == "Debugger.disable" && self.client_sessions.contains(session)
+            && self.locked_setup(method, Some(session));
         if !valid
-            || !self.subscription_page(session)
+            || !(locked_disable || self.subscription_page(session))
             || debugger_domain(method) && self.eval_early.arms.contains_key(session)
         {
             return Err(self.refusal());
@@ -204,14 +206,19 @@ impl Cdp {
         if frame[0].is_empty() || proof.loader.as_ref() != Some(&frame[0]) {
             return None;
         }
-        let placed = !proof.default && proof.origin.is_empty()
-            || self.execution_origin_verified(session, &self.session_target(session)?, state, proof);
-        placed.then_some(proof)
+        self.execution_origin_verified(session, &self.session_target(session)?, state, proof).then_some(proof)
     }
 
     fn ordinary_script_urls(&self, session: &str, params: &Value, frame_url: &str) -> bool {
         let Some(script) = params["url"].as_str() else { return false };
-        if !script.is_empty() && self.resource_protected(session, script) {
+        let ordinary = |url: &str| url.is_empty() || !self.resource_protected(session, url);
+        let optional_url = |field: Option<&Value>| field.is_none_or(|v| v.as_str().is_some_and(ordinary));
+        let symbols_ok = params.get("debugSymbols").is_none_or(|symbols| {
+            symbols.as_array().is_some_and(|entries| {
+                entries.iter().all(|entry| entry.is_object() && optional_url(entry.get("externalURL")))
+            })
+        });
+        if !ordinary(script) || !optional_url(params.get("embedderName")) || !symbols_ok {
             return false;
         }
         let Some(map) = params.get("sourceMapURL") else { return true };

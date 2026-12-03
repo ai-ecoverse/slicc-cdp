@@ -34,9 +34,7 @@ impl Worlds {
     }
 
     pub fn sensitive(method: &str) -> bool {
-        ["Debugger.", "Profiler.", "HeapProfiler."]
-            .iter()
-            .any(|prefix| method.starts_with(prefix))
+        method != "Debugger.disable" && ["Debugger.", "Profiler.", "HeapProfiler."].iter().any(|prefix| method.starts_with(prefix))
             || method == "Runtime.addBinding"
     }
 

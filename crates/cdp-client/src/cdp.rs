@@ -1526,7 +1526,7 @@ impl Cdp {
         }
         #[cfg(test)]
         self.runtime_stage(method, "reply-admission");
-        let setup_ack = locked_setup || self.locked_setup(method, session_id);
+        let setup_ack = method == "Debugger.disable" || locked_setup || self.locked_setup(method, session_id);
         let result = self.after(method, &params, session_id, if setup_ack { json!({}) } else { result })?;
         self.bind_streams(method, session_id, &result, &checks);
         #[cfg(test)]
@@ -1711,7 +1711,7 @@ impl Cdp {
         if matches!(method, "Target.createTarget" | "Target.attachToTarget") {
             return Err(format!("{method} must be a call, not a notify\n"));
         }
-        if content_command(method, &params) == Some(true) {
+        if subscriptions::command(method) || content_command(method, &params) == Some(true) {
             self.call(method, params, session_id)?;
             return Ok(());
         }
@@ -1847,7 +1847,7 @@ impl Cdp {
                 return Err(reason.into());
             }
         }
-        if debugger_domain(method) {
+        if debugger_domain(method) && !(method == "Debugger.disable" && self.locked_setup(method, session_id)) {
             self.verify_page_scope(session_id)?;
         }
         if params["targetId"].as_str().is_some_and(|target| self.abandoned.contains(target)
@@ -6994,7 +6994,7 @@ fn debugger_domain(method: &str) -> bool {
 }
 
 fn content_command(method: &str, params: &Value) -> Option<bool> {
-    if debugger_domain(method) {
+    if debugger_domain(method) && method != "Debugger.disable" {
         return debugger_lifetime(method).filter(|class| *class != DebuggerLifetime::Document).map(|_| true);
     }
     if method == "Runtime.evaluate"
