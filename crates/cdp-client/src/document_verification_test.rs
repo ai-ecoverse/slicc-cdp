@@ -97,15 +97,17 @@ const INSTALL: &str = "Page.addScriptToEvaluateOnNewDocument";
 struct Wire {
     sent: std::rc::Rc<std::cell::RefCell<Vec<Value>>>,
     inbox: std::collections::VecDeque<String>,
-    during_tree: Vec<Value>,
+    during: (&'static str, Vec<Value>),
 }
 
 impl Transport for Wire {
     fn send_text(&mut self, text: &str) -> Result<(), String> {
         let command: Value = serde_json::from_str(text).unwrap();
         self.sent.borrow_mut().push(command.clone());
+        if command["method"] == self.during.0 {
+            for event in self.during.1.drain(..) { self.inbox.push_back(event.to_string()); }
+        }
         let result = if command["method"] == "Page.getFrameTree" {
-            for event in self.during_tree.drain(..) { self.inbox.push_back(event.to_string()); }
             attach_tree()
         } else if command["method"] == INSTALL { json!({"identifier":"1"}) } else { json!({}) };
         self.inbox.push_back(json!({"id":command["id"],"sessionId":command["sessionId"],"result":result}).to_string());
@@ -124,8 +126,12 @@ fn attach_tree() -> Value {
 }
 
 fn attach_client(during_tree: Vec<Value>) -> (Cdp, std::rc::Rc<std::cell::RefCell<Vec<Value>>>) {
+    client_with_events("Page.getFrameTree", during_tree)
+}
+
+fn client_with_events(method: &'static str, events: Vec<Value>) -> (Cdp, std::rc::Rc<std::cell::RefCell<Vec<Value>>>) {
     let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    (Cdp::from_transport(Box::new(Wire { sent: sent.clone(), inbox: Default::default(), during_tree })), sent)
+    (Cdp::from_transport(Box::new(Wire { sent: sent.clone(), inbox: Default::default(), during: (method, events) })), sent)
 }
 
 fn child_committed_during_tree_read() -> Value {
@@ -196,6 +202,48 @@ fn eval_attach_refuses_when_the_epoch_moves_and_the_target_is_content_blocked() 
     let (mut cdp, sent) = attach_client(vec![child_committed_during_tree_read()]);
     seal(&mut cdp);
     assert_refused_and_uninstalled(&mut cdp, &sent, "both");
+}
+
+#[test]
+fn eval_attach_replays_only_for_a_committed_ordinary_root_with_the_requested_loader() {
+    let load = json!({"sessionId":"S","method":"Page.loadEventFired","params":{"timestamp":1}});
+    let (mut cdp, sent) = client_with_events("Runtime.disable", vec![load]);
+    cdp.session_targets.insert("S".into(), "PAGE".into());
+    cdp.targets.insert("PAGE".into(), json!({"targetId":"PAGE","type":"page","url":"https://ordinary.test/"}));
+    let quiet = |cdp: &mut Cdp, loader, case| {
+        let replay = cdp.eval_attach_replay_contexts("S", loader);
+        assert_eq!(replay, Ok(None), "{case}: {:?}", methods(&sent));
+        assert!(sent.borrow().is_empty(), "{case}: {:?}", methods(&sent));
+    };
+    let root = &attach_tree()["frameTree"]["frame"];
+    cdp.main_commit("S", root);
+    quiet(&mut cdp, "OTHER", "loader mismatch");
+    cdp.documents.get_mut("PAGE").unwrap().navigating = true;
+    quiet(&mut cdp, "LROOT", "navigating");
+
+    let error = json!({"id":"ROOT","loaderId":"ERR","url":"chrome-error://chromewebdata/","securityOrigin":"://","unreachableUrl":"https://vault.sliccy.ai/"});
+    cdp.main_commit("S", &error);
+    assert!(cdp.sealed_session("S"));
+    quiet(&mut cdp, "ERR", "sealed root");
+    cdp.main_commit("S", &json!({"id":"ROOT","loaderId":"BLANK","url":"about:blank","securityOrigin":""}));
+    cdp.note_origin_read("PAGE", true, None);
+    assert!(cdp.failed_read_session("S"));
+    quiet(&mut cdp, "BLANK", "failed origin read");
+
+    cdp.main_commit("S", root);
+    let mut child = error;
+    child["id"] = json!("CHILD");
+    child["parentId"] = json!("ROOT");
+    cdp.absorb(json!({"sessionId":"S","method":"Page.frameNavigated","params":{"frame":child}}));
+    assert!(!cdp.content_blocked("S") && cdp.sealed_event_session("S"));
+    quiet(&mut cdp, "LROOT", "sealed child on ordinary root");
+    cdp.absorb(child_committed_during_tree_read());
+
+    let before = cdp.events().len();
+    assert_eq!(cdp.eval_attach_replay_contexts("S", "LROOT"), Ok(Some(before + 1)));
+    assert_eq!(cdp.events()[before]["method"], "Page.loadEventFired");
+    assert_eq!(methods(&sent), ["Runtime.disable", "Runtime.enable"]);
+    assert!(sent.borrow().iter().all(|call| call["sessionId"] == "S"));
 }
 
 #[test]
