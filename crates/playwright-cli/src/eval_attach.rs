@@ -172,7 +172,7 @@ impl Holder<'_> {
         absorb(cdp, tab);
         let tree = match cdp.call("Page.getFrameTree", json!({}), Some(&tab.session)) {
             Ok(tree) => tree,
-            Err(_) => { tab.installed = None; tab.finish_early = true; return self.refuse(target, "blocked", "guard") }
+            Err(_) => { tab.installed = None; return self.refuse(target, "blocked", "guard") }
         };
         snapshot(cdp, tab);
         let frame = &tree["frameTree"]["frame"];
@@ -188,16 +188,6 @@ impl Holder<'_> {
             tab.installed = None;
             tab.finish_early = true;
             return Ok(());
-        }
-        if tab.root_loader != loader {
-            if !self.early && !tab.root_loader.is_empty() && default_context(tab, frame_id).is_none_or(|c| tab.attempted.contains_key(text(c, "uniqueId"))) {
-                if let Ok(Some(from)) = cdp.eval_attach_replay_contexts(&tab.session, loader) {
-                    tab.contexts.clear();
-                    tab.seen = from;
-                    loader.clone_into(&mut tab.root_loader);
-                    return Ok(());
-                }
-            } else { loader.clone_into(&mut tab.root_loader); }
         }
         let infos = if self.same_origin || !self.origins.is_empty() {
             cdp.call("Target.getTargets", json!({}), None).ok().and_then(|value| value["targetInfos"].as_array().cloned()).unwrap_or_default()
@@ -346,13 +336,31 @@ impl Holder<'_> {
         let url = text(frame, "url");
         let early = self.early && chain.len() == 1;
         let default = default_context(tab, frame_id).cloned();
+        if chain.len() == 1 && tab.moved { return Ok(()) }
+        let changed = chain.len() == 1 && tab.root_loader != loader;
+        let recovering = changed && !tab.root_loader.is_empty();
+        if changed {
+            if default.as_ref().is_none_or(|c| !tab.root_loader.is_empty() && tab.attempted.contains_key(text(c, "uniqueId"))) {
+                if let Ok(Some(from)) = cdp.eval_attach_replay_contexts(&tab.session, loader) {
+                    tab.contexts.clear();
+                    tab.seen = from;
+                }
+                return Ok(());
+            }
+            if recovering {
+                if !cdp.eval_attach_recovered_root(&tab.session, loader) { return Ok(()) }
+                absorb(cdp, tab);
+                if tab.moved || default_context(tab, frame_id) != default.as_ref() { return Ok(()) }
+            }
+        }
         let Some(default) = default else { return Ok(()) };
         let unique = text(&default, "uniqueId");
         if unique.is_empty() { return self.unverified(target, frame, chain, loader, "default-no-uniqueId") }
         if tab.installed.as_ref().is_some_and(|installed| installed.default != unique || installed.loader != loader) { tab.installed = None; }
         if !tab.attempted.contains_key(unique) {
+            if early && cdp.eval_attach_early_waiting(&tab.session, unique) { return Ok(()) }
+            let previous = changed.then(|| std::mem::replace(&mut tab.root_loader, loader.into()));
             if early {
-                if cdp.eval_attach_early_waiting(&tab.session, unique) { return Ok(()) }
                 tab.finish_early = cdp.eval_attach_early_paused(&tab.session, unique);
                 if !cdp.eval_attach_early_paused(&tab.session, unique) {
                     tab.attempted.insert(unique.to_string(), None);
@@ -395,11 +403,17 @@ impl Holder<'_> {
             let mut report = Report::for_command("eval").with_intent("eval", self.invocation.intent.as_deref());
             report.tab(target);
             report.begin(cdp);
-            let installed = if early {
+            let (installed, dispatched) = cdp.eval_attach_attempt(|cdp| if early {
                 cdp.eval_attach_early_evaluate(&tab.session, unique, json!({"expression":self.install_source(url),"uniqueContextId":context,"returnByValue":true})).and_then(evaluated)
-            } else { evaluate(cdp, &tab.session, context, &self.install_source(url)) };
+            } else { evaluate(cdp, &tab.session, context, &self.install_source(url)) });
             let outcome = match &installed { Ok(Value::Bool(true)) => Output::ok(""), _ => Output::err("eval-attach: installation refused or script threw\n") };
             report.finish(cdp, &outcome);
+            if recovering && !dispatched && installed.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")) {
+                tab.attempted.remove(unique);
+                tab.root_loader = previous.unwrap();
+                tab.finish_early = false;
+                return Ok(());
+            }
             if !matches!(installed, Ok(Value::Bool(true))) {
                 let reason = if installed.as_ref().err().is_some_and(|message| message == "eval-attach: late\n") { "late" } else { "installation" };
                 return self.refuse_document(target, frame, chain, unique, reason);
