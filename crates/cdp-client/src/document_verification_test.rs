@@ -98,6 +98,7 @@ struct Wire {
     sent: std::rc::Rc<std::cell::RefCell<Vec<Value>>>,
     inbox: std::collections::VecDeque<String>,
     during: (&'static str, Vec<Value>),
+    replies: std::collections::VecDeque<(Value, Option<Value>)>,
 }
 
 impl Transport for Wire {
@@ -107,7 +108,10 @@ impl Transport for Wire {
         if command["method"] == self.during.0 {
             for event in self.during.1.drain(..) { self.inbox.push_back(event.to_string()); }
         }
-        let result = if command["method"] == "Page.getFrameTree" {
+        let result = if let Some((reply, event)) = self.replies.pop_front() {
+            if let Some(event) = event { self.inbox.push_back(event.to_string()); }
+            reply
+        } else if command["method"] == "Page.getFrameTree" {
             attach_tree()
         } else if command["method"] == INSTALL { json!({"identifier":"1"}) } else { json!({}) };
         self.inbox.push_back(json!({"id":command["id"],"sessionId":command["sessionId"],"result":result}).to_string());
@@ -130,8 +134,12 @@ fn attach_client(during_tree: Vec<Value>) -> (Cdp, std::rc::Rc<std::cell::RefCel
 }
 
 fn client_with_events(method: &'static str, events: Vec<Value>) -> (Cdp, std::rc::Rc<std::cell::RefCell<Vec<Value>>>) {
+    wire_client(method, events, Default::default())
+}
+
+fn wire_client(method: &'static str, events: Vec<Value>, replies: std::collections::VecDeque<(Value, Option<Value>)>) -> (Cdp, std::rc::Rc<std::cell::RefCell<Vec<Value>>>) {
     let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    (Cdp::from_transport(Box::new(Wire { sent: sent.clone(), inbox: Default::default(), during: (method, events) })), sent)
+    (Cdp::from_transport(Box::new(Wire { sent: sent.clone(), inbox: Default::default(), during: (method, events), replies })), sent)
 }
 
 fn child_committed_during_tree_read() -> Value {
@@ -244,6 +252,57 @@ fn eval_attach_replays_only_for_a_committed_ordinary_root_with_the_requested_loa
     assert_eq!(cdp.events()[before]["method"], "Page.loadEventFired");
     assert_eq!(methods(&sent), ["Runtime.disable", "Runtime.enable"]);
     assert!(sent.borrow().iter().all(|call| call["sessionId"] == "S"));
+}
+
+#[test]
+fn eval_attach_replay_measures_the_private_tree_while_the_client_has_a_sealed_child() {
+    let mut sealed = attach_tree();
+    let frame = &mut sealed["frameTree"]["childFrames"][0]["frame"];
+    frame["url"] = json!("chrome-error://chromewebdata/");
+    frame["securityOrigin"] = json!("://");
+    frame["unreachableUrl"] = json!("https://vault.sliccy.ai/");
+    let child_commit = json!({"sessionId":"OOP","method":"Page.frameNavigated","params":{"frame":frame}});
+    let omitted = json!({"frameTree":{"frame":sealed["frameTree"]["frame"]}});
+    let mut listed = sealed.clone();
+    listed["frameTree"]["childFrames"][0]["frame"]["unreachableUrl"] = json!("https://ordinary.test/missing");
+    let page = json!({"targetId":"PAGE","type":"page","url":"https://ordinary.test/"});
+    let sibling = json!({"targetId":"SIBLING","parentFrameId":"ROOT","type":"iframe","url":"https://ordinary.test/"});
+    let replies = [
+        (json!({"targetInfos":[page,sibling]}), None),
+        (listed, None),
+        (json!({"frameTree":bounds_node("SIBLING")}), Some(child_commit.clone())),
+        (json!({"targetInfos":[page]}), None),
+        (omitted, None),
+    ];
+    let (mut cdp, sent) = wire_client("", Vec::new(), replies.into());
+    cdp.targets.insert("PAGE".into(), page);
+    cdp.targets.insert("SIBLING".into(), sibling);
+    cdp.page_scope_owners.insert("ROOT".into(), "PAGE".into());
+    cdp.session_targets.insert("S".into(), "PAGE".into());
+    cdp.session_targets.insert("OOP".into(), "CHILD".into());
+    cdp.guards.insert("SIBLING".into(), "GS".into());
+    cdp.guard_sessions.insert("GS".into());
+    cdp.guards.insert("PAGE".into(), "G".into());
+    cdp.guard_sessions.insert("G".into());
+    cdp.main_commit("G", &sealed["frameTree"]["frame"]);
+    cdp.absorb(child_commit);
+    cdp.record_frames(&sealed, "S");
+    cdp.runtime_preparing = true;
+    for present in [true, false] {
+        cdp.runtime_probe.clear();
+        assert!(cdp.frame_verified("ROOT") && cdp.sealed_event_session("S"));
+        assert!(cdp.sealed_children.contains_key("CHILD"));
+        let replay = cdp.eval_attach_replay_contexts("S", "LROOT").unwrap();
+        assert!(cdp.runtime_probe.iter().any(|p| p["category"] == "page-proof-complete"));
+        assert_eq!(cdp.eval_attach_committed_root("S", "LROOT"), Some("ROOT"));
+        assert_eq!(replay, (!present).then_some(cdp.events().len()));
+        let commands = sent.take();
+        let observed: Vec<_> = commands.iter().map(|c| (c["method"].as_str().unwrap(), c["sessionId"].as_str())).collect();
+        let mut expected = vec![("Target.getTargets", None), ("Page.getFrameTree", Some("G"))];
+        if present { expected.push(("Page.getFrameTree", Some("GS"))); }
+        else { expected.extend([("Runtime.disable", Some("S")), ("Runtime.enable", Some("S"))]); }
+        assert_eq!(observed, expected);
+    }
 }
 
 fn commit_frame(cdp: &mut Cdp, session: &str, frame: &Value) {

@@ -160,7 +160,7 @@ test('every Rust CLI and client method has an explicit content policy', async ()
   }
   const scripted = {
     'document_verification_test.rs': {
-      sent: ['Runtime.disable', 'Runtime.enable'],
+      sent: ['Target.getTargets', 'Page.getFrameTree', 'Runtime.disable', 'Runtime.enable'],
       events: [
         'Page.frameDetached',
         'Page.frameNavigated',
