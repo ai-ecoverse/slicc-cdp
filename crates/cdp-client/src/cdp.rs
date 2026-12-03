@@ -16,6 +16,8 @@ mod eval_early;
 mod har_guard;
 #[path = "page_scope.rs"]
 mod page_scope;
+#[path = "coverage.rs"]
+mod coverage;
 #[path = "subscriptions.rs"]
 mod subscriptions;
 #[path = "sealed.rs"]
@@ -1455,13 +1457,15 @@ impl Cdp {
         self.runtime_stage(method, "forward");
         let subscription = !holder_debugger && subscriptions::command(method);
         let added = if subscription { self.start_subscription(method, &params, session_id.unwrap_or(""), &checks)? } else { None };
+        let coverage = coverage::command(method).then(|| self.coverage_sequence(session_id.unwrap_or("")));
         let answer = if method.ends_with(".enable") && forwarded == method {
             self.exchange_reply_code(method, sent, session_id, timeout, false, missing_method)
         } else { self.raw_call_execution(&forwarded, sent, compile_session.as_deref().or(session_id), timeout, executed) };
         let acknowledged = answer.is_ok();
         let admitted = (|| {
-        let result = match answer {
+        let mut result = match answer {
             Ok(result) => result,
+            Err(_) if coverage.is_some_and(|at| self.coverage_admit(method, &params, session_id.unwrap_or(""), &checks, at).is_err()) => return Err(self.refusal()),
             Err(message) if missing_method.is_some() => return Err(message),
             Err(message) => {
                 #[cfg(test)]
@@ -1486,7 +1490,7 @@ impl Cdp {
             if method == "Page.captureScreenshot" {
                 self.verify_screenshot_reply(&checks)?;
             } else {
-                self.verify_checks(&checks, matches!(method, "IO.read" | "IO.close"), !method.starts_with("Input."))?;
+                self.verify_checks(&checks, coverage.is_some() || matches!(method, "IO.read" | "IO.close"), !method.starts_with("Input."))?;
             }
         }
         if executed {
@@ -1527,6 +1531,7 @@ impl Cdp {
         #[cfg(test)]
         self.runtime_stage(method, "reply-admission");
         let setup_ack = locked_setup || self.locked_setup(method, session_id);
+        if let Some(at) = coverage { self.coverage_reply(method, &params, session_id.unwrap_or(""), &checks, at, &mut result)?; }
         let result = self.after(method, &params, session_id, if setup_ack { json!({}) } else { result })?;
         self.bind_streams(method, session_id, &result, &checks);
         #[cfg(test)]
@@ -1711,7 +1716,7 @@ impl Cdp {
         if matches!(method, "Target.createTarget" | "Target.attachToTarget") {
             return Err(format!("{method} must be a call, not a notify\n"));
         }
-        if content_command(method, &params) == Some(true) {
+        if content_command(method, &params) == Some(true) || method == "CSS.disable" {
             self.call(method, params, session_id)?;
             return Ok(());
         }
@@ -1859,7 +1864,7 @@ impl Cdp {
         }
         if method == "Browser.setWindowBounds" {
             self.admit_window(params, session_id)?;
-        } else if shield::persistent_capability(method) && debugger_lifetime(method) != Some(DebuggerLifetime::Persistent) && method != "Runtime.addBinding" && !self.locked_setup(method, session_id) && !self.network_state_admitted(method, params, session_id) {
+        } else if shield::persistent_capability(method) && debugger_lifetime(method) != Some(DebuggerLifetime::Persistent) && !subscriptions::command(method) && !self.locked_setup(method, session_id) && !self.network_state_admitted(method, params, session_id) {
             return Err(PERSISTENT.into());
         }
         if method == "Target.autoAttachRelated" || method == "Target.setAutoAttach"
@@ -2095,7 +2100,7 @@ impl Cdp {
         let mut checks = Vec::new();
         if !content { return Ok(checks) }
         let runtime = method.starts_with("Runtime.");
-        let page_scope = if page_scope::content(method) {
+        let page_scope = if page_scope::content(method) || coverage::command(method) {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() { return Err(self.refusal()) }
             let attempt_until = Instant::now() + left.min(DOCUMENT_CHECK);
@@ -2486,6 +2491,7 @@ impl Cdp {
             self.context_proofs.retain(|(owner, _), _| Some(owner.as_str()) != session_id);
             self.retire_subscription_worlds(session_id.unwrap_or(""));
         }
+        if method == "CSS.disable" { self.clear_sheet_publications(session_id.unwrap_or("")); }
         self.worlds.reply(session_id.unwrap_or(""), method, &result);
         if method == "Page.createIsolatedWorld" {
             self.worlds.created(session_id.unwrap_or(""), &result);
@@ -5037,7 +5043,7 @@ impl Cdp {
         if matches!(method, "Page.getResourceContent" | "Page.searchInResource") {
             return self.resource_protected(session, params.get("url").and_then(Value::as_str).unwrap_or(""));
         }
-        if matches!(method, "CSS.getStyleSheetText" | "Debugger.getScriptSource" | "Debugger.getWasmBytecode" | "Debugger.searchInContent" | "Debugger.disassembleWasmModule") {
+        if matches!(method, "Debugger.getWasmBytecode" | "Debugger.searchInContent" | "Debugger.disassembleWasmModule") {
             let id = params.get("styleSheetId").or_else(|| params.get("scriptId")).and_then(Value::as_str).unwrap_or("");
             return self.source_resources.get(&(session.to_string(), id.to_string())).is_none_or(|url| self.resource_protected(session, url));
         }
@@ -6625,6 +6631,8 @@ impl Cdp {
             }
             return;
         }
+        if value["method"] == "Profiler.preciseCoverageDeltaUpdate" { return }
+        self.observe_coverage_source(&value);
         self.adopt_guard_attach(&value);
         self.observe_renderer_crash(&value);
         if value["method"] == "Debugger.paused" && value["sessionId"].as_str().is_some_and(|s| self.content_blocked(s) || self.document_locked(s) || self.away_sessions.contains_key(s) || self.origin_probing && !self.client_sessions.contains(s)) {
@@ -6994,7 +7002,7 @@ fn debugger_domain(method: &str) -> bool {
 }
 
 fn content_command(method: &str, params: &Value) -> Option<bool> {
-    if debugger_domain(method) {
+    if debugger_domain(method) && !coverage::command(method) {
         return debugger_lifetime(method).filter(|class| *class != DebuggerLifetime::Document).map(|_| true);
     }
     if method == "Runtime.evaluate"
@@ -7038,6 +7046,7 @@ fn content_command(method: &str, params: &Value) -> Option<bool> {
         | "IndexedDB.requestDatabaseNames" | "IndexedDB.requestDatabase" | "IndexedDB.requestData" | "IndexedDB.deleteDatabase" | "IndexedDB.deleteObjectStoreEntries" | "IndexedDB.clearObjectStore" | "IndexedDB.getMetadata"
         | "FileSystem.getDirectory"
         | "Target.sendMessageToTarget" | "Target.exposeDevToolsProtocol"
+        | "CSS.startRuleUsageTracking" | "CSS.stopRuleUsageTracking" | "Profiler.startPreciseCoverage" | "Debugger.setSkipAllPauses"
         | "Profiler.stop" | "Profiler.takePreciseCoverage" | "Profiler.getBestEffortCoverage" | "CSS.getStyleSheetText" | "CSS.getComputedStyleForNode" | "CSS.getMatchedStylesForNode" | "CSS.getInlineStylesForNode"
         | "CSS.setStyleSheetText" | "CSS.setStyleTexts" | "CSS.setEffectivePropertyValueForNode" | "CSS.getMediaQueries" | "CSS.getPlatformFontsForNode" => Some(true),
         "Page.enable" | "Page.disable" | "Page.navigate" | "Page.reload" | "Page.stopLoading" | "Page.navigateToHistoryEntry" | "Page.close" | "Page.bringToFront"
@@ -7058,8 +7067,8 @@ fn content_command(method: &str, params: &Value) -> Option<bool> {
         | "Emulation.setUserAgentOverride" | "Emulation.setLocaleOverride" | "Emulation.setTimezoneOverride" | "Emulation.setEmulatedMedia" | "Emulation.setGeolocationOverride" | "Emulation.clearGeolocationOverride"
         | "Emulation.setScriptExecutionDisabled" | "Emulation.setEmulatedVisionDeficiency" | "Emulation.setEmitTouchEventsForMouse" | "Emulation.setScrollbarsHidden" | "Emulation.setDefaultBackgroundColorOverride"
         | "Debugger.enable" | "Debugger.disable" | "Debugger.resume" | "Debugger.setBreakpoint" | "Debugger.setBreakpointByUrl" | "Debugger.removeBreakpoint"
-        | "Debugger.setBreakpointsActive" | "Debugger.setPauseOnExceptions" | "Debugger.setSkipAllPauses" | "Debugger.setAsyncCallStackDepth" | "Debugger.setBlackboxPatterns" | "Debugger.setBlackboxedRanges"
-        | "Profiler.enable" | "Profiler.disable" | "Profiler.start" | "Profiler.startPreciseCoverage" | "Profiler.stopPreciseCoverage" | "Profiler.setSamplingInterval"
+        | "Debugger.setBreakpointsActive" | "Debugger.setPauseOnExceptions" | "Debugger.setAsyncCallStackDepth" | "Debugger.setBlackboxPatterns" | "Debugger.setBlackboxedRanges"
+        | "Profiler.enable" | "Profiler.disable" | "Profiler.start" | "Profiler.stopPreciseCoverage" | "Profiler.setSamplingInterval"
         | "HeapProfiler.enable" | "HeapProfiler.disable" | "HeapProfiler.startSampling" | "HeapProfiler.startTrackingHeapObjects" | "HeapProfiler.collectGarbage"
         | "Performance.enable" | "Performance.disable" | "Log.enable" | "Log.disable" | "Log.clear" | "Log.startViolationsReport" | "Log.stopViolationsReport" | "Audits.enable" | "Audits.disable"
         | "DOMStorage.enable" | "DOMStorage.disable"
@@ -7460,6 +7469,7 @@ mod tests {
 
     include!("persistent_test.rs");
     include!("subscriptions_test.rs");
+    include!("coverage_test.rs");
     include!("redirect_test.rs");
     include!("redirect_matrix_test.rs");
     include!("redirect_race_test.rs");

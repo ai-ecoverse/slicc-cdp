@@ -62,6 +62,7 @@ const events = new Set([
   'Page.screencastFrame',
   'Page.windowOpen',
   'Performance.metrics',
+  'Profiler.preciseCoverageDeltaUpdate',
   'Runtime.bindingCalled',
   'Runtime.consoleAPICalled',
   'Runtime.exceptionThrown',
@@ -185,6 +186,19 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Target.targetDestroyed',
         'Target.targetInfoChanged',
       ],
+    },
+    'coverage_test.rs': {
+      sent: [
+        'Profiler.startPreciseCoverage',
+        'Profiler.takePreciseCoverage',
+        'Profiler.stopPreciseCoverage',
+        'Debugger.getScriptSource',
+        'Debugger.setSkipAllPauses',
+        'CSS.getStyleSheetText',
+        'CSS.startRuleUsageTracking',
+        'CSS.stopRuleUsageTracking',
+      ],
+      events: ['CSS.styleSheetAdded', 'Profiler.preciseCoverageDeltaUpdate', 'Page.frameNavigated'],
     },
     'subscriptions_test.rs': {
       sent: [

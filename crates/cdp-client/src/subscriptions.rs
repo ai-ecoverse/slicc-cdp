@@ -10,25 +10,34 @@ pub(super) enum World {
 #[derive(Default)]
 pub(super) struct Subscriptions {
     pub(super) debugger: bool,
+    pub(super) enabling: bool,
     bindings: BTreeMap<String, BTreeSet<World>>,
     scripts: BTreeMap<String, String>,
+    pub(super) sources: coverage::Sources,
     paused: Option<EventDocument>,
     generation: u64,
 }
 
+impl Subscriptions {
+    pub(super) fn has_script(&self, id: &str) -> bool {
+        self.scripts.contains_key(id)
+    }
+}
+
 pub(super) fn command(method: &str) -> bool {
-    matches!(
-        method,
-        "Debugger.enable" | "Debugger.disable" | "Debugger.resume" | "Runtime.addBinding" | "Runtime.removeBinding"
-    )
+    coverage::command(method)
+        || matches!(
+            method,
+            "Debugger.enable" | "Debugger.disable" | "Debugger.resume" | "Runtime.addBinding" | "Runtime.removeBinding"
+        )
 }
 
 pub(super) fn event(method: &str) -> bool {
-    method.starts_with("Debugger.") || method == "Runtime.bindingCalled"
+    method.starts_with("Debugger.") || matches!(method, "Runtime.bindingCalled" | "CSS.styleSheetAdded")
 }
 
 impl Cdp {
-    fn subscription_page(&self, session: &str) -> bool {
+    pub(super) fn subscription_page(&self, session: &str) -> bool {
         self.client_sessions.contains(session)
             && !self.content_blocked(session)
             && !self.document_locked(session)
@@ -72,7 +81,24 @@ impl Cdp {
                 fields.is_empty()
                     || fields.len() == 1 && params["maxScriptsCacheSize"].as_f64().is_some_and(|n| n >= 0.0)
             }
-            "Debugger.disable" => fields.is_empty(),
+            "Debugger.disable"
+            | "Profiler.takePreciseCoverage"
+            | "Profiler.getBestEffortCoverage"
+            | "CSS.startRuleUsageTracking"
+            | "CSS.stopRuleUsageTracking" => fields.is_empty(),
+            "Debugger.getScriptSource" | "CSS.getStyleSheetText" => {
+                fields.len() == 1 && coverage::source(method, params).is_some()
+            }
+            "Debugger.setSkipAllPauses" => {
+                fields.len() == 1
+                    && params["skip"].is_boolean()
+                    && self.subscriptions.get(session).is_some_and(|sub| sub.debugger)
+            }
+            "Profiler.startPreciseCoverage" => fields.iter().all(|(key, value)| match key.as_str() {
+                "callCount" | "detailed" => value.is_boolean(),
+                "allowTriggeredUpdates" => value == false,
+                _ => false,
+            }),
             "Debugger.resume" => {
                 fields.is_empty()
                     && self.subscriptions.get(session).and_then(|sub| sub.paused.as_ref())
@@ -120,6 +146,9 @@ impl Cdp {
         if let Some(reason) = self.worlds.reason(session, method, params) {
             return Err(reason.into());
         }
+        if coverage::command(method) {
+            self.coverage_admit(method, params, session, checks, self.coverage_sequence(session))?;
+        }
         let world = if method == "Runtime.addBinding" && params.get("executionContextId").is_some() {
             let unique = self.subscription_context(session, params).ok_or_else(|| self.refusal())?;
             let target = self.session_target(session).ok_or_else(|| self.refusal())?;
@@ -137,7 +166,10 @@ impl Cdp {
         };
         let sub = self.subscriptions.entry(session.into()).or_default();
         let added = match method {
-            "Debugger.enable" => !std::mem::replace(&mut sub.debugger, true),
+            "Debugger.enable" => {
+                sub.enabling = true;
+                !std::mem::replace(&mut sub.debugger, true)
+            }
             "Runtime.addBinding" => {
                 sub.bindings.entry(params["name"].as_str().unwrap().into()).or_default().insert(world.clone())
             }
@@ -155,6 +187,9 @@ impl Cdp {
         ok: bool,
     ) {
         let Some(sub) = self.subscriptions.get_mut(session) else { return };
+        if method == "Debugger.enable" {
+            sub.enabling = false;
+        }
         if method == "Debugger.disable" && ok || method == "Debugger.enable" && !ok && added.is_some() {
             sub.debugger = false;
             sub.scripts.clear();
@@ -198,7 +233,12 @@ impl Cdp {
         }
     }
 
-    fn subscription_world(&self, session: &str, unique: &str, state: &DocumentState) -> Option<&ContextProof> {
+    pub(super) fn subscription_world(
+        &self,
+        session: &str,
+        unique: &str,
+        state: &DocumentState,
+    ) -> Option<&ContextProof> {
         let proof = self.context_proofs.get(&(session.into(), unique.into()))?;
         let frame = state.frames.get(&proof.frame)?;
         if frame[0].is_empty() || proof.loader.as_ref() != Some(&frame[0]) {
@@ -209,13 +249,11 @@ impl Cdp {
         placed.then_some(proof)
     }
 
-    fn ordinary_script_urls(&self, session: &str, params: &Value, frame_url: &str) -> bool {
-        let Some(script) = params["url"].as_str() else { return false };
+    pub(super) fn ordinary_source_urls(&self, session: &str, script: &str, map: Option<&str>, frame_url: &str) -> bool {
         if !script.is_empty() && self.resource_protected(session, script) {
             return false;
         }
-        let Some(map) = params.get("sourceMapURL") else { return true };
-        let Some(map) = map.as_str() else { return false };
+        let Some(map) = map else { return true };
         if map.is_empty() {
             return true;
         }
@@ -241,12 +279,13 @@ impl Cdp {
                     })
                 })
             }),
+            Some("CSS.styleSheetAdded") => self.coverage_event_placed(session, "CSS.styleSheetAdded", p, state),
             Some("Debugger.scriptParsed" | "Debugger.scriptFailedToParse") => {
                 sub.debugger
                     && p["scriptId"].as_str().is_some_and(|s| !s.is_empty())
                     && context.is_some_and(|c| {
                         p.pointer("/executionContextAuxData/frameId").is_none_or(|id| id.as_str() == Some(&c.frame))
-                            && self.ordinary_script_urls(session, p, &state.frames[&c.frame][1])
+                            && self.coverage_event_placed(session, "Debugger.scriptParsed", p, state)
                     })
                     && p.get("stackTrace").is_none_or(|stack| known_scripts(stack, &script))
             }
@@ -295,6 +334,7 @@ impl Cdp {
                 let mut published = false;
                 self.publish_checked_event(value.clone(), Some(&mut published));
                 if published {
+                    self.coverage_published(&s, &method, &value["params"]);
                     let sub = self.subscriptions.get_mut(&s).unwrap();
                     if parsed {
                         sub.scripts.insert(id.unwrap(), unique.unwrap().into());

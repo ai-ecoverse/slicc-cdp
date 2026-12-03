@@ -132,9 +132,9 @@ fn subscription_setup_does_not_admit_extra_controls_or_take_the_private_lease() 
     for (method, params) in [
         ("Debugger.resume", json!({"terminateOnResume":true})),
         ("Debugger.pause", json!({})),
-        ("Debugger.setSkipAllPauses", json!({"skip":true})),
-        ("Debugger.getScriptSource", json!({"scriptId":"replay"})),
-        ("Profiler.startPreciseCoverage", json!({"detailed":true})),
+        ("Debugger.setSkipAllPauses", json!({"skip":"yes"})),
+        ("Debugger.getScriptSource", json!({"scriptId":"missing"})),
+        ("Profiler.startPreciseCoverage", json!({"allowTriggeredUpdates":true})),
         ("Page.addScriptToEvaluateOnNewDocument", json!({"source":"0"})),
         ("Runtime.addBinding", json!({"name":"x","executionContextId":8,"executionContextName":"both"})),
         ("Runtime.addBinding", json!({"name":"x","executionContextId":99})),
@@ -238,7 +238,12 @@ fn persistent_subscriptions_never_publish_restricted_documents_and_rescue_the_pa
         assert!(cdp.call("Debugger.getScriptSource", json!({"scriptId":"witness"}), Some(&recipient)).is_err());
         assert!(!sent.borrow().iter().any(|c| c["method"] == "Debugger.getScriptSource"));
         if matches!(variant, "sealed" | "mixed" | "navigation" | "pending" | "popup") {
-            for (method, params) in [("Runtime.addBinding", json!({"name":"late"})), ("Debugger.enable", json!({}))] {
+            for (method, params) in [
+                ("Runtime.addBinding", json!({"name":"late"})), ("Debugger.enable", json!({})),
+                ("Debugger.setSkipAllPauses", json!({"skip":true})), ("Debugger.getScriptSource", json!({"scriptId":"replay"})),
+                ("Profiler.startPreciseCoverage", json!({})), ("Profiler.takePreciseCoverage", json!({})),
+                ("CSS.startRuleUsageTracking", json!({})), ("CSS.stopRuleUsageTracking", json!({})),
+            ] {
                 assert!(cdp.call(method, params, Some(&recipient)).is_err(), "{variant} {method}");
                 assert!(!sent.borrow()[wire..].iter().any(|c| c["method"] == method));
             }
