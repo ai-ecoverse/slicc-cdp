@@ -102,21 +102,73 @@ export function observeErrorFrameSnapshot(send, mismatch) {
   };
 }
 
+export const traceFragmentRow = ({ id, target, variant }) =>
+  id === 'C8.protected-error-page.fragment' && target === 'seven' && variant === 'prompt';
+
+const identityFields = new Set([
+  'params',
+  'result',
+  'context',
+  'auxData',
+  'frameTree',
+  'frame',
+  'targetInfo',
+  'request',
+  'response',
+  'header',
+  'id',
+  'sessionId',
+  'targetId',
+  'frameId',
+  'parentId',
+  'loaderId',
+  'requestId',
+  'executionContextId',
+  'url',
+  'urlFragment',
+  'unreachableUrl',
+  'securityOrigin',
+  'origin',
+  'sourceURL',
+  'type',
+]);
+
+function fragmentValue(value) {
+  if (!value || typeof value !== 'object') return diagnosticValue(value);
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) =>
+      identityFields.has(key)
+        ? [key, fragmentValue(item)]
+        : [diagnosticValue(key).sha256, diagnosticValue(JSON.stringify(item))]
+    )
+  );
+}
+
+export function reportDiagnostics(records, rows) {
+  const failed = rows.some((row) => traceFragmentRow(row) && row.guarded === 'fail');
+  return records
+    .filter((record) => failed || !traceFragmentRow(record))
+    .map(({ references, ...record }) => record);
+}
+
 export async function guardDiagnostics(wsUrl, metadata) {
   const record = { ...metadata, calls: [], events: [], wire: [], bridge: [], snapshots: [] };
+  let order = 0;
+  const stamp = () => ({ at: Date.now(), order: ++order });
+  const summarize = traceFragmentRow(metadata) ? fragmentValue : diagnosticValue;
   const methods = new Map();
   const proxy = await cdpProxy(wsUrl, {
     observe: (direction, message) => {
       if (direction === 'client' && message.id !== undefined)
         methods.set(message.id, message.method);
       record.wire.push({
-        at: Date.now(),
+        ...stamp(),
         direction,
         ...(direction === 'browser' && message.id !== undefined
           ? { responseTo: methods.get(message.id) }
           : {}),
         message: {
-          ...diagnosticValue(message),
+          ...summarize(message),
           ...(message.method ? { method: message.method } : {}),
         },
       });
@@ -128,36 +180,43 @@ export async function guardDiagnostics(wsUrl, metadata) {
     onMessage: (message) => {
       if (message.event)
         record.events.push({
-          at: Date.now(),
-          event: { ...diagnosticValue(message.event), method: message.event.method },
+          ...stamp(),
+          event: { ...summarize(message.event), method: message.event.method },
         });
-      if (message.diagnostic)
-        record.bridge.push({ at: Date.now(), ...diagnosticValue(message.diagnostic) });
+      if (message.diagnostic) record.bridge.push({ ...summarize(message.diagnostic), ...stamp() });
     },
-    wrap: (client) => {
+    wrap: (client, role = 'client') => {
+      const calls = role === 'observer' ? (record.observerCalls ??= []) : record.calls;
       const send = client.send;
       client.send = async (method, params = {}, sessionId) => {
+        if (
+          role === 'observer' &&
+          method !== 'Page.getFrameTree' &&
+          method !== 'Target.getTargetInfo'
+        )
+          return send(method, params, sessionId);
         const call = {
-          id: record.calls.length + 1,
-          at: Date.now(),
+          id: calls.length + 1,
+          ...stamp(),
           method,
-          params: diagnosticValue(params),
-          sessionId: diagnosticValue(sessionId),
+          params: summarize(params),
+          sessionId: summarize(sessionId),
         };
-        record.calls.push(call);
+        calls.push(call);
         try {
           const result = await send(method, params, sessionId);
-          call.result = diagnosticValue(result);
+          call.result = summarize(result);
           return result;
         } catch (error) {
-          call.error = diagnosticValue(error.cdp ?? { message: error.message });
+          call.error = summarize(error.cdp ?? { message: error.message });
           throw error;
         } finally {
           call.finished = Date.now();
+          call.finishedOrder = ++order;
         }
       };
     },
-    snapshot: (details) => record.snapshots.push({ at: Date.now(), ...diagnosticValue(details) }),
+    snapshot: (details) => record.snapshots.push({ ...summarize(details), ...stamp() }),
     close: proxy.close,
   };
 }

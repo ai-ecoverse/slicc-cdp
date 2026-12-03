@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fakeCdp } from './fake-cdp.mjs';
 import { guarded } from './guard-client.mjs';
-import { diagnosticValue, guardDiagnostics } from './guard-diagnostics.mjs';
+import {
+  diagnosticValue,
+  guardDiagnostics,
+  reportDiagnostics,
+  traceFragmentRow,
+} from './guard-diagnostics.mjs';
 
 const frame = (loader, origin = 'https://ordinary.example') => ({
   id: 'TAB',
@@ -323,6 +328,56 @@ for (const transport of ['native', 'wasi']) {
   });
 }
 
+test('the fragment trace is saved only for the matching guarded failure', () => {
+  const row = { id: 'C8.protected-error-page.fragment', target: 'seven', variant: 'prompt' };
+  const other = { ...row, id: 'C5.document' };
+  const records = [row, { ...other, references: [] }];
+  assert.equal(traceFragmentRow(row), true);
+  for (const change of [{ target: 'vault' }, { variant: 'lagging' }, { id: other.id }]) {
+    const different = { ...row, ...change, guarded: 'fail' };
+    assert.equal(traceFragmentRow(different), false);
+    assert.deepEqual(reportDiagnostics(records, [different]), [other]);
+  }
+  assert.deepEqual(reportDiagnostics(records, [{ ...row, control: 'fail', guarded: 'pass' }]), [
+    other,
+  ]);
+  assert.deepEqual(reportDiagnostics(records, [{ ...row, guarded: 'fail' }]), [row, other]);
+});
+
+test('the fragment trace orders observer reads and delivery without copying payload keys', async () => {
+  const backend = await fakeCdp();
+  const trace = await guardDiagnostics(backend.url, {
+    id: 'C8.protected-error-page.fragment',
+    target: 'seven',
+    variant: 'prompt',
+  });
+  try {
+    const secret = 'fixture-payload-key';
+    const tree = { frameTree: { frame: { loaderId: secret } } };
+    const reader = {
+      send: async (method) => {
+        if (method === 'Page.getFrameTree')
+          trace.onMessage({
+            event: { method: 'Test.received', params: { headers: { [secret]: 97531246 } } },
+          });
+        return tree;
+      },
+    };
+    trace.wrap(reader, 'observer');
+    assert.equal(await reader.send('Browser.getVersion'), tree);
+    assert.equal(await reader.send('Page.getFrameTree'), tree);
+    assert.equal(trace.record.observerCalls.length, 1);
+    const [observed] = trace.record.observerCalls;
+    const [delivered] = trace.record.events;
+    assert(observed.order < delivered.order && delivered.order < observed.finishedOrder);
+    assert.deepEqual(observed.result.frameTree.frame.loaderId, diagnosticValue(secret));
+    assert.doesNotMatch(JSON.stringify(trace.record), /fixture-payload-key|:97531246\b/);
+  } finally {
+    await trace.close();
+    await backend.close();
+  }
+});
+
 test('C5 diagnostics hash values but preserve commands, error classes and physical detach evidence', async () => {
   const secret = 'private-token-do-not-emit';
   const sanitized = diagnosticValue({
@@ -370,8 +425,12 @@ test('C5 diagnostics hash values but preserve commands, error classes and physic
     assert(trace.record.wire.some((entry) => entry.message.method === 'Target.attachToTarget'));
     assert(trace.record.wire.some((entry) => entry.message.method === 'Fetch.enable'));
     assert(trace.record.wire.some((entry) => entry.message.method === 'Target.detachFromTarget'));
-    assert(trace.record.wire.some((entry) => entry.message.method === 'Target.detachedFromTarget'));
-    assert(trace.record.events.some((entry) => entry.event.method === 'Target.detachedFromTarget'));
+    const detached = (message) =>
+      message.method === 'Target.detachedFromTarget' &&
+      message.params.sessionId.sha256 === diagnosticValue(sessionId).sha256;
+    const wire = trace.record.wire.find((entry) => detached(entry.message));
+    const delivered = trace.record.events.find((entry) => detached(entry.event));
+    assert(wire.order < delivered.order);
     assert.equal(trace.record.calls[0].id, 1);
     const failed = {
       send: async () => {
