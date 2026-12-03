@@ -6641,6 +6641,7 @@ impl Cdp {
         if value["method"] == "Runtime.bindingCalled" { return }
         self.adopt_guard_attach(&value);
         self.observe_renderer_crash(&value);
+        if self.eval_attach_early_event(&value) { return; }
         if value["method"] == "Debugger.paused" && value["sessionId"].as_str().is_some_and(|s| self.content_blocked(s) || self.document_locked(s) || self.away_sessions.contains_key(s) || self.origin_probing && !self.client_sessions.contains(s)) {
             self.rescue_subscription_pause(&value);
             return;
@@ -6656,7 +6657,6 @@ impl Cdp {
         if self.har_event(&value) {
             return;
         }
-        if self.eval_attach_early_event(&value) { return; }
         if value.get("method").and_then(|item| item.as_str()) == Some("Fetch.authRequired")
             && (self.challenge_protected(&value) || value["sessionId"].as_str().is_some_and(|s| self.sealed_event_session(s)))
         {
