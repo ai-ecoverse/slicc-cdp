@@ -292,7 +292,9 @@ test('every Rust CLI and client method has an explicit content policy', async ()
       events: [
         'Page.frameNavigated',
         'Runtime.executionContextsCleared',
+        'Runtime.executionContextCreated',
         'Network.requestWillBeSent',
+        'Network.loadingFailed',
         'Network.webSocketFrameReceived',
         'Page.frameStartedNavigating',
         'Page.navigatedWithinDocument',
