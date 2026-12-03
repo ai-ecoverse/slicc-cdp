@@ -219,9 +219,9 @@ fn an_error_reply_mid_batch_fails_the_whole_batch_without_a_prefix() {
 }
 
 #[test]
-fn a_navigation_during_replies_with_a_context_error_refuses_the_whole_batch() {
+fn an_unverified_ordinary_navigation_during_a_batch_suppresses_the_context_error() {
     let (mut cdp, _, batch, session) = page(20, Twist::ContextNav);
-    refused(cdp.call_batch("DOM.describeNode", batch, Some(&session)));
+    assert_eq!(cdp.call_batch("DOM.describeNode", batch, Some(&session)).unwrap_err(), "DOM.describeNode: CDP error\n");
 }
 
 #[test]

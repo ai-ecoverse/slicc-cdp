@@ -112,11 +112,12 @@ fn kept_document_follows_the_catalog_list() {
     }
     assert!(super::kept_security_origin(&listed, "about:blank", LISTED));
     assert!(!super::kept_security_origin(&cleared, "about:blank", LISTED));
-    let ignored = listed_guard(vec!["http://kept.example.test".into(), "https://kept.example.test:8443".into(), "not an origin".into()]);
+    let invalid = listed_guard(vec!["http://kept.example.test".into(), "https://kept.example.test:8443".into(), "not an origin".into()]);
+    assert_eq!(invalid.refusal(), "slicc: refused: invalid protection rules");
     for url in LISTED_PATHS.iter().copied().chain(["http://kept.example.test/", "https://kept.example.test:8443/"]) {
-        assert!(!super::kept_document(&ignored, url), "{url}");
+        assert!(super::kept_document(&invalid, url), "{url}");
     }
-    assert!(!super::kept_security_origin(&ignored, "about:blank", LISTED));
+    assert!(super::kept_security_origin(&invalid, "about:blank", LISTED));
 }
 
 #[test]

@@ -267,6 +267,282 @@ test('eval frames fake: protected children and ancestors never install and root 
   }
 });
 
+async function recoverRoot(
+  t,
+  {
+    early,
+    listed,
+    positive,
+    alias,
+    local,
+    midVisit,
+    replayRace,
+    lateChild,
+    detachOnly,
+    failedTree,
+    lateListing,
+  } = {}
+) {
+  let barrier;
+  let releaseListing;
+  let pausedTree = false;
+  const home = await mkdtemp(path.join(tmpdir(), 'slicc-eval-frame-recovery-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  let wire;
+  const backend = await evalBackend({
+    intercept(message, send) {
+      wire = send;
+      if (pausedTree && message.method === 'Page.getFrameTree' && message.sessionId === client) {
+        pausedTree = false;
+        send({
+          id: message.id,
+          error: { code: -32000, message: 'Inspected target navigated or closed' },
+        });
+        return true;
+      }
+      return barrier?.(message, send) ?? false;
+    },
+  });
+  t.after(() => backend.close());
+  const root = { targetId: 'TAB', url: 'https://example.test/top', loaderId: 'TOP' };
+  const foreign = 'https://foreign.test';
+  const child = {
+    targetId: 'CHILD',
+    type: 'iframe',
+    parentFrameId: 'TAB',
+    url: `${foreign}/next`,
+    loaderId: 'NEXT',
+  };
+  child.frame = { ...frame('CHILD', 'TAB', foreign, 'NEXT'), url: child.url };
+  backend.targets.push(root, child);
+  await writeFile(path.join(home, 'shim.js'), 'send(location.href);');
+  const held = holder(
+    backend.url,
+    [
+      'eval-attach',
+      'shim.js',
+      '--tab',
+      'TAB',
+      '--frames',
+      foreign,
+      ...(early ? ['--early', '--world', 'isolated'] : []),
+    ],
+    home
+  );
+  t.after(() => held.child.kill('SIGKILL'));
+  await held.event('document-ready', (e) => e.tab === 'TAB' && e.url === child.url);
+  const sessions = (target) =>
+    backend.calls
+      .filter((c) => c.target === target && c.method === 'Page.enable')
+      .map((c) => c.sessionId);
+  const install = (c) => c.params?.expression?.startsWith('(() => { const queue = [];');
+  const client = backend.calls.find(
+    (c) => c.target === 'TAB' && (early ? c.method === 'Debugger.enable' : install(c))
+  ).sessionId;
+  const guard = sessions('TAB').find((id) => id !== client);
+  assert.ok(guard);
+  const event = (sessionId, method, params) => wire({ sessionId, method, params });
+  child.url = 'https://vault.sliccy.ai/protected';
+  child.frame = {
+    id: alias ? 'CHILD-FRAME' : 'CHILD',
+    parentId: 'TAB',
+    loaderId: 'SEALED',
+    url: 'chrome-error://chromewebdata/',
+    securityOrigin: '://',
+    unreachableUrl: child.url,
+  };
+  if (positive)
+    child.frame = {
+      ...frame('CHILD', 'TAB', 'https://vault.sliccy.ai', 'PROTECTED'),
+      url: child.url,
+    };
+  const childSessions = sessions('CHILD');
+  for (const id of childSessions) event(id, 'Page.frameNavigated', { frame: child.frame });
+  const notice = () =>
+    wire({
+      method: 'Target.targetInfoChanged',
+      params: {
+        targetInfo: { type: 'iframe', targetId: 'CHILD', parentFrameId: 'TAB', url: child.url },
+      },
+    });
+  notice();
+  await held.event('refused', (e) => e.frameId === 'CHILD' && e.reason === 'guard');
+  if (midVisit) {
+    let tree = false;
+    await new Promise((resolve) => {
+      barrier = (message, send) => {
+        if (message.method === 'Page.getFrameTree' && message.sessionId === client) tree = true;
+        if (!tree || message.method !== 'Target.getTargets' || message.params?.filter) return false;
+        barrier = undefined;
+        releaseListing = () =>
+          send({ id: message.id, result: { targetInfos: [{ ...root, type: 'page' }] } });
+        resolve();
+        return true;
+      };
+    });
+  }
+  root.url = 'https://example.test/recovered';
+  root.loaderId = 'RECOVERY';
+  root.frame = {
+    id: 'TAB',
+    url: root.url,
+    securityOrigin: 'https://example.test',
+    loaderId: root.loaderId,
+  };
+  event(guard, 'Page.frameStartedNavigating', {
+    frameId: 'TAB',
+    url: root.url,
+    loaderId: root.loaderId,
+    navigationType: 'differentDocument',
+  });
+  const destroy = () => {
+    backend.targets.pop();
+    wire({ method: 'Target.targetDestroyed', params: { targetId: 'CHILD' } });
+  };
+  const context = {
+    id: 1,
+    uniqueId: 'default:TAB:RECOVERY',
+    origin: root.frame.securityOrigin,
+    name: '',
+    auxData: { frameId: 'TAB', isDefault: true },
+  };
+  const guardFirst = listed || local || midVisit || failedTree || lateListing;
+  for (const id of guardFirst ? [guard, client] : [client, guard]) {
+    if (id === client)
+      event(client, 'Page.frameStartedNavigating', {
+        frameId: 'TAB',
+        url: root.url,
+        loaderId: root.loaderId,
+      });
+    if (['swap', 'remove'].includes(local) && id === client) {
+      event(guard, 'Page.frameDetached', { frameId: 'CHILD', reason: local });
+      event(client, 'Page.frameNavigated', { frame: child.frame });
+    }
+    event(id, 'Runtime.executionContextsCleared', {});
+    event(id, 'Page.frameNavigated', { frame: root.frame });
+    event(id, 'Runtime.executionContextCreated', { context });
+  }
+  if (local === 'after both') event(client, 'Page.frameNavigated', { frame: child.frame });
+  let atDestroy;
+  if (lateListing) {
+    backend.targets.pop();
+    barrier = (message) => {
+      if (message.method !== 'Slicc.action' || message.params.phase !== 'start') return false;
+      backend.targets.push(child);
+      notice();
+      barrier = (m) => {
+        if (m.method === 'Page.getFrameTree' && m.sessionId === client) {
+          atDestroy = backend.calls.length;
+          destroy();
+          barrier = undefined;
+        }
+      };
+    };
+  } else if (listed) {
+    let reads = 0;
+    barrier = (message) => {
+      if (message.method === 'Page.getFrameTree' && message.sessionId === client && ++reads === 2) {
+        atDestroy = backend.calls.length;
+        destroy();
+      }
+    };
+  } else if (detachOnly) {
+    backend.targets.pop();
+    for (const sessionId of childSessions)
+      wire({ method: 'Target.detachedFromTarget', params: { sessionId } });
+  } else {
+    destroy();
+    if (local === 'after destroy') {
+      notice();
+      event(client, 'Page.frameNavigated', { frame: child.frame });
+    }
+    if (alias) notice();
+    if (replayRace) {
+      barrier = (message, send) => {
+        if (message.method !== 'Runtime.enable' || message.sessionId !== client) return false;
+        barrier = undefined;
+        event(childSessions[0], 'Page.frameNavigated', { frame: child.frame });
+        event(guard, 'Page.frameStartedNavigating', {
+          frameId: 'TAB',
+          url: root.url,
+          loaderId: 'PROVISIONAL',
+        });
+        event(client, 'Runtime.executionContextCreated', { context });
+        send({ id: message.id, sessionId: client, result: {} });
+        event(guard, 'Page.frameNavigated', { frame: root.frame, type: 'BackForwardCacheRestore' });
+        event(guard, 'Page.frameDetached', { frameId: 'CHILD', reason: 'remove' });
+        return true;
+      };
+    }
+    if (lateChild) {
+      event(childSessions[0], 'Page.frameNavigated', { frame: child.frame });
+      wire({ method: 'Target.detachedFromTarget', params: { sessionId: childSessions[0] } });
+    }
+  }
+  releaseListing?.();
+  if (early) {
+    pausedTree = failedTree;
+    const location = { scriptId: 'first' };
+    event(client, 'Debugger.scriptParsed', { ...location, executionContextId: 1 });
+    barrier = (message, send) => {
+      if (message.method !== 'Debugger.pause') return false;
+      send({ id: message.id, sessionId: client, result: {} });
+      event(client, 'Debugger.paused', { reason: 'other', callFrames: [{ location }] });
+      return true;
+    };
+    event(client, 'Debugger.paused', { reason: 'instrumentation', callFrames: [{ location }] });
+  } else event(client, 'Page.loadEventFired', { timestamp: 1 });
+  const recovered = await held.event(
+    'document-ready',
+    (e) => e.frameId === 'TAB' && e.loaderId === 'RECOVERY'
+  );
+  assert.equal(recovered.early, !!early);
+  if (listed || lateListing)
+    assert.ok(
+      backend.calls.findIndex((c) => install(c) && c.params.uniqueContextId === context.uniqueId) >=
+        atDestroy
+    );
+  if (replayRace)
+    assert.ok(
+      backend.calls.filter((c) => c.sessionId === client && c.method === 'Runtime.disable')
+        .length >= 2
+    );
+  if (failedTree) assert.equal(pausedTree, false);
+  assert.equal((await held.event('message', (e) => e.loaderId === 'RECOVERY')).payload, root.url);
+  held.child.stdin.end();
+  assert.equal((await held.ended).code, 0);
+  assert.deepEqual(
+    backend.calls.filter(install).map((c) => c.params.uniqueContextId),
+    early
+      ? ['world:CHILD:NEXT', 'world:TAB:RECOVERY']
+      : ['default:TAB:TOP', 'default:CHILD:NEXT', 'default:TAB:RECOVERY']
+  );
+}
+
+for (const [order, options] of [
+  ['root context arrives before guard commit and sealed OOPIF removal'],
+  ['paused before guard commit', { early: true }],
+  ['context before child destruction', { listed: true }],
+  ['listed protected document', { listed: true, positive: true }],
+  ['destroy before last child session notice', { lateChild: true }],
+  ['detach without destruction notice', { detachOnly: true }],
+  ['distinct frame id and late target info', { alias: true }],
+  ['late parent-session child notice after swap', { local: 'swap' }],
+  ['late parent-session child notice after remove', { local: 'remove' }],
+  ['parent notice after both commits then OOPIF destruction', { local: 'after both' }],
+  ['late target info and parent notice after OOPIF destruction', { local: 'after destroy' }],
+  [
+    'late parent notice and detached OOPIF absent from inventory',
+    { local: 'after both', detachOnly: true },
+  ],
+  ['withheld context during replay', { replayRace: true }],
+  ['new default during old tree visit', { midVisit: true }],
+  ['paused across refused tree read', { early: true, failedTree: true }],
+  ['protected child notice during installation admission', { lateListing: true }],
+]) {
+  test(`eval frames fake: ${order}`, (t) => recoverRoot(t, options));
+}
+
 test('eval frames precheck: rejects invalid origins before connecting', async () => {
   const home = await mkdtemp(path.join(tmpdir(), 'slicc-eval-frame-precheck-'));
   try {

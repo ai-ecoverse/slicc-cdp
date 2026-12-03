@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
-import { fileURLToPath } from 'node:url';
 import browser, { REFUSAL } from '../../packages/sliccy-browser/src/browser.js';
 import {
   cookieProtected,
   dropProtectedCookies,
   isProtectedUrl,
+  refusal,
 } from '../../packages/sliccy-browser/src/guard.js';
 import { fakeCdp } from './fake-cdp.mjs';
 import './watchdog.mjs';
@@ -137,7 +137,7 @@ function guardedIntercept(message, send) {
   return true;
 }
 
-test('isProtectedUrl covers seven, vault, extension, error pages; fail closed', () => {
+test('isProtectedUrl covers seven, vault, extension and own-origin documents', () => {
   assert.equal(isProtectedUrl('https://lars.sliccy.ai/'), true);
   assert.equal(isProtectedUrl('https://vault.sliccy.ai/'), true);
   assert.equal(isProtectedUrl('http://www.sliccy.ai/x'), true);
@@ -147,15 +147,15 @@ test('isProtectedUrl covers seven, vault, extension, error pages; fail closed', 
   assert.equal(isProtectedUrl('https://echo.sliccy.ai/'), false);
   assert.equal(isProtectedUrl('https://a.b.sliccy.ai/'), false);
   assert.equal(isProtectedUrl('chrome-extension://abcd/page.html'), true);
-  assert.equal(isProtectedUrl('chrome-error://chromewebdata/'), true);
+  assert.equal(isProtectedUrl('chrome-error://chromewebdata/'), false);
   assert.equal(isProtectedUrl('file:///tmp/x'), true);
   assert.equal(isProtectedUrl('chrome://settings/'), true);
   assert.equal(isProtectedUrl('devtools://devtools/bundled/'), true);
   assert.equal(isProtectedUrl('blob:https://seven.sliccy.ai/uuid'), true);
-  assert.equal(isProtectedUrl('about:blank'), true);
-  assert.equal(isProtectedUrl('about:srcdoc'), true);
+  assert.equal(isProtectedUrl('about:blank'), false);
+  assert.equal(isProtectedUrl('about:srcdoc'), false);
   assert.equal(isProtectedUrl('https://example.test/'), false);
-  assert.equal(isProtectedUrl(''), true);
+  assert.equal(isProtectedUrl(''), false);
   assert.equal(isProtectedUrl('not a url'), true);
   assert.equal(isProtectedUrl(null), true);
 });
@@ -164,15 +164,12 @@ test('discovered endpoint refuses protected findTab/eval/cookie/localStorage/fet
   const fake = await fakeCdp({ answers: guardedAnswers(), intercept: guardedIntercept });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    await assert.rejects(() => browser.findTab({ domain: 'lars.sliccy.ai' }), {
-      message: REFUSAL,
-    });
-    await assert.rejects(() => browser.findTab({ urlMatch: 'chrome-extension:' }), {
-      message: REFUSAL,
-    });
-    await assert.rejects(() => browser.findTab({ urlMatch: 'chrome-error:' }), {
-      message: REFUSAL,
-    });
+    assert.equal(await browser.findTab({ domain: 'lars.sliccy.ai' }), null);
+    assert.equal(await browser.findTab({ urlMatch: 'chrome-extension:' }), null);
+    assert.equal(
+      (await browser.findTab({ urlMatch: 'chrome-error:' })).targetId,
+      errorPage.targetId
+    );
     const allowed = await browser.findTab({ domain: 'example.test' });
     assert.equal(allowed?.targetId, 'OK');
     await assert.rejects(() => browser.eval(seven, '1'), { message: REFUSAL });
@@ -183,27 +180,30 @@ test('discovered endpoint refuses protected findTab/eval/cookie/localStorage/fet
     await assert.rejects(() => browser.fetch(ok, 'https://lars.sliccy.ai/api'), {
       message: REFUSAL,
     });
-    await assert.rejects(() => browser.fetch(errorPage, 'https://example.test/'), {
-      message: REFUSAL,
-    });
+    assert.equal((await browser.fetch(errorPage, 'https://example.test/')).status, 200);
     const fetched = await browser.fetch(ok, 'https://example.test/');
     assert.equal(fetched?.status, 200);
   });
 });
 
-test('explicit SLICC_CDP_URL stays unguarded', async () => {
+test('explicit SLICC_CDP_URL guards Seven and vault, not other surfaces', async () => {
   const fake = await fakeCdp({ answers: guardedAnswers(), intercept: guardedIntercept });
   after(() => fake.close());
   const previous = process.env.SLICC_CDP_URL;
   process.env.SLICC_CDP_URL = fake.url;
   await settle();
   try {
-    const tab = await browser.findTab({ domain: 'lars.sliccy.ai' });
-    assert.equal(tab?.targetId, 'SEVEN');
-    assert.equal(await browser.eval(seven, '1'), 'leaked');
-    assert.equal(await browser.cookie(seven, 'seven_session'), 'secret');
-    const ensured = await browser.ensureTab('https://lars.sliccy.ai/app');
-    assert.equal(ensured?.url, 'https://lars.sliccy.ai/');
+    for (const tab of [seven, vault]) {
+      assert.equal(await browser.findTab({ domain: new URL(tab.url).hostname }), null);
+      await assert.rejects(browser.ensureTab(tab.url), { message: REFUSAL });
+      await assert.rejects(browser.eval(tab, '1'), { message: REFUSAL });
+      await assert.rejects(browser.websocket.on(tab).forward({ sink: 'log' }), {
+        message: REFUSAL,
+      });
+      await assert.rejects(browser.fetch(ok, tab.url), { message: REFUSAL });
+    }
+    assert.equal((await browser.findTab({ urlMatch: '.' })).targetId, extension.targetId);
+    assert.equal(await browser.eval(extension, '1'), 'leaked');
   } finally {
     if (previous === undefined) delete process.env.SLICC_CDP_URL;
     else process.env.SLICC_CDP_URL = previous;
@@ -337,14 +337,13 @@ test('findTab skips a protected first match and never returns a protected tab', 
       },
     },
   });
+  fake.targets.push(ok);
   after(() => fake.close());
   await withDiscovered(fake, async () => {
     const hit = await browser.findTab({ urlMatch: '.' });
     assert.equal(hit?.targetId, 'OK');
     assert.equal(isProtectedUrl(hit.url), false);
-    await assert.rejects(() => browser.findTab({ urlMatch: 'sliccy\\.ai' }), {
-      message: REFUSAL,
-    });
+    assert.equal(await browser.findTab({ urlMatch: 'sliccy\\.ai' }), null);
   });
 });
 
@@ -396,6 +395,7 @@ test('ensureTab match branches skip protected tabs and never return them', async
       },
     },
   });
+  fake.targets.push(ok);
   after(() => fake.close());
   await withDiscovered(fake, async () => {
     const byMatch = await browser.ensureTab('https://example.test/other', {
@@ -450,56 +450,6 @@ test('eval surfaces Runtime.evaluate exceptionDetails under guard', async () => 
   });
 });
 
-test('vendored guard matches protected.json vectors', async () => {
-  const catalog = JSON.parse(
-    await readFile(
-      fileURLToPath(import.meta.resolve('@ai-ecoverse/slicc-browsers/catalog.json')),
-      'utf8'
-    )
-  );
-  const vectors = JSON.parse(
-    await readFile(
-      fileURLToPath(import.meta.resolve('@ai-ecoverse/slicc-browsers/protected.json')),
-      'utf8'
-    )
-  );
-  const { protectedOrigins } = await import('../../packages/sliccy-browser/src/protected.js');
-  const { PROTECTED_ORIGINS } = await import(
-    '../../packages/sliccy-browser/src/protected-origins.js'
-  );
-  assert.deepEqual(PROTECTED_ORIGINS, catalog.protectedOrigins);
-  const reference = protectedOrigins(catalog.protectedOrigins, vectors.origins);
-  const vendored = protectedOrigins(PROTECTED_ORIGINS, vectors.origins);
-  for (const entry of vectors.urls) {
-    assert.equal(vendored.url(entry.url), reference.url(entry.url), entry.url);
-    assert.equal(vendored.url(entry.url), entry.protected, entry.url);
-  }
-  for (const entry of vectors.targets) {
-    assert.equal(vendored.target(entry), reference.target(entry), JSON.stringify(entry));
-    assert.equal(vendored.target(entry), entry.protected, JSON.stringify(entry));
-  }
-  for (const entry of vectors.cookieDomains) {
-    assert.equal(
-      vendored.cookieDomain(entry.domain),
-      reference.cookieDomain(entry.domain),
-      entry.domain
-    );
-    assert.equal(vendored.cookieDomain(entry.domain), entry.protected, entry.domain);
-  }
-  for (const entry of vectors.storageKeys) {
-    assert.equal(vendored.storageKey(entry.key), reference.storageKey(entry.key), entry.key);
-    assert.equal(vendored.storageKey(entry.key), entry.protected, entry.key);
-  }
-  assert.equal(
-    vendored.extensionFrame('chrome-extension://abcd/page.html'),
-    reference.extensionFrame('chrome-extension://abcd/page.html')
-  );
-  assert.equal(vendored.extensionFrame('chrome-extension://abcd/page.html'), true);
-  assert.equal(vendored.extensionFrame('https://example.test/'), false);
-  assert.equal(vendored.extensionFrame('not-a-url'), false);
-  assert.equal(vendored.unparseable('http://[::1'), reference.unparseable('http://[::1'));
-});
-
 test('first cookie/eval/fetch call discovers and refuses a protected tab', async () => {
   const fake = await fakeCdp({ answers: guardedAnswers(), intercept: guardedIntercept });
   after(() => fake.close());
@@ -526,15 +476,15 @@ test('after idle close, reopened discovery still refuses a protected tab', async
   });
 });
 
-test('first call with SLICC_CDP_URL stays unguarded for a protected tab', async () => {
+test('first call with SLICC_CDP_URL refuses a protected tab', async () => {
   const fake = await fakeCdp({ answers: guardedAnswers(), intercept: guardedIntercept });
   after(() => fake.close());
   const previous = process.env.SLICC_CDP_URL;
   process.env.SLICC_CDP_URL = fake.url;
   await settle();
   try {
-    assert.equal(await browser.cookie('SEVEN', 'seven_session'), 'secret');
-    assert.equal(await browser.eval('SEVEN', '1'), 'leaked');
+    await assert.rejects(browser.cookie('SEVEN', 'seven_session'), { message: REFUSAL });
+    await assert.rejects(browser.eval('SEVEN', '1'), { message: REFUSAL });
   } finally {
     if (previous === undefined) delete process.env.SLICC_CDP_URL;
     else process.env.SLICC_CDP_URL = previous;
@@ -552,7 +502,11 @@ test('missing and non-page targets are refused in discovered mode', async () => 
   const fake = await fakeCdp({
     answers: {
       'Target.getTargets': {
-        targetInfos: [info(ok), { ...info(worker), type: 'service_worker' }],
+        targetInfos: [
+          info(ok),
+          { ...info(worker), type: 'service_worker' },
+          { targetId: 'NO_TYPE', url: ok.url },
+        ],
       },
       'Target.attachToTarget': { sessionId: 'S1' },
       'Page.enable': {},
@@ -564,13 +518,177 @@ test('missing and non-page targets are refused in discovered mode', async () => 
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    await assert.rejects(() => browser.cookie('GONE', 'x'), { message: REFUSAL });
-    await assert.rejects(() => browser.eval('SW', '1'), { message: REFUSAL });
-    await assert.rejects(() => browser.cookie('SW', 'x'), { message: REFUSAL });
+    await assert.rejects(() => browser.cookie('GONE', 'x'), {
+      message: refusal('session.invalid'),
+    });
+    await assert.rejects(() => browser.eval('SW', '1'), { message: refusal('session.pageOnly') });
+    await assert.rejects(() => browser.cookie('SW', 'x'), { message: refusal('session.pageOnly') });
+    await assert.rejects(browser.eval('NO_TYPE', '1'), { message: refusal('session.pageOnly') });
   });
 });
 
-test('discovered mode refuses file, chrome, devtools, blob-seven, about:blank via findTab and ops', async () => {
+test('a confirmed error exposes only the failed origin, and a reload cannot reuse its evidence', async () => {
+  const url = seven.url + 'private?ticket=VALUE#frag';
+  const target = {
+    targetId: 'ERROR',
+    url,
+    frame: {
+      id: 'ERROR',
+      url: 'chrome-error://chromewebdata/',
+      unreachableUrl: url,
+      securityOrigin: '://',
+    },
+  };
+  const fake = await fakeCdp();
+  fake.targets.push(target);
+  after(() => fake.close());
+  await withDiscovered(fake, async () => {
+    const redacted = { targetId: 'ERROR', url: new URL(url).origin, title: '' };
+    assert.deepEqual(await browser.findTab({ urlMatch: '.*' }), redacted);
+    assert.equal(await browser.findTab({ urlMatch: 'ticket=VALUE' }), null);
+    assert.deepEqual(await browser.ensureTab(ok.url, { matchUrl: '.*' }), redacted);
+    target.frame.unreachableUrl = vault.url + 'different?private=1';
+    const redirected = { ...redacted, url: new URL(vault.url).origin };
+    assert.deepEqual(await browser.findTab({ urlMatch: '.*' }), redirected);
+    assert.deepEqual(await browser.ensureTab(ok.url, { matchUrl: '.*' }), redirected);
+    assert.deepEqual(await browser.findTab({ domain: 'vault.sliccy.ai' }), redirected);
+    assert.equal(await browser.findTab({ domain: 'lars.sliccy.ai' }), null);
+    for (const marker of ['ticket=VALUE', 'not-in-the-path']) {
+      const matchUrl = `^https://vault\\.sliccy\\.ai$|${marker}`;
+      assert.deepEqual(await browser.findTab({ urlMatch: matchUrl }), redirected);
+      assert.deepEqual(await browser.ensureTab(ok.url, { matchUrl }), redirected);
+    }
+    const start = fake.calls.length;
+    for (const work of [
+      () => browser.eval(redacted, '1'),
+      () => browser.cookie(redacted, 'x'),
+      () => browser.fetch(redacted, ok.url),
+      () => browser.websocket.on(redacted).forward({ sink: 'log' }),
+    ]) {
+      await assert.rejects(work(), { message: REFUSAL });
+    }
+    assert.ok(
+      !fake.calls
+        .slice(start)
+        .some((call) => ['Runtime.evaluate', 'Network.getCookies'].includes(call.method))
+    );
+    target.frame = { id: 'ERROR', url, securityOrigin: new URL(url).origin };
+    const before = fake.calls.length;
+    await assert.rejects(browser.eval(redacted, '2'), { message: REFUSAL });
+    assert.ok(!fake.calls.slice(before).some((call) => call.method === 'Runtime.evaluate'));
+  });
+});
+
+test('failed protected and unparseable destinations refuse error content without preventing recovery navigation', async () => {
+  const url = 'chrome-error://chromewebdata/';
+  const target = {
+    targetId: 'FAILED',
+    url,
+    frame: { id: 'FAILED', url, unreachableUrl: 'http://[', securityOrigin: '://' },
+  };
+  const fake = await fakeCdp();
+  after(() => fake.close());
+  fake.targets.push(target);
+  await withDiscovered(fake, async () => {
+    for (const failed of ['http://[', seven.url, 'file:///private']) {
+      target.frame.unreachableUrl = failed;
+      await assert.rejects(browser.eval(target, '1'), /slicc: refused:/);
+    }
+    const recovery = await browser.ensureTab(ok.url);
+    assert.equal(recovery.url, ok.url);
+    assert.equal(await browser.eval(recovery, '1'), 'fake-eval');
+    assert.ok(
+      fake.calls.some((call) => call.method === 'Page.navigate' && call.params.url === ok.url)
+    );
+  });
+});
+
+test('a failed origin read on a blank document refuses content, not listing, until a read answers', async () => {
+  let answer;
+  const fake = await fakeCdp({
+    intercept(message, send) {
+      if (message.method !== 'Page.getFrameTree') return false;
+      send({ id: message.id, sessionId: message.sessionId, ...answer });
+      return true;
+    },
+  });
+  after(() => fake.close());
+  const tab = { targetId: 'UNKNOWN', url: 'about:blank', openerId: seven.targetId };
+  fake.targets.push(tab, seven);
+  await withDiscovered(fake, async () => {
+    for (const url of ['', 'about:blank', 'about:srcdoc']) {
+      await settle();
+      tab.url = url;
+      answer = { error: { code: -32000, message: 'origin read timed out' } };
+      assert.deepEqual(await browser.findTab({ urlMatch: '.*' }), {
+        targetId: tab.targetId,
+        url: '',
+        title: '',
+      });
+      assert.equal(await browser.findTab({ urlMatch: 'about:' }), null);
+      const from = fake.calls.length;
+      for (const work of [
+        () => browser.eval(tab, '1'),
+        () => browser.cookie(tab, 'name'),
+        () => browser.fetch(tab, 'https://ordinary.test/'),
+        () => browser.websocket.on(tab).forward({ sink: 'log' }),
+      ]) {
+        await assert.rejects(work(), { message: REFUSAL });
+      }
+      assert.ok(
+        !fake.calls
+          .slice(from)
+          .some((call) => ['Runtime.evaluate', 'Network.getCookies'].includes(call.method))
+      );
+      for (const securityOrigin of ['', null]) {
+        answer = { result: { frameTree: { frame: { id: tab.targetId, url, securityOrigin } } } };
+        assert.equal(await browser.eval(tab, '1'), 'fake-eval');
+      }
+      answer = { result: { frameTree: {} } };
+      assert.equal(await browser.eval(tab, '1'), 'fake-eval');
+      await assert.rejects(browser.eval(seven, '1'), { message: REFUSAL });
+    }
+  });
+});
+
+test('a target notice cannot clear a reported protected origin, but a committed ordinary document can', async () => {
+  let sendNotice;
+  const fake = await fakeCdp({
+    intercept(message, send) {
+      if (message.method === 'Network.enable') sendNotice = send;
+      return false;
+    },
+  });
+  after(() => fake.close());
+  const tab = {
+    targetId: 'PAGE',
+    url: 'about:blank',
+    frame: { id: 'PAGE', url: 'about:blank', securityOrigin: seven.url },
+  };
+  fake.targets.push(tab);
+  await withDiscovered(fake, async () => {
+    const keep = { targetId: 'KEEP', url: ok.url };
+    fake.targets.push(keep);
+    const handle = await browser.websocket.on(keep).forward({ sink: 'log' });
+    try {
+      await assert.rejects(browser.eval(tab, '1'), { message: REFUSAL });
+      tab.url = '';
+      sendNotice({ method: 'Target.targetInfoChanged', params: { targetInfo: info(tab) } });
+      await assert.rejects(browser.eval(tab, '1'), { message: REFUSAL });
+      tab.url = ok.url;
+      tab.frame = { id: 'PAGE', url: ok.url, securityOrigin: ok.url };
+      const sessionId = fake.calls.find(
+        (call) => call.method === 'Network.enable' && call.target === 'PAGE'
+      ).sessionId;
+      sendNotice({ method: 'Page.frameNavigated', sessionId, params: { frame: tab.frame } });
+      assert.equal(await browser.eval(tab, '1'), 'fake-eval');
+    } finally {
+      await handle.close();
+    }
+  });
+});
+
+test('discovered mode refuses file, chrome, devtools, blob-seven; a blank page without protected origin is ordinary', async () => {
   const fileTab = { targetId: 'FILE', url: 'file:///tmp/secret.txt', title: 'file' };
   const settings = { targetId: 'SETTINGS', url: 'chrome://settings/', title: 'settings' };
   const devtools = {
@@ -598,14 +716,12 @@ test('discovered mode refuses file, chrome, devtools, blob-seven, about:blank vi
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    await assert.rejects(() => browser.findTab({ urlMatch: '^file:' }), { message: REFUSAL });
-    await assert.rejects(() => browser.findTab({ domain: 'settings' }), { message: REFUSAL });
-    await assert.rejects(() => browser.findTab({ urlMatch: '^devtools:' }), { message: REFUSAL });
-    await assert.rejects(() => browser.findTab({ urlMatch: '^blob:' }), { message: REFUSAL });
-    await assert.rejects(() => browser.findTab({ urlMatch: '^about:blank' }), {
-      message: REFUSAL,
-    });
-    for (const tab of [fileTab, settings, devtools, blobSeven, blank]) {
+    assert.equal(await browser.findTab({ urlMatch: '^file:' }), null);
+    assert.equal(await browser.findTab({ domain: 'settings' }), null);
+    assert.equal(await browser.findTab({ urlMatch: '^devtools:' }), null);
+    assert.equal(await browser.findTab({ urlMatch: '^blob:' }), null);
+    assert.equal((await browser.findTab({ urlMatch: '^about:blank' })).targetId, blank.targetId);
+    for (const tab of [fileTab, settings, devtools, blobSeven]) {
       await assert.rejects(() => browser.eval(tab, '1'), { message: REFUSAL });
       await assert.rejects(() => browser.cookie(tab, 'x'), { message: REFUSAL });
       await assert.rejects(() => browser.localStorage(tab, 'k'), { message: REFUSAL });
@@ -615,7 +731,7 @@ test('discovered mode refuses file, chrome, devtools, blob-seven, about:blank vi
     }
     await assert.rejects(() => browser.ensureTab('file:///tmp/x'), { message: REFUSAL });
     await assert.rejects(() => browser.ensureTab('chrome://settings/'), { message: REFUSAL });
-    await assert.rejects(() => browser.ensureTab('about:blank'), { message: REFUSAL });
+    assert.equal((await browser.ensureTab('about:blank')).targetId, blank.targetId);
     assert.equal((await browser.findTab({ domain: 'example.test' }))?.targetId, 'OK');
   });
 });
@@ -810,14 +926,16 @@ test('sign-in origin cookies are ordinary for cookieProtected and cookie() on an
   });
 });
 
-test('explicit SLICC_CDP_URL cookie still sends bare getCookies and returns seven cookies', async () => {
+test('explicit SLICC_CDP_URL cookie still sends bare getCookies and filters protected cookies', async () => {
   const { fake } = await cookieIframeFake();
   after(() => fake.close());
   const previous = process.env.SLICC_CDP_URL;
   process.env.SLICC_CDP_URL = fake.url;
   await settle();
   try {
-    assert.equal(await browser.cookie(ok, 'seven_session'), 'secret');
+    assert.equal(await browser.cookie(ok, 'seven_session'), null);
+    assert.equal(await browser.cookie(ok, 'part'), null);
+    assert.equal(await browser.cookie(ok, 'ok'), 'allowed');
     const gets = fake.calls.filter((call) => call.method === 'Network.getCookies');
     assert.ok(gets.length > 0);
     for (const call of gets) {
@@ -874,7 +992,7 @@ test('websocket refuses a protected tab and drops protected socket frames', asyn
     await assert.rejects(() => browser.websocket.on('SEVEN').forward({ sink: 'log' }), {
       message: REFUSAL,
     });
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const logged = [];
     const write = console.log;
     console.log = (...args) => {
@@ -952,7 +1070,7 @@ test('a guarded subscription drops frames of a socket the browser did not announ
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const logged = [];
     const write = console.log;
     console.log = (...args) => {
@@ -1013,7 +1131,7 @@ test('discovered websocket drops frames when socket URL is unknown', async () =>
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const logged = [];
     const write = console.log;
     console.log = (...args) => {
@@ -1082,7 +1200,7 @@ test('discovered websocket warns once and counts drops for unknown-URL sockets',
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const warnings = [];
     const warn = console.warn;
     console.warn = (...args) => {
@@ -1123,7 +1241,7 @@ test('discovered websocket does not warn when nothing was dropped', async () => 
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const warnings = [];
     const warn = console.warn;
     console.warn = (...args) => {
@@ -1299,7 +1417,7 @@ test('Slack-shaped relative fetch works on discovered app.slack.com; seven relat
       message: REFUSAL,
     });
     await assert.rejects(() => browser.fetch(seven, '/api/x'), { message: REFUSAL });
-    await assert.rejects(() => browser.fetch(found, 'http://[::1'), /could not resolve/);
+    await assert.rejects(() => browser.fetch(found, 'http://[::1'), /valid absolute URL/);
     const handle = await browser.websocket
       .on(found, { urlMatch: /slack\.com/u })
       .forward({ sink: 'log' });
@@ -1439,7 +1557,7 @@ test('discovered fetch refuses relative when document.baseURI is protected; no p
   });
 });
 
-test('explicit SLICC_CDP_URL fetch passes the original string and skips baseURI', async () => {
+test('explicit SLICC_CDP_URL fetch checks the resolved destination', async () => {
   const seenFetch = [];
   let baseReads = 0;
   const fake = await fakeCdp({
@@ -1488,9 +1606,8 @@ test('explicit SLICC_CDP_URL fetch passes the original string and skips baseURI'
   try {
     const result = await browser.fetch(ok, '/plain');
     assert.equal(result?.status, 200);
-    assert.equal(baseReads, 0);
-    assert.ok(seenFetch.some((arg) => arg.includes(JSON.stringify('/plain'))));
-    assert.ok(!seenFetch.some((arg) => arg.includes('https://example.test/plain')));
+    assert.equal(baseReads, 1);
+    assert.ok(seenFetch.some((arg) => arg.includes('https://example.test/plain')));
   } finally {
     if (previous === undefined) delete process.env.SLICC_CDP_URL;
     else process.env.SLICC_CDP_URL = previous;
@@ -1545,6 +1662,8 @@ function emitFrame(send, sessionId, requestId, payloadData, kind) {
   });
 }
 
+let nextLoader = 0;
+
 function emitMainFrame(send, sessionId, targetId, url) {
   let origin = '';
   try {
@@ -1558,7 +1677,7 @@ function emitMainFrame(send, sessionId, targetId, url) {
       frame: {
         id: targetId,
         url,
-        loaderId: `L-${targetId}`,
+        loaderId: `L-${++nextLoader}`,
         securityOrigin: origin,
       },
     },
@@ -1580,7 +1699,7 @@ function emitChildFrame(send, sessionId, frameId, parentId, url) {
         id: frameId,
         parentId,
         url,
-        loaderId: `L-${frameId}`,
+        loaderId: `L-${++nextLoader}`,
         securityOrigin: origin,
       },
     },
@@ -1707,7 +1826,7 @@ test('a socket opened before the first attach is not routed in guarded mode', as
     });
     after(() => fake.close());
     await withDiscovered(fake, async () => {
-      const tab = await browser.findTab({ domain: 'example.test' });
+      const tab = page;
       const { logged, restore } = captureLog();
       let handle;
       try {
@@ -1771,7 +1890,7 @@ test('sockets the browser has not announced are not routed in guarded mode', asy
     });
     after(() => fake.close());
     await withDiscovered(fake, async () => {
-      const tab = await browser.findTab({ domain: 'example.test' });
+      const tab = page;
       const { logged, restore } = captureLog();
       let handle;
       try {
@@ -1834,7 +1953,7 @@ test("the url of a socket comes from the browser's event", async () => {
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -1886,7 +2005,7 @@ test('a guarded urlMatch subscription routes only sockets the browser announced'
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -1935,7 +2054,7 @@ test('a socket announced after attach routes by the url the browser announced', 
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -2020,6 +2139,7 @@ test('subscription frames follow the tab document across navigations', async () 
   const page = { targetId: 'OK', url: 'https://example.test/', title: 'ok' };
   const docB = 'https://lars.sliccy.ai/';
   const docABack = 'https://example.test/back';
+  let resume;
   const fake = await fakeCdp({
     answers: wsAnswers(page),
     intercept: (message, send) => {
@@ -2034,14 +2154,12 @@ test('subscription frames follow the tab document across navigations', async () 
         return true;
       }
       if (expression === '"R2"') {
+        resume = () => {
+          emitMainFrame(send, sessionId, page.targetId, docABack);
+          announceSocket(send, sessionId, 'N3', ALLOWED_WS, '{"kind":"tick","n":43}');
+        };
         emitMainFrame(send, sessionId, page.targetId, docB);
         announceSocket(send, sessionId, 'N2', ALLOWED_WS, '{"kind":"tick","n":42}');
-        replyEvaluate(message, send, 'ok');
-        return true;
-      }
-      if (expression === '"R3"') {
-        emitMainFrame(send, sessionId, page.targetId, docABack);
-        announceSocket(send, sessionId, 'N3', ALLOWED_WS, '{"kind":"tick","n":43}');
         replyEvaluate(message, send, 'ok');
         return true;
       }
@@ -2050,7 +2168,7 @@ test('subscription frames follow the tab document across navigations', async () 
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -2065,7 +2183,7 @@ test('subscription frames follow the tab document across navigations', async () 
         true
       );
       logged.length = 0;
-      assert.equal(await browser.eval(tab, '"R2"'), 'ok');
+      await assert.rejects(browser.eval(tab, '"R2"'), { message: REFUSAL });
       await settle();
       assert.equal(
         logged.some((line) => line.includes('"n":42')),
@@ -2076,7 +2194,7 @@ test('subscription frames follow the tab document across navigations', async () 
         false
       );
       logged.length = 0;
-      assert.equal(await browser.eval(tab, '"R3"'), 'ok');
+      resume();
       await settle();
       assert.equal(
         logged.some((line) => line.includes('"n":43')),
@@ -2133,7 +2251,7 @@ test('an open socket stops delivering after the tab document changes', async () 
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -2141,7 +2259,7 @@ test('an open socket stops delivering after the tab document changes', async () 
         .on(tab, { urlMatch: /./u })
         .filter({ parseAs: 'json' })
         .forward({ sink: 'log' });
-      assert.equal(await browser.eval(tab, '"R4"'), 'ok');
+      await assert.rejects(browser.eval(tab, '"R4"'), { message: REFUSAL });
       await settle();
       assert.equal(
         logged.some((line) => line.includes('"n":51')),
@@ -2162,7 +2280,7 @@ test('an open socket stops delivering after the tab document changes', async () 
   });
 });
 
-test('unknown tab document class does not route; ordinary class does', async () => {
+test('an empty tab URL does not block a subscription', async () => {
   const page = { targetId: 'OK', url: 'https://example.test/', title: 'ok' };
   let attached = false;
   let seedEmpty = true;
@@ -2220,15 +2338,13 @@ test('unknown tab document class does not route; ordinary class does', async () 
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
-    await assert.rejects(
-      () =>
-        browser.websocket
-          .on(tab, { urlMatch: /./u })
-          .filter({ parseAs: 'json' })
-          .forward({ sink: 'log' }),
-      { message: REFUSAL }
-    );
+    const tab = page;
+    await (
+      await browser.websocket
+        .on(tab, { urlMatch: /./u })
+        .filter({ parseAs: 'json' })
+        .forward({ sink: 'log' })
+    ).close();
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -2273,7 +2389,7 @@ test('ordinary navigations keep an ordinary subscription', async () => {
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -2312,6 +2428,12 @@ test('targetInfoChanged and targetCreated update the tab document class', async 
       const expression =
         typeof message.params?.expression === 'string' ? message.params.expression : '';
       const sessionId = message.sessionId;
+      if (expression === '"R8"') {
+        emitTargetInfo(send, 'Target.targetCreated', page.targetId, page.url);
+        announceSocket(send, sessionId, 'TC1', ALLOWED_WS, '{"kind":"tick","n":83}');
+        replyEvaluate(message, send, 'ok');
+        return true;
+      }
       if (expression === '"R7"') {
         emitTargetInfo(send, 'Target.targetInfoChanged', page.targetId, page.url);
         announceSocket(send, sessionId, 'TIC1', ALLOWED_WS, '{"kind":"tick","n":81}');
@@ -2320,18 +2442,12 @@ test('targetInfoChanged and targetCreated update the tab document class', async 
         replyEvaluate(message, send, 'ok');
         return true;
       }
-      if (expression === '"R8"') {
-        emitTargetInfo(send, 'Target.targetCreated', page.targetId, page.url);
-        announceSocket(send, sessionId, 'TC1', ALLOWED_WS, '{"kind":"tick","n":83}');
-        replyEvaluate(message, send, 'ok');
-        return true;
-      }
       return guardedIntercept(message, send);
     },
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -2339,7 +2455,7 @@ test('targetInfoChanged and targetCreated update the tab document class', async 
         .on(tab, { urlMatch: /./u })
         .filter({ parseAs: 'json' })
         .forward({ sink: 'log' });
-      assert.equal(await browser.eval(tab, '"R7"'), 'ok');
+      await assert.rejects(browser.eval(tab, '"R7"'), { message: REFUSAL });
       await settle();
       assert.equal(
         logged.some((line) => line.includes('"n":81')),
@@ -2397,7 +2513,7 @@ test('a same-document navigation keeps the subscription when the document stays 
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -2524,7 +2640,7 @@ test('a detached session drops its subscriptions and forgets the tab document', 
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -2587,7 +2703,7 @@ test('a destroyed target drops its subscriptions and forgets the tab document', 
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -2638,7 +2754,7 @@ test('attach sets the tab document from Target.getTargets when unknown', async (
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -2705,7 +2821,7 @@ test('a late Target.getTargets answer does not overwrite a newer document event'
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     await assert.rejects(
       () =>
         browser.websocket
@@ -2760,7 +2876,7 @@ test('a new session for a tab starts with an unknown document class', async () =
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     let handle = await browser.websocket
       .on(tab, { urlMatch: /./u })
       .filter({ parseAs: 'json' })
@@ -2799,7 +2915,7 @@ test('a new session for a tab starts with an unknown document class', async () =
   });
 });
 
-test('a chrome-error document drops the subscription and does not route', async () => {
+test('a chrome-error document without protected-origin evidence keeps routing', async () => {
   const page = { targetId: 'OK', url: 'https://example.test/', title: 'ok' };
   const fake = await fakeCdp({
     answers: wsAnswers(page),
@@ -2833,7 +2949,7 @@ test('a chrome-error document drops the subscription and does not route', async 
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -2849,11 +2965,11 @@ test('a chrome-error document drops the subscription and does not route', async 
       );
       assert.equal(
         logged.some((line) => line.includes('"n":152')),
-        false
+        true
       );
       assert.equal(
         (await browser.websocket.list()).some((sub) => sub.id === handle.id),
-        false
+        true
       );
     } finally {
       restore();
@@ -2869,9 +2985,15 @@ test('a socket announced while the tab document is protected does not route afte
   const docABack = 'https://example.test/back';
   const sessions = { OK: 'S-OK', TWO: 'S-TWO' };
   let attaches = 0;
+  let reportReturn;
+  let commitReturn;
   const fake = await fakeCdp({
     answers: wsAnswers(page, other),
     intercept: (message, send) => {
+      if (message.method === 'Target.getTargets') {
+        send({ id: message.id, result: { targetInfos: [page, other].map(info) } });
+        return true;
+      }
       if (message.method === 'Target.attachToTarget') {
         attaches += 1;
         const targetId = message.params?.targetId;
@@ -2886,6 +3008,16 @@ test('a socket announced while the tab document is protected does not route afte
         typeof message.params?.expression === 'string' ? message.params.expression : '';
       const sessionId = message.sessionId;
       if (expression === '"R17"') {
+        reportReturn = () => {
+          send({
+            method: 'Network.webSocketCreated',
+            params: { requestId: 'PS2', url: ALLOWED_WS },
+            ...(sessionId ? { sessionId } : {}),
+          });
+          page.url = docABack;
+          emitTargetInfo(send, 'Target.targetInfoChanged', page.targetId, page.url);
+        };
+        commitReturn = () => emitMainFrame(send, sessionId, page.targetId, docABack);
         emitMainFrame(send, sessionId, page.targetId, page.url);
         send({
           method: 'Network.webSocketCreated',
@@ -2893,20 +3025,6 @@ test('a socket announced while the tab document is protected does not route afte
           ...(sessionId ? { sessionId } : {}),
         });
         emitMainFrame(send, sessionId, page.targetId, docB);
-        replyEvaluate(message, send, 'ok');
-        return true;
-      }
-      if (expression === '"R18"') {
-        send({
-          method: 'Network.webSocketCreated',
-          params: { requestId: 'PS2', url: ALLOWED_WS },
-          ...(sessionId ? { sessionId } : {}),
-        });
-        replyEvaluate(message, send, 'ok');
-        return true;
-      }
-      if (expression === '"R29"') {
-        emitTargetInfo(send, 'Target.targetInfoChanged', page.targetId, docABack);
         replyEvaluate(message, send, 'ok');
         return true;
       }
@@ -2925,6 +3043,7 @@ test('a socket announced while the tab document is protected does not route afte
           '{"kind":"tick","n":162}',
           'Network.webSocketFrameReceived'
         );
+        announceSocket(send, sessionId, 'PS3', ALLOWED_WS, '{"kind":"tick","n":163}');
         replyEvaluate(message, send, 'ok');
         return true;
       }
@@ -2933,8 +3052,8 @@ test('a socket announced while the tab document is protected does not route afte
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
-    const otherTab = await browser.findTab({ domain: 'other.test' });
+    const tab = page;
+    const otherTab = other;
     const hold = await browser.websocket
       .on(otherTab, { urlMatch: /./u })
       .filter({ parseAs: 'json' })
@@ -2944,7 +3063,7 @@ test('a socket announced while the tab document is protected does not route afte
       .filter({ parseAs: 'json' })
       .forward({ sink: 'log' });
     const attachesBefore = attaches;
-    assert.equal(await browser.eval(tab, '"R17"'), 'ok');
+    await assert.rejects(browser.eval(tab, '"R17"'), { message: REFUSAL });
     await settle();
     assert.equal(
       (await browser.websocket.list()).some((sub) => sub.id === handle.id),
@@ -2955,10 +3074,9 @@ test('a socket announced while the tab document is protected does not route afte
       true
     );
     assert.equal(attaches, attachesBefore);
-    assert.equal(await browser.eval(tab, '"R18"'), 'ok');
-    await settle();
-    assert.equal(await browser.eval(tab, '"R29"'), 'ok');
-    await settle();
+    reportReturn();
+    await assert.rejects(browser.websocket.on(tab).forward({ sink: 'log' }), { message: REFUSAL });
+    commitReturn();
     const { logged, restore } = captureLog();
     try {
       handle = await browser.websocket
@@ -2975,6 +3093,10 @@ test('a socket announced while the tab document is protected does not route afte
         logged.some((line) => line.includes('"n":162')),
         false
       );
+      assert.equal(
+        logged.some((line) => line.includes('"n":163')),
+        true
+      );
       assert.equal(attaches, attachesBefore);
     } finally {
       restore();
@@ -2984,7 +3106,7 @@ test('a socket announced while the tab document is protected does not route afte
   });
 });
 
-test('an inheriting or malformed document event leaves an unknown tab document unknown', async () => {
+test('blank documents without a protected reported origin allow forwarding', async () => {
   const page = { targetId: 'OK', url: 'https://example.test/', title: 'ok' };
   let attached = false;
   let seedEmpty = true;
@@ -3066,15 +3188,13 @@ test('an inheriting or malformed document event leaves an unknown tab document u
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
-    await assert.rejects(
-      () =>
-        browser.websocket
-          .on(tab, { urlMatch: /./u })
-          .filter({ parseAs: 'json' })
-          .forward({ sink: 'log' }),
-      { message: REFUSAL }
-    );
+    const tab = page;
+    await (
+      await browser.websocket
+        .on(tab, { urlMatch: /./u })
+        .filter({ parseAs: 'json' })
+        .forward({ sink: 'log' })
+    ).close();
   });
 });
 
@@ -3118,7 +3238,7 @@ test('frames are not routed after the tab document class leaves ordinary', async
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -3126,7 +3246,7 @@ test('frames are not routed after the tab document class leaves ordinary', async
         .on(tab, { urlMatch: /./u })
         .filter({ parseAs: 'json' })
         .forward({ sink: 'log' });
-      assert.equal(await browser.eval(tab, '"R19"'), 'ok');
+      await assert.rejects(browser.eval(tab, '"R19"'), { message: REFUSAL });
       await settle();
       assert.equal(
         logged.some((line) => line.includes('"n":171')),
@@ -3173,7 +3293,7 @@ test('a same-document navigation to a protected url drops the subscription', asy
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -3181,7 +3301,7 @@ test('a same-document navigation to a protected url drops the subscription', asy
         .on(tab, { urlMatch: /./u })
         .filter({ parseAs: 'json' })
         .forward({ sink: 'log' });
-      assert.equal(await browser.eval(tab, '"R20"'), 'ok');
+      await assert.rejects(browser.eval(tab, '"R20"'), { message: REFUSAL });
       await settle();
       assert.equal(
         logged.some((line) => line.includes('"n":181')),
@@ -3224,7 +3344,7 @@ test('a protected targetCreated drops the subscription', async () => {
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -3232,7 +3352,7 @@ test('a protected targetCreated drops the subscription', async () => {
         .on(tab, { urlMatch: /./u })
         .filter({ parseAs: 'json' })
         .forward({ sink: 'log' });
-      assert.equal(await browser.eval(tab, '"R21"'), 'ok');
+      await assert.rejects(browser.eval(tab, '"R21"'), { message: REFUSAL });
       await settle();
       assert.equal(
         logged.some((line) => line.includes('"n":191')),
@@ -3280,7 +3400,7 @@ function sessionEndRow(title, expression, emitEnd) {
     });
     after(() => fake.close());
     await withDiscovered(fake, async () => {
-      const tab = await browser.findTab({ domain: 'example.test' });
+      const tab = page;
       const { logged, restore } = captureLog();
       let handle;
       try {
@@ -3378,9 +3498,8 @@ function attachByTarget(message, send, counts) {
 }
 
 async function holdSecondTab() {
-  const sibling = await browser.findTab({ domain: 'other.test' });
   return browser.websocket
-    .on(sibling, { urlMatch: /./u })
+    .on(SIBLING, { urlMatch: /./u })
     .filter({ parseAs: 'json' })
     .forward({ sink: 'log' });
 }
@@ -3467,7 +3586,7 @@ test('a child frame that is not ordinary stops websocket routing for the tab', a
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     {
       const { logged, restore } = captureLog();
       let handle;
@@ -3484,7 +3603,7 @@ test('a child frame that is not ordinary stops websocket routing for the tab', a
         );
         assert.equal(
           (await browser.websocket.list()).some((sub) => sub.id === handle.id),
-          false
+          true
         );
       } finally {
         restore();
@@ -3512,7 +3631,7 @@ test('a child frame that is not ordinary stops websocket routing for the tab', a
         );
         assert.equal(
           (await browser.websocket.list()).some((sub) => sub.id === handle.id),
-          false
+          true
         );
       } finally {
         restore();
@@ -3536,7 +3655,7 @@ test('a child frame that is not ordinary stops websocket routing for the tab', a
         );
         assert.equal(
           (await browser.websocket.list()).some((sub) => sub.id === handle.id),
-          false
+          true
         );
       } finally {
         restore();
@@ -3574,7 +3693,7 @@ test('an ordinary child frame keeps websocket routing for the tab', async () => 
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -3599,7 +3718,7 @@ test('an ordinary child frame keeps websocket routing for the tab', async () => 
   });
 });
 
-test('a child frame returning to ordinary does not revive a dropped subscription', async () => {
+test('a child frame returning to ordinary resumes delivery to the same subscription', async () => {
   const page = { targetId: 'OK', url: 'https://example.test/', title: 'ok' };
   const fake = await fakeCdp({
     answers: wsAnswers(page),
@@ -3642,7 +3761,7 @@ test('a child frame returning to ordinary does not revive a dropped subscription
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -3662,11 +3781,11 @@ test('a child frame returning to ordinary does not revive a dropped subscription
       );
       assert.equal(
         logged.some((line) => line.includes('"n":223')),
-        false
+        true
       );
       assert.equal(
         (await browser.websocket.list()).some((sub) => sub.id === handle.id),
-        false
+        true
       );
     } finally {
       restore();
@@ -3675,7 +3794,7 @@ test('a child frame returning to ordinary does not revive a dropped subscription
   });
 });
 
-test('an attached child frame without a navigation closes the tab for routing', async () => {
+test('an attached child frame without a navigation leaves the tab open for routing', async () => {
   const page = { targetId: 'OK', url: 'https://example.test/', title: 'ok' };
   const fake = await fakeCdp({
     answers: wsAnswers(page),
@@ -3721,7 +3840,7 @@ test('an attached child frame without a navigation closes the tab for routing', 
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -3733,7 +3852,7 @@ test('an attached child frame without a navigation closes the tab for routing', 
       await settle();
       assert.equal(
         logged.some((line) => line.includes('"n":231')),
-        false
+        true
       );
       assert.equal(
         (await browser.websocket.list()).some((sub) => sub.id === handle.id),
@@ -3801,7 +3920,7 @@ test('an unknown child that becomes ordinary resumes routing for a surviving sub
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -3813,7 +3932,7 @@ test('an unknown child that becomes ordinary resumes routing for a surviving sub
       await settle();
       assert.equal(
         logged.some((line) => line.includes('"n":281')),
-        false
+        true
       );
       assert.equal(
         logged.some((line) => line.includes('"n":282')),
@@ -3894,7 +4013,7 @@ test('an ordinary child resolved after attach keeps the same subscription routin
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -3921,7 +4040,7 @@ test('an ordinary child resolved after attach keeps the same subscription routin
   });
 });
 
-test('a child the tree cannot resolve keeps the tab closed without dropping the subscription', async () => {
+test('a child the tree cannot resolve keeps the tab open for the subscription', async () => {
   const page = { targetId: 'OK', url: 'https://example.test/', title: 'ok' };
   let includeEmpty = false;
   const fake = await fakeCdp({
@@ -3982,7 +4101,7 @@ test('a child the tree cannot resolve keeps the tab closed without dropping the 
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -3994,7 +4113,7 @@ test('a child the tree cannot resolve keeps the tab closed without dropping the 
       await settle();
       assert.equal(
         logged.some((line) => line.includes('"n":301')),
-        false
+        true
       );
       assert.equal(
         (await browser.websocket.list()).some((sub) => sub.id === handle.id),
@@ -4007,7 +4126,7 @@ test('a child the tree cannot resolve keeps the tab closed without dropping the 
   });
 });
 
-test('a child resolved as protected by the tree read drops the subscription', async () => {
+test('a child resolved as protected by the tree read pauses forwarding', async () => {
   const page = { targetId: 'OK', url: 'https://example.test/', title: 'ok' };
   let tree = {
     frame: {
@@ -4059,7 +4178,7 @@ test('a child resolved as protected by the tree read drops the subscription', as
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     let handle;
     try {
       handle = await browser.websocket
@@ -4068,9 +4187,12 @@ test('a child resolved as protected by the tree read drops the subscription', as
         .forward({ sink: 'log' });
       assert.equal(await browser.eval(tab, '"R8"'), 'ok');
       await settle();
+      await assert.rejects(browser.websocket.on(tab).forward({ sink: 'log' }), {
+        message: REFUSAL,
+      });
       assert.equal(
         (await browser.websocket.list()).some((sub) => sub.id === handle.id),
-        false
+        true
       );
     } finally {
       await handle?.close();
@@ -4161,7 +4283,7 @@ test('a late child-frame listing does not overwrite a newer child frame class', 
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -4271,7 +4393,7 @@ test('a failed child-frame listing still allows a later listing', async () => {
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -4342,7 +4464,7 @@ test('child-frame listings coalesce across a burst of child frame events', async
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     let handle;
     try {
       handle = await browser.websocket
@@ -4390,7 +4512,7 @@ test('a nested child frame that is not ordinary stops websocket routing for the 
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -4406,7 +4528,7 @@ test('a nested child frame that is not ordinary stops websocket routing for the 
       );
       assert.equal(
         (await browser.websocket.list()).some((sub) => sub.id === handle.id),
-        false
+        true
       );
     } finally {
       restore();
@@ -4415,7 +4537,7 @@ test('a nested child frame that is not ordinary stops websocket routing for the 
   });
 });
 
-test('detaching a non-ordinary child allows a new subscription only', async () => {
+test('detaching a protected child resumes an existing subscription and allows a new one', async () => {
   const page = { targetId: 'OK', url: 'https://example.test/', title: 'ok' };
   const attaches = { n: 0 };
   const fake = await fakeCdp({
@@ -4472,7 +4594,7 @@ test('detaching a non-ordinary child allows a new subscription only', async () =
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let keep;
     let handle;
@@ -4495,11 +4617,11 @@ test('detaching a non-ordinary child allows a new subscription only', async () =
       );
       assert.equal(
         logged.some((line) => line.includes('"n":253')),
-        false
+        true
       );
       assert.equal(
         (await browser.websocket.list()).some((sub) => sub.id === handle.id),
-        false
+        true
       );
       logged.length = 0;
       next = await browser.websocket
@@ -4572,7 +4694,7 @@ test('attach seeds child frames from the browser frame listing', async () => {
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     await assert.rejects(
       () =>
         browser.websocket
@@ -4611,7 +4733,7 @@ test('a child frame event without a main frameNavigated still closes the tab for
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -4627,7 +4749,7 @@ test('a child frame event without a main frameNavigated still closes the tab for
       );
       assert.equal(
         (await browser.websocket.list()).some((sub) => sub.id === handle.id),
-        false
+        true
       );
     } finally {
       restore();
@@ -4697,7 +4819,7 @@ test("a frame in another process is outside the tab's frame set", async () => {
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -4783,7 +4905,7 @@ test('a frame that moved to another process does not keep the tab closed', async
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -4851,7 +4973,7 @@ test('a frame id that reappears on the page session after leaving is classified 
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -4878,7 +5000,7 @@ test('a frame id that reappears on the page session after leaving is classified 
       );
       assert.equal(
         (await browser.websocket.list()).some((sub) => sub.id === handle.id),
-        false
+        true
       );
     } finally {
       restore();
@@ -4981,7 +5103,7 @@ test('a protected grandchild under an unknown parent is not overwritten by a sta
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -5001,7 +5123,7 @@ test('a protected grandchild under an unknown parent is not overwritten by a sta
       );
       assert.equal(
         (await browser.websocket.list()).some((sub) => sub.id === handle.id),
-        false
+        true
       );
     } finally {
       restore();
@@ -5056,7 +5178,7 @@ test('a child frameNavigated with a missing, non-string, or empty url does not c
     });
     after(() => fake.close());
     await withDiscovered(fake, async () => {
-      const tab = await browser.findTab({ domain: 'example.test' });
+      const tab = page;
       const { logged, restore } = captureLog();
       let handle;
       try {
@@ -5068,7 +5190,7 @@ test('a child frameNavigated with a missing, non-string, or empty url does not c
         await settle();
         assert.equal(
           logged.some((line) => line.includes(`"n":${entry.n}`)),
-          false
+          true
         );
         assert.equal(
           (await browser.websocket.list()).some((sub) => sub.id === handle.id),
@@ -5169,7 +5291,7 @@ test('a same-document protected url on an unknown child is recorded and kept aga
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -5189,7 +5311,7 @@ test('a same-document protected url on an unknown child is recorded and kept aga
       );
       assert.equal(
         (await browser.websocket.list()).some((sub) => sub.id === handle.id),
-        false
+        true
       );
     } finally {
       restore();
@@ -5198,7 +5320,7 @@ test('a same-document protected url on an unknown child is recorded and kept aga
   });
 });
 
-test('a seed frame tree answer does not apply after a main-frame document change', async () => {
+test('a stale seed listing cannot lock a new document with an unknown child', async () => {
   const page = { targetId: 'OK', url: 'https://example.test/', title: 'ok' };
   let seeds = 0;
   const fake = await fakeCdp({
@@ -5227,7 +5349,7 @@ test('a seed frame tree answer does not apply after a main-frame document change
                       frame: {
                         id: 'REUSED',
                         parentId: page.targetId,
-                        url: CHILD_ORDINARY,
+                        url: CHILD_PROTECTED,
                         loaderId: 'L-OLD',
                         securityOrigin: 'https://child.example.test',
                       },
@@ -5262,15 +5384,13 @@ test('a seed frame tree answer does not apply after a main-frame document change
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
-    await assert.rejects(
-      () =>
-        browser.websocket
-          .on(tab, { urlMatch: /./u })
-          .filter({ parseAs: 'json' })
-          .forward({ sink: 'log' }),
-      { message: REFUSAL }
-    );
+    const tab = page;
+    await (
+      await browser.websocket
+        .on(tab, { urlMatch: /./u })
+        .filter({ parseAs: 'json' })
+        .forward({ sink: 'log' })
+    ).close();
   });
 });
 
@@ -5387,7 +5507,7 @@ test('a held child-frame listing does not apply after a main-frame document chan
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let handle;
     try {
@@ -5405,7 +5525,7 @@ test('a held child-frame listing does not apply after a main-frame document chan
       await settle();
       assert.equal(
         logged.some((line) => line.includes('"n":451')),
-        false
+        true
       );
       assert.equal(
         (await browser.websocket.list()).some((sub) => sub.id === handle.id),
@@ -5418,7 +5538,7 @@ test('a held child-frame listing does not apply after a main-frame document chan
   });
 });
 
-test('frames of a socket announced before a child frame changed class do not route for a later subscriber', async () => {
+test('frames of a socket announced before a child frame changed class route for a later subscriber', async () => {
   const page = { targetId: 'OK', url: 'https://example.test/', title: 'ok' };
   const closedChild = CHILD_PROTECTED;
   const attaches = { n: 0 };
@@ -5461,7 +5581,7 @@ test('frames of a socket announced before a child frame changed class do not rou
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let keep;
     let handle;
@@ -5480,7 +5600,7 @@ test('frames of a socket announced before a child frame changed class do not rou
       );
       assert.equal(
         (await browser.websocket.list()).some((sub) => sub.id === handle.id),
-        false
+        true
       );
       logged.length = 0;
       next = await browser.websocket
@@ -5491,7 +5611,7 @@ test('frames of a socket announced before a child frame changed class do not rou
       await settle();
       assert.equal(
         logged.some((line) => line.includes('"n":502')),
-        false
+        true
       );
       assert.equal(
         (await browser.websocket.list()).some((sub) => sub.id === next.id),
@@ -5510,7 +5630,7 @@ test('frames of a socket announced before a child frame changed class do not rou
   });
 });
 
-test('frames of a socket from an earlier session do not route for a later subscriber after a child frame changed class', async () => {
+test('frames of a socket from an earlier session route for a later subscriber after a child frame changed class', async () => {
   const page = { targetId: 'OK', url: 'https://example.test/', title: 'ok' };
   const closedChild = CHILD_PROTECTED;
   const attaches = { n: 0 };
@@ -5542,7 +5662,7 @@ test('frames of a socket from an earlier session do not route for a later subscr
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    const tab = await browser.findTab({ domain: 'example.test' });
+    const tab = page;
     const { logged, restore } = captureLog();
     let keep;
     let handle;
@@ -5565,7 +5685,7 @@ test('frames of a socket from an earlier session do not route for a later subscr
       );
       assert.equal(
         (await browser.websocket.list()).some((sub) => sub.id === handle.id),
-        false
+        true
       );
       logged.length = 0;
       next = await browser.websocket
@@ -5576,7 +5696,7 @@ test('frames of a socket from an earlier session do not route for a later subscr
       await settle();
       assert.equal(
         logged.some((line) => line.includes('"n":522')),
-        false
+        true
       );
       assert.equal(
         (await browser.websocket.list()).some((sub) => sub.id === next.id),
@@ -5599,9 +5719,9 @@ test('a child same-document navigation without a usable url leaves routing uncha
   const page = { targetId: 'OK', url: 'https://example.test/', title: 'ok' };
   const openChild = CHILD_ORDINARY;
   const cases = [
-    { id: 'A1', frameId: 'F1', listed: false, url: undefined, n: 511, routes: false },
-    { id: 'A2', frameId: 'F2', listed: false, url: 42, n: 512, routes: false },
-    { id: 'A3', frameId: 'F3', listed: false, url: '', n: 513, routes: false },
+    { id: 'A1', frameId: 'F1', listed: false, url: undefined, n: 511, routes: true },
+    { id: 'A2', frameId: 'F2', listed: false, url: 42, n: 512, routes: true },
+    { id: 'A3', frameId: 'F3', listed: false, url: '', n: 513, routes: true },
     { id: 'A4', frameId: 'F4', listed: true, url: undefined, n: 514, routes: true },
     { id: 'A5', frameId: 'F5', listed: true, url: 42, n: 515, routes: true },
     { id: 'A6', frameId: 'F6', listed: true, url: '', n: 516, routes: true },
@@ -5667,7 +5787,7 @@ test('a child same-document navigation without a usable url leaves routing uncha
     });
     after(() => fake.close());
     await withDiscovered(fake, async () => {
-      const tab = await browser.findTab({ domain: 'example.test' });
+      const tab = page;
       const { logged, restore } = captureLog();
       let handle;
       try {

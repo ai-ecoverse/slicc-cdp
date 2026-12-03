@@ -87,6 +87,7 @@ fn renderer_crash_queued_replies_and_navigation_replies_cannot_report_success() 
     cdp.call_replies.insert(700, json!({"id":700,"result":{"value":"late success"}}));
     assert_eq!(cdp.raw_reply("Runtime.evaluate", 700, Some("S"), Duration::ZERO, true).unwrap_err(), "slicc: refused: renderer crashed\n");
     cdp.navigations.insert(701, Navigation {
+        document: cdp.reply_document(Some("S")),
         params: json!({"url":"https://example.test/"}), session: Some("S".into()),
         reply: Some(json!({"id":701,"result":{"frameId":"F","loaderId":"L"}})), detached: false,
     });

@@ -61,7 +61,7 @@ fn redirect_error_page_and_nested_reply_strings_are_redacted() {
             let encoded = url.bytes().map(|byte| format!("%{byte:02X}")).collect::<String>();
             for method in ["Page.getFrameTree", "Page.getResourceTree", "Page.getNavigationHistory", "DOMSnapshot.captureSnapshot", "Runtime.evaluate"] {
                 let mut cdp = url_backend("about:blank");
-                let reply = json!({"frameTree":{"frame":{"url":"chrome-error://chromewebdata/","unreachableUrl":url}},"frameResources":{"frame":{"unreachableUrl":url}},"entries":[{"url":url}],"strings":[format!("iframe failed: {url}"),format!("https://example.test/?next={encoded}")],"exceptionDetails":{"text":format!("failed {url}")}});
+                let reply = json!({"frameTree":{"frame":{"url":"chrome-error://chromewebdata/","unreachableUrl":url}},"frameResources":{"frame":{"unreachableUrl":url}},"currentIndex":0,"entries":[{"url":url}],"strings":[format!("iframe failed: {url}"),format!("https://example.test/?next={encoded}")],"exceptionDetails":{"text":format!("failed {url}")}});
                 let result = cdp.after(method, &json!({}), Some("S"), reply).unwrap();
                 if marker_forms().iter().any(|marker| result.to_string().contains(marker)) {
                     failures.push(format!("LEAK {host} {method}: {result}"));

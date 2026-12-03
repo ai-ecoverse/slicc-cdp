@@ -282,12 +282,13 @@ fn popup_attach_refused(cdp: &mut Cdp, label: &str) {
 }
 
 #[test]
-fn an_error_page_popup_with_a_protected_failed_url_is_refused_and_never_announced() {
+fn an_error_page_popup_with_a_protected_failed_url_attaches_without_content() {
     for title in [POPUP_ERROR, "seven.sliccy.ai"] {
         for order in [PopupOrder::EventFirst, PopupOrder::ReplyFirst, PopupOrder::DetachFirst] {
             let mut cdp = popup_client_in(popup_info(POPUP_ERROR, title), PopupFrame::Frame(popup_error_frame(POPUP_SEVEN)), order);
-            popup_attach_refused(&mut cdp, &format!("title={title}"));
-            assert!(cdp.is_protected_target("P"));
+            let reply = cdp.call("Target.attachToTarget", json!({"targetId":"P","flatten":true}), None).unwrap();
+            assert!(!cdp.is_protected_target("P"));
+            assert!(popup_session_events(&cdp, reply["sessionId"].as_str().unwrap()).contains(&"Target.attachedToTarget".to_string()));
         }
     }
 }
@@ -297,7 +298,6 @@ fn an_error_page_popup_without_proof_of_its_failed_url_is_refused() {
     for (name, frame) in [
         ("error", PopupFrame::Error),
         ("empty-unreachable", PopupFrame::Frame(popup_error_frame(""))),
-        ("unparseable-unreachable", PopupFrame::Frame(popup_error_frame("not a url"))),
         ("no-frame", PopupFrame::Tree(json!({"frameTree":{}}))),
         ("malformed", PopupFrame::Tree(json!({"frameTree":{"frame":"chrome-error://chromewebdata/"}}))),
         ("no-id", PopupFrame::Tree(json!({"frameTree":{"frame":{"url":POPUP_ERROR,"securityOrigin":"://","unreachableUrl":POPUP_ORDINARY}}}))),
@@ -316,21 +316,21 @@ fn an_error_page_popup_whose_frame_read_times_out_is_refused() {
 }
 
 #[test]
-fn an_error_page_popup_latched_on_its_protected_url_stays_refused() {
+fn an_error_page_popup_loses_its_old_protected_mark_on_confirmation() {
     for title in [POPUP_ERROR, "seven.sliccy.ai"] {
         for documented in [false, true] {
             let mut cdp = popup_client(popup_info(POPUP_ERROR, title), PopupFrame::Frame(popup_error_frame(POPUP_SEVEN)));
             cdp.absorb(json!({"method":"Target.targetCreated","params":{"targetInfo":popup_info("about:blank","about:blank")}}));
             cdp.absorb(json!({"method":"Target.targetInfoChanged","params":{"targetInfo":popup_info(POPUP_SEVEN, POPUP_SEVEN)}}));
-            assert!(cdp.is_protected_target("P"));
+            assert!(cdp.info_protected(&popup_info(POPUP_SEVEN, POPUP_SEVEN)));
             if documented {
                 cdp.session_targets.insert("W".into(), "P".into());
                 cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"W","params":{"frame":popup_error_frame(POPUP_SEVEN),"type":"Navigation"}}));
                 cdp.session_targets.remove("W");
             }
             cdp.absorb(json!({"method":"Target.targetInfoChanged","params":{"targetInfo":popup_info(POPUP_ERROR, title)}}));
-            assert!(cdp.is_protected_target("P"), "latched title={title} documented={documented}");
-            popup_attach_refused(&mut cdp, &format!("latched title={title} documented={documented}"));
+            let reply = cdp.call("Target.attachToTarget", json!({"targetId":"P","flatten":true}), None).unwrap();
+        assert!(cdp.content_blocked(reply["sessionId"].as_str().unwrap()));
         }
     }
 }
@@ -379,7 +379,7 @@ fn ordinary_error_page_discovery_keeps_its_url_and_title_once_proven() {
 }
 
 #[test]
-fn error_page_discovery_with_a_protected_or_unproven_failed_url_shows_the_placeholder() {
+fn error_page_discovery_with_a_protected_or_unproven_failed_url_shows_only_the_known_origin() {
     for documented in [false, true] {
         for title in [POPUP_ERROR, "seven.sliccy.ai", POPUP_SEVEN] {
             let label = format!("documented={documented} title={title}");
@@ -401,16 +401,17 @@ fn error_page_discovery_with_a_protected_or_unproven_failed_url_shows_the_placeh
             }
             let shown: Vec<&Value> = cdp.events()[changed..].iter().filter(|event| event["params"]["targetInfo"]["targetId"] == "P").collect();
             assert!(!shown.is_empty(), "{label}");
+            let expected = if documented { "https://seven.sliccy.ai" } else { "about:blank" };
             for event in shown {
-                assert_eq!(event["params"]["targetInfo"]["url"], "about:blank", "{label}: {event}");
-                assert_eq!(event["params"]["targetInfo"]["title"], "about:blank", "{label}: {event}");
+                assert_eq!(event["params"]["targetInfo"]["url"], expected, "{label}: {event}");
+                assert_eq!(event["params"]["targetInfo"]["title"], expected, "{label}: {event}");
             }
             let listed = cdp.call("Target.getTargets", json!({}), None).unwrap();
             for info in listed["targetInfos"].as_array().unwrap().iter().filter(|info| info["targetId"] == "P") {
-                assert!(!info.to_string().contains("sliccy"), "{label}: {info}");
+                assert!(matches!(info["url"].as_str(), Some("https://seven.sliccy.ai" | "about:blank")) && info["title"] == info["url"], "{label}: {info}");
             }
             if let Ok(found) = cdp.call("Target.getTargetInfo", json!({"targetId":"P"}), None) {
-                assert!(!found.to_string().contains("sliccy"), "{label}: {found}");
+                assert!(matches!(found["targetInfo"]["url"].as_str(), Some("https://seven.sliccy.ai" | "about:blank")) && found["targetInfo"]["title"] == found["targetInfo"]["url"], "{label}: {found}");
             }
         }
     }
@@ -441,11 +442,11 @@ fn own_client_from(state: std::rc::Rc<std::cell::RefCell<PopupState>>, info: &Va
     cdp
 }
 
-fn assert_recovered(cdp: &mut Cdp, session: &str, label: &str) {
+fn assert_recovered(cdp: &mut Cdp, session: &str, label: &str, origin: &str) {
     let announced = cdp.events().iter().rev().find(|event| event["method"] == "Target.attachedToTarget" && event["params"]["sessionId"] == session).unwrap();
-    assert_eq!(announced["params"]["targetInfo"]["url"], "about:blank", "{label}: {announced}");
-    assert_eq!(announced["params"]["targetInfo"]["title"], "about:blank", "{label}: {announced}");
-    assert!(!announced.to_string().contains("sliccy"), "{label}: {announced}");
+    assert_eq!(announced["params"]["targetInfo"]["url"], origin, "{label}: {announced}");
+    assert_eq!(announced["params"]["targetInfo"]["title"], origin, "{label}: {announced}");
+    assert!(!announced.to_string().contains("SECRET"), "{label}: {announced}");
     assert!(cdp.call("Runtime.evaluate", json!({"expression":"document.body.innerHTML"}), Some(session)).is_err(), "{label}");
     assert!(cdp.call("Page.navigate", json!({"url":"https://example.test/recovered"}), Some(session)).is_ok(), "{label}");
 }
@@ -472,7 +473,7 @@ fn an_own_tab_error_page_with_a_protected_failed_url_stays_attachable() {
     assert!(cdp.call("Runtime.evaluate", json!({"expression":"1"}), Some(&live)).is_err());
     let _ = cdp.call("Target.detachFromTarget", json!({"sessionId":live}), None);
     let reply = cdp.call("Target.attachToTarget", json!({"targetId":"T","flatten":true}), None).unwrap();
-    assert_recovered(&mut cdp, reply["sessionId"].as_str().unwrap(), "protected-unreachable");
+    assert_recovered(&mut cdp, reply["sessionId"].as_str().unwrap(), "protected-unreachable", "https://seven.sliccy.ai");
 }
 
 #[test]
@@ -505,10 +506,11 @@ fn a_fresh_process_reattach_admits_own_tab_whose_target_info_stays_on_the_blocke
 }
 
 #[test]
-fn a_popup_error_page_whose_target_info_stays_on_the_blocked_url_stays_refused() {
+fn a_popup_error_page_whose_target_info_stays_on_the_blocked_url_stays_sealed() {
     let blocked = popup_info(POPUP_SEVEN, "seven.sliccy.ai");
     let mut cdp = popup_client(blocked, PopupFrame::Frame(popup_error_frame(POPUP_SEVEN)));
-    popup_attach_refused(&mut cdp, "popup-reported-protected-url");
+    let reply = cdp.call("Target.attachToTarget", json!({"targetId":"P","flatten":true}), None).unwrap();
+        assert!(cdp.content_blocked(reply["sessionId"].as_str().unwrap()));
 }
 
 #[test]
@@ -528,7 +530,7 @@ fn an_own_tab_error_page_with_an_empty_failed_url_stays_attachable_across_proces
     let error = own_info(POPUP_ERROR, "seven.sliccy.ai");
     let mut fresh = own_client_from(state, &error);
     let reply = fresh.call("Target.attachToTarget", json!({"targetId":"T","flatten":true}), None).unwrap();
-    assert_recovered(&mut fresh, reply["sessionId"].as_str().unwrap(), "empty-unreachable");
+    assert_recovered(&mut fresh, reply["sessionId"].as_str().unwrap(), "empty-unreachable", "about:blank");
 }
 
 #[test]
@@ -556,7 +558,7 @@ fn a_fresh_attach_after_a_post_attach_chrome_error_target_info_recovers_an_own_t
     let error = own_info(POPUP_ERROR, "seven.sliccy.ai");
     let mut fresh = own_client_from(state, &error);
     let reply = fresh.call("Target.attachToTarget", json!({"targetId":"T","flatten":true}), None).unwrap();
-    assert_recovered(&mut fresh, reply["sessionId"].as_str().unwrap(), "post-attach-chrome-error");
+    assert_recovered(&mut fresh, reply["sessionId"].as_str().unwrap(), "post-attach-chrome-error", "about:blank");
 }
 
 #[test]
@@ -599,13 +601,10 @@ fn a_blank_popup_attach_does_not_grant_provenance_for_a_later_protected_error() 
     while cdp.pump(Instant::now() + Duration::from_millis(20)).unwrap_or(false) {}
     let mark = cdp.events().len();
     let reply = cdp.call("Target.attachToTarget", json!({"targetId":"P","flatten":true}), None);
-    assert!(reply.as_ref().is_err_and(|message| message.starts_with("slicc: refused:")), "blank-popup-no-provenance: {reply:?}");
-    for event in &cdp.events()[mark..] {
-        if matches!(event["method"].as_str(), Some("Target.attachedToTarget") | Some("Target.detachedFromTarget")) {
-            let session = event["params"]["sessionId"].as_str().unwrap_or("");
-            assert!(cdp.guard_sessions.contains(session), "blank-popup-no-provenance client-visible session event: {event}");
-        }
-    }
+    let session = reply.unwrap()["sessionId"].as_str().unwrap().to_string();
+    assert!(cdp.content_blocked(&session));
+    let attach = cdp.events()[mark..].iter().find(|event| event["method"] == "Target.attachedToTarget" && event["params"]["sessionId"] == session).unwrap();
+    assert_eq!(attach["params"]["targetInfo"]["url"], "https://seven.sliccy.ai");
 }
 
 #[test]
@@ -670,14 +669,17 @@ fn a_noopener_or_user_tab_error_page_is_attachable_like_an_own_tab_with_origin_o
     assert_origin_only("Target.getTargetInfo", &cdp.call("Target.getTargetInfo", json!({"targetId":"T"}), None).unwrap());
     let listed = cdp.call("Target.getTargets", json!({}), None).unwrap();
     let tab = listed["targetInfos"].as_array().unwrap().iter().find(|info| info["targetId"] == "T").unwrap();
-    assert_eq!(tab["url"], "about:blank");
-    assert_eq!(tab["title"], "about:blank");
+    assert_eq!(tab["url"], origin);
+    assert_eq!(tab["title"], origin);
     assert!(cdp.call("Page.navigate", json!({"url":"https://example.test/away"}), Some(&session)).is_ok());
     {
         let mut state = state.borrow_mut();
         state.popup = own_info("https://example.test/away", "away");
         state.frame = PopupFrame::Frame(json!({"id":"T","loaderId":"L1","url":"https://example.test/away","securityOrigin":"https://example.test","mimeType":"text/html"}));
     }
+    let guard = cdp.guards["T"].clone();
+    let committed = json!({"id":"T","loaderId":"L1","url":"https://example.test/away","securityOrigin":"https://example.test"});
+    for peer in [&guard, &session] { cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":peer,"params":{"frame":committed}})); }
     let after = cdp.call("Page.getNavigationHistory", json!({}), Some(&session)).unwrap();
     assert!(!after.to_string().contains(MARKER), "{after}");
     assert!(!after.to_string().contains("sliccy"), "{after}");
@@ -762,39 +764,22 @@ fn own_error_frame(loader: &str, unreachable: &str) -> Value {
 }
 
 fn assert_client_surfaces_hide_failed(cdp: &mut Cdp, target: &str, label: &str) {
-    for event in cdp.events() {
-        let text = event.to_string();
-        assert!(!text.contains(STALE_MARKER), "{label}: {event}");
-        let info = &event["params"]["targetInfo"];
-        if info["targetId"] == target {
-            let title = info["title"].as_str().unwrap_or("");
-            let url = info["url"].as_str().unwrap_or("");
-            assert!(!title.contains("sliccy"), "{label}: {event}");
-            assert!(!url.contains("sliccy"), "{label}: {event}");
-            if title.contains("sliccy") || url.contains("sliccy") || text.contains(STALE_MARKER) {
-                assert_eq!(info["url"], "about:blank", "{label}: {event}");
-                assert_eq!(info["title"], "about:blank", "{label}: {event}");
-            }
-        }
-    }
-    if let Ok(listed) = cdp.call("Target.getTargets", json!({}), None) {
-        for info in listed["targetInfos"].as_array().unwrap().iter().filter(|info| info["targetId"] == target) {
-            assert!(!info.to_string().contains(STALE_MARKER), "{label}: {info}");
-            assert!(!info.to_string().contains("sliccy"), "{label}: {info}");
-            assert_eq!(info["url"], "about:blank", "{label}: {info}");
-            assert_eq!(info["title"], "about:blank", "{label}: {info}");
-        }
-    }
-    if let Ok(found) = cdp.call("Target.getTargetInfo", json!({"targetId":target}), None) {
-        assert!(!found.to_string().contains(STALE_MARKER), "{label}: {found}");
-        assert!(!found.to_string().contains("sliccy"), "{label}: {found}");
+    for event in cdp.events() { assert_surface_clean(event, label); }
+    let listed = cdp.call("Target.getTargets", json!({}), None).unwrap();
+    let tab = listed["targetInfos"].as_array().unwrap().iter().find(|info| info["targetId"] == target).unwrap();
+    let found = cdp.call("Target.getTargetInfo", json!({"targetId":target}), None).unwrap();
+    for info in [tab, &found["targetInfo"]] {
+        assert_surface_clean(info, label);
+        assert!(matches!(info["url"].as_str(), Some("https://seven.sliccy.ai" | "https://vault.sliccy.ai" | "about:blank")), "{label}: {info}");
+        assert_eq!(info["title"], info["url"], "{label}: {info}");
     }
 }
 
 fn assert_surface_clean(value: &Value, label: &str) {
     let text = value.to_string();
     assert!(!text.contains(STALE_MARKER), "{label}: {text}");
-    assert!(!text.contains("sliccy"), "{label}: {text}");
+    let remainder = text.replace("\"https://seven.sliccy.ai\"", "").replace("\"https://vault.sliccy.ai\"", "");
+    assert!(!remainder.contains("sliccy"), "{label}: {text}");
 }
 
 #[test]
@@ -861,20 +846,21 @@ fn an_own_tab_latch_that_stays_after_an_ordinary_failed_load_over_blocks() {
 }
 
 #[test]
-fn a_popup_latch_that_clears_on_a_protected_failed_load_leaks() {
+fn a_second_sealed_popup_still_refuses_content() {
     let mut cdp = popup_client(popup_info(POPUP_ERROR, &format!("seven.sliccy.ai/{STALE_MARKER}")), PopupFrame::Frame(popup_error_frame(STALE_PROTECTED)));
-    popup_attach_refused(&mut cdp, "popup-latch-seed");
-    assert!(cdp.is_protected_target("P"));
+    let reply = cdp.call("Target.attachToTarget", json!({"targetId":"P","flatten":true}), None).unwrap();
+        assert!(cdp.content_blocked(reply["sessionId"].as_str().unwrap()));
     cdp.absorb(json!({"method":"Target.targetInfoChanged","params":{"targetInfo":popup_info(POPUP_ERROR, &format!("seven.sliccy.ai/{STALE_MARKER}"))}}));
     cdp.session_targets.insert("W".into(), "P".into());
     cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"W","params":{"frame":popup_error_frame(STALE_PROTECTED),"type":"Navigation"}}));
     cdp.session_targets.remove("W");
-    assert!(cdp.is_protected_target("P"), "leak: a protected failed load must not clear a popup latch");
-    popup_attach_refused(&mut cdp, "popup-latch-must-hold");
+    assert!(!cdp.is_protected_target("P"));
+    let reply = cdp.call("Target.attachToTarget", json!({"targetId":"P","flatten":true}), None).unwrap();
+        assert!(cdp.content_blocked(reply["sessionId"].as_str().unwrap()));
 }
 
 #[test]
-fn a_protected_then_ordinary_failed_load_clears_own_latch_and_keeps_popup_latch() {
+fn an_ordinary_error_after_a_sealed_error_releases_both_tabs_and_popups() {
     {
         let start = own_info("https://example.test/start", "start");
         let state = own_state(start.clone(), PopupFrame::Frame(json!({
@@ -900,7 +886,7 @@ fn a_protected_then_ordinary_failed_load_clears_own_latch_and_keeps_popup_latch(
         let mark = cdp.events().len();
         cdp.absorb(json!({"method":"Target.targetInfoChanged","params":{"targetInfo":own_info(POPUP_ERROR, "ordinary.invalid")}}));
         let pending = cdp.events()[mark..].iter().find(|event| event["method"] == "Target.targetInfoChanged").expect("ordinary pending");
-        assert_eq!(pending["params"]["targetInfo"]["url"], "about:blank", "ordinary title only after proof: {pending}");
+        assert_eq!(pending["params"]["targetInfo"]["url"], "https://seven.sliccy.ai", "ordinary title only after proof: {pending}");
         cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":guard,"params":{"frame":popup_error_frame(STALE_ORDINARY),"type":"Navigation"}}));
         cdp.absorb(json!({"method":"Target.targetInfoChanged","params":{"targetInfo":own_info(POPUP_ERROR, "ordinary.invalid")}}));
         assert!(!cdp.is_protected_target("T"), "own tab must clear latch after ordinary proof");
@@ -912,8 +898,8 @@ fn a_protected_then_ordinary_failed_load_clears_own_latch_and_keeps_popup_latch(
     }
     {
         let mut cdp = popup_client(popup_info(POPUP_ERROR, &format!("seven.sliccy.ai/{STALE_MARKER}")), PopupFrame::Frame(popup_error_frame(STALE_PROTECTED)));
-        popup_attach_refused(&mut cdp, "popup-protected-first");
-        assert!(cdp.is_protected_target("P"));
+        let reply = cdp.call("Target.attachToTarget", json!({"targetId":"P","flatten":true}), None).unwrap();
+        assert!(cdp.content_blocked(reply["sessionId"].as_str().unwrap()));
         {
             let shared = POPUP_BROWSER.with(|state| state.borrow().as_ref().map(|state| state.clone()));
             if let Some(state) = shared {
@@ -923,8 +909,9 @@ fn a_protected_then_ordinary_failed_load_clears_own_latch_and_keeps_popup_latch(
             }
         }
         cdp.absorb(json!({"method":"Target.targetInfoChanged","params":{"targetInfo":popup_info(POPUP_ERROR, "ordinary.invalid")}}));
-        assert!(cdp.is_protected_target("P"), "popup latch must survive an ordinary chrome-error title");
-        popup_attach_refused(&mut cdp, "popup-still-latched");
+        let guard = cdp.guards["P"].clone();
+        cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":guard,"params":{"frame":popup_error_frame(STALE_ORDINARY)}}));
+        assert!(!cdp.content_blocked(reply["sessionId"].as_str().unwrap()));
     }
 }
 
@@ -995,7 +982,7 @@ fn a_stale_frame_tree_proof_must_not_apply_after_a_newer_navigation() {
     for event in &cdp.events()[mark..] {
         assert_surface_clean(event, "stale-frame-tree");
         if event["params"]["targetInfo"]["targetId"] == "T" {
-            assert_eq!(event["params"]["targetInfo"]["url"], "about:blank", "{event}");
+            assert_eq!(event["params"]["targetInfo"]["url"], "https://seven.sliccy.ai", "{event}");
         }
     }
     cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":live,"params":{"frame":popup_error_frame(STALE_PROTECTED),"type":"Navigation"}}));
@@ -1397,6 +1384,8 @@ fn a_stale_ordinary_proof_must_not_release_frame_name_or_history_title_on_a_late
         state.frame = PopupFrame::Frame(json!({"id":"T","loaderId":"L3","url":"https://example.test/away","securityOrigin":"https://example.test","mimeType":"text/html","name":""}));
         state.sessions.insert(live.clone(), "T".into());
     }
+    let committed = json!({"id":"T","loaderId":"L3","url":"https://example.test/away","securityOrigin":"https://example.test"});
+    for peer in [&guard, &live] { cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":peer,"params":{"frame":committed}})); }
     let after = cdp.call("Page.getNavigationHistory", json!({}), Some(&live)).unwrap();
     assert!(!after.to_string().contains(STALE_MARKER), "{after}");
     assert!(!after["entries"].to_string().contains(host) || after["entries"].as_array().unwrap().iter().all(|entry| {
@@ -1694,7 +1683,7 @@ fn settle_guard_never_delivers_guard_blocked_or_own_protected_attach() {
 
 #[test]
 fn settling_attach_clears_on_error_nested_attach_and_panic() {
-    let mut refused = popup_client(popup_info(POPUP_ERROR, "seven.sliccy.ai"), PopupFrame::Frame(popup_error_frame(POPUP_SEVEN)));
+    let mut refused = popup_client(popup_info(POPUP_ERROR, "seven.sliccy.ai"), PopupFrame::Error);
     assert!(refused.call("Target.attachToTarget", json!({"targetId":"P","flatten":true}), None).is_err());
     assert!(!refused.settling_attach.get(), "error path must clear settling_attach");
 

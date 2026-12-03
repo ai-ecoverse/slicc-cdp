@@ -5,6 +5,7 @@
     "includes": [
       "**",
       "!crates/playwright-cli/src/aria-snapshot.js",
+      "!packages/sliccy-browser/src/protected.js",
       "!test/integration/fixtures/snapshot/*.yml"
     ]
   },

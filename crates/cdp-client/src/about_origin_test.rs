@@ -112,19 +112,20 @@ fn the_about_rule_and_the_about_slash_slash_rewrite_read_the_same_default_frame_
 }
 
 #[test]
-fn the_target_classifier_reads_only_an_about_context_origin_on_an_inheriting_document() {
+fn the_target_classifier_uses_own_origin_and_ignores_opener() {
     use crate::protected::Opener;
     let guard = crate::protected::Protected::default();
     let judged = |url: &str, opener: Opener, origin: Option<&str>| guard.target_with_document(url, false, opener, None, None, false, origin);
     for origin in ["ABOUT://", "about://x", "about:blank", "About:Srcdoc", "about:"] {
-        assert!(judged("about:blank", Opener::None, Some(origin)), "{origin}");
-        assert!(judged("", Opener::Unprotected, Some(origin)), "{origin}");
+        assert!(!judged("about:blank", Opener::None, Some(origin)), "{origin}");
+        assert!(!judged("", Opener::Unprotected, Some(origin)), "{origin}");
         assert!(!judged("https://example.test/", Opener::None, Some(origin)), "{origin}");
     }
     for origin in [None, Some("://"), Some("about://"), Some("https://example.test"), Some("xabout:blank"), Some("https://about.example")] {
         assert!(!judged("about:blank", Opener::None, origin), "{origin:?}");
         assert!(!judged("about:blank", Opener::Unprotected, origin), "{origin:?}");
-        assert!(judged("about:blank", Opener::Protected, origin), "{origin:?}");
-        assert!(judged("about:blank", Opener::Unknown, origin), "{origin:?}");
+        assert!(!judged("about:blank", Opener::Protected, origin), "{origin:?}");
+        assert!(!judged("about:blank", Opener::Unknown, origin), "{origin:?}");
     }
+    assert!(judged("about:blank", Opener::None, Some("https://seven.sliccy.ai")));
 }

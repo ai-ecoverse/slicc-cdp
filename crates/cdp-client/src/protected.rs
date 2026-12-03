@@ -1,4 +1,4 @@
-use slicc_browsers::engine::{Engine, TargetFacts};
+use slicc_browsers::engine::{DocumentClass, Engine, ReadFrameFacts, TargetFacts};
 use slicc_browsers::{Catalog, ProtectedOrigins, ProtectedZone, CATALOG};
 use std::collections::HashSet;
 use std::fmt;
@@ -19,6 +19,7 @@ pub struct Protected {
     rules: Arc<ProtectedOrigins>,
     extra: Vec<String>,
     extra_hosts: Vec<String>,
+    configuration_error: Option<String>,
 }
 
 impl fmt::Debug for Protected {
@@ -68,13 +69,12 @@ impl Protected {
         let parsed: Vec<_> = origins.iter().filter_map(|text| parse(text)).collect();
         let extra: Vec<_> = parsed.iter().filter_map(origin_of).collect();
         let extra_hosts = parsed.iter().map(host_of).collect();
-        let engine = engine
-            .filter(|_| rules.unparseable == "protected" && extra.len() == origins.len())
-            .map(|e| {
-                let origins = origins.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-                Arc::new(e.with_extra_origins(&origins))
-            });
-        Self { engine, rules, extra, extra_hosts }
+        let engine = engine.filter(|_| rules.unparseable == "protected").ok_or_else(|| INVALID_RULES.to_string()).and_then(|engine| {
+            let origins = origins.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            engine.try_with_extra_origins(&origins).map(Arc::new).map_err(|err| format!("slicc: refused: {err}"))
+        });
+        let configuration_error = engine.as_ref().err().cloned();
+        Self { engine: engine.ok(), rules, extra, extra_hosts, configuration_error }
     }
 
     fn guards(&self, classify: impl FnOnce(&Engine) -> bool) -> bool {
@@ -95,7 +95,18 @@ impl Protected {
     }
 
     pub fn refusal(&self) -> &str {
-        if self.engine.is_none() { INVALID_RULES } else { &self.rules.refusal }
+        self.configuration_error.as_deref().unwrap_or(&self.rules.refusal)
+    }
+
+    pub fn configuration_error(&self) -> Option<&str> {
+        self.configuration_error.as_deref()
+    }
+
+    pub(crate) fn event_projection(&self, facts: &slicc_browsers::engine::DispatchFacts) -> Option<serde_json::Value> {
+        match self.engine.as_ref()?.event(facts).ok()? {
+            slicc_browsers::engine::Event::Rewrite { params } => Some(params),
+            _ => None,
+        }
     }
 
     pub fn refusal_for_url(&self, text: &str) -> &str {
@@ -165,11 +176,33 @@ impl Protected {
     }
 
     pub fn extension_shown_refusal(&self) -> &str {
-        if self.engine.is_none() { INVALID_RULES } else { &self.rules.extension_frames.shown_refusal }
+        self.configuration_error.as_deref().unwrap_or(&self.rules.extension_frames.shown_refusal)
     }
 
     pub fn extension_present_refusal(&self) -> &str {
-        if self.engine.is_none() { INVALID_RULES } else { &self.rules.extension_frames.present_refusal }
+        self.configuration_error.as_deref().unwrap_or(&self.rules.extension_frames.present_refusal)
+    }
+
+    pub(crate) fn document_class(&self, facts: &ReadFrameFacts) -> DocumentClass {
+        self.engine.as_ref().map(|engine| engine.frame_document_class(facts)).unwrap_or_else(|| {
+            let mut class = DocumentClass::default();
+            class.class.protected = true;
+            class
+        })
+    }
+
+    pub(crate) fn redaction_origin(&self, url: &str) -> String {
+        self.engine.as_ref().and_then(|e| e.url_class(url).origin).unwrap_or_else(|| "about:blank".into())
+    }
+
+    pub(crate) fn sealed_allowed(&self, method: &str) -> bool {
+        self.engine.is_some() && self.rules.sealed_allowed.iter().flatten().any(|allowed| method == allowed)
+    }
+
+    pub(crate) fn sealed_event(&self, method: &str) -> bool {
+        self.engine.is_none() || self.rules.sealed_events.iter().flatten().any(|rule| {
+            rule == method || rule.strip_suffix('*').is_some_and(|prefix| method.starts_with(prefix))
+        })
     }
 
     pub fn target_type(&self, kind: &str) -> bool {
@@ -177,8 +210,7 @@ impl Protected {
     }
 
     pub fn error_page_url(&self, document_url: &str) -> bool {
-        self.engine.is_some() && self.rules.error_page.target == "previous"
-            && !self.rules.error_page.url.is_empty()
+        self.engine.is_some() && !self.rules.error_page.url.is_empty()
             && document_url == self.rules.error_page.url
     }
 
@@ -221,7 +253,7 @@ impl Protected {
         };
         self.guards(|e| e.target(&TargetFacts {
             url: text.into(), kind: None, previous, navigating,
-            document_url: document_url.filter(|_| self.rules.error_page.target == "previous").map(str::to_owned),
+            document_url: document_url.map(str::to_owned),
             unreachable_url: unreachable_url.map(str::to_owned), opener: opener.map(str::to_owned),
             context_origin: context_origin.map(str::to_owned),
         }))
@@ -581,9 +613,7 @@ pub(crate) fn blanket_rules() -> ProtectedOrigins {
 #[allow(deprecated)]
 mod tests {
     use super::{Opener, Protected};
-    use slicc_browsers::protected::{
-        vectors, OPENER_PROTECTED, OPENER_UNKNOWN, OPENER_UNPROTECTED,
-    };
+    use slicc_browsers::protected::vectors;
 
     fn guard() -> Protected {
         let vectors = vectors();
@@ -662,7 +692,9 @@ mod tests {
         assert!(guard.target_type("custom_ui"));
         assert!(!guard.target_type("browser_ui"));
         rules.about_scheme.clear();
-        assert!(!Protected::with_rules(rules, &[]).url("about:settings"));
+        let invalid = Protected::with_rules(rules, &[]);
+        assert!(invalid.url("about:settings"));
+        assert_eq!(invalid.refusal(), super::INVALID_RULES);
     }
 
     #[test]
@@ -676,20 +708,14 @@ mod tests {
     #[test]
     fn every_target_vector_matches_slicc_browsers() {
         let guard = guard();
-        for vector in vectors().targets {
-            let opener = match vector.opener.as_deref() {
-                None => Opener::None,
-                Some(OPENER_PROTECTED) => Opener::Protected,
-                Some(OPENER_UNPROTECTED) => Opener::Unprotected,
-                Some(OPENER_UNKNOWN) => Opener::Unknown,
-                Some(other) => panic!("unknown opener {other}"),
-            };
-            assert_eq!(
-                guard.target_type(vector.kind.as_deref().unwrap_or(""))
-                    || guard.target_with_document(&vector.url, vector.previous, opener, vector.document_url.as_deref(), vector.unreachable_url.as_deref(), vector.navigating, vector.context_origin.as_deref()),
-                vector.protected,
-                "{vector:?}"
-            );
+        let rows = vectors();
+        for vector in rows.targets.into_iter().chain(rows.frames) {
+            let facts = serde_json::from_value(serde_json::to_value(&vector).unwrap()).unwrap();
+            let class = guard.document_class(&facts);
+            assert_eq!(class.protected, vector.protected, "{vector:?}");
+            assert_eq!(class.sealed, vector.sealed.unwrap_or(false), "{vector:?}");
+            if let Some(role) = &vector.role { assert_eq!(serde_json::to_value(class.role).unwrap(), role.as_str(), "{vector:?}"); }
+            if vector.origin.is_some() { assert_eq!(class.origin, vector.origin, "{vector:?}"); }
         }
     }
 
@@ -780,13 +806,14 @@ mod tests {
         assert!(listed_guard.kept_target("about:blank", Some("https://kept.example.test")));
         assert!(!cleared.kept_target("about:blank", Some("https://kept.example.test")));
         let invalid = listed(&["http://kept.example.test", "https://kept.example.test:8443", "wss://kept.example.test", "not an origin", "", "https://"]);
+        assert_eq!(invalid.refusal(), super::INVALID_RULES);
         for url in ["https://kept.example.test/", "http://kept.example.test/", "https://kept.example.test:8443/", "wss://kept.example.test/"] {
-            assert!(!invalid.kept_origin(url), "{url}");
+            assert!(invalid.kept_origin(url), "{url}");
         }
         for origin in ["https://kept.example.test", "http://kept.example.test", "https://kept.example.test:8443", "not an origin", ""] {
-            assert!(!invalid.kept_target("about:blank", Some(origin)), "{origin}");
+            assert!(invalid.kept_target("about:blank", Some(origin)), "{origin}");
         }
-        let written = listed(&["HTTPS://Kept.Example.TEST./", "https://vault.sliccy.ai:443", "https://main--seven.sliccy.ai"]);
+        let written = listed(&["https://kept.example.test", "https://vault.sliccy.ai", "https://main--seven.sliccy.ai"]);
         assert!(written.kept_origin("https://kept.example.test/"));
         assert!(written.kept_origin("https://vault.sliccy.ai/x"));
         assert!(written.kept_origin("https://main--seven.sliccy.ai/"));

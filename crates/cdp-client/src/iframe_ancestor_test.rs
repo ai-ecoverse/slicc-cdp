@@ -2344,14 +2344,14 @@ fn a_fresh_client_never_shows_the_title_of_a_blank_popup_opened_by_a_protected_p
 }
 
 #[test]
-fn a_blank_popup_of_a_protected_page_is_ordinary_when_the_origin_probe_cannot_answer() {
+fn a_blank_popup_of_a_protected_page_is_sealed_when_the_origin_probe_cannot_answer() {
     let opener = json!({"targetId":"OPENER","type":"page","url":"https://seven.sliccy.ai/os/","title":"opener","browserContextId":"CTX"});
     let popup = json!({"targetId":"POPUP","type":"page","url":"about:blank","title":"POPUPTITLE","openerId":"OPENER","browserContextId":"CTX"});
     let (mut cdp, browser, sent) = logging_browser(vec![opener, popup]);
     browser.borrow_mut().trees.insert("POPUP".into(), json!({}));
     let listed = cdp.call("Target.getTargets", json!({}), None).unwrap().to_string();
     assert!(sent.borrow().iter().any(|call| call["method"] == "Page.getFrameTree" && call["sessionId"].as_str().is_some_and(|session| session.ends_with("-POPUP"))), "the popup's own origin is probed");
-    assert!(listed.contains("POPUPTITLE"), "an unanswered probe leaves the popup ordinary: {listed}");
+    assert!(listed.contains("POPUP") && !listed.contains("POPUPTITLE"), "an unanswered probe leaves the popup listed with neutral metadata: {listed}");
     assert!(!cdp.target_protected("POPUP", false).unwrap());
     let attach = cdp.call("Target.attachToTarget", json!({"targetId":"POPUP","flatten":true}), None);
     assert!(attach.is_ok() || attach.as_ref().is_err_and(|error| error == crate::cdp::UNVERIFIED), "{attach:?}");
@@ -2372,7 +2372,7 @@ fn a_blank_popup_probe_binds_its_proven_root_to_the_target_and_retries_after_a_f
         let (mut cdp, browser, _) = logging_browser(vec![popup.clone()]);
         browser.borrow_mut().trees.insert("POPUP".into(), json!({}));
         let first = cdp.call("Target.getTargets", json!({}), None).unwrap().to_string();
-        assert!(first.contains("PRIVATE_ROOT_TITLE_1020"), "{opener_url} an unreadable popup is ordinary: {first}");
+        assert!(!first.contains("PRIVATE_ROOT_TITLE_1020"), "{opener_url} an unreadable popup is sealed: {first}");
         browser.borrow_mut().trees.insert("POPUP".into(), json!({"frameTree":{"frame":{"id":"POPUP","url":"about:blank","securityOrigin":origin,"loaderId":"LP"}}}));
         let before = cdp.events().len();
         cdp.absorb(json!({"method":"Target.targetInfoChanged","params":{"targetInfo":popup.clone()}}));
@@ -2611,7 +2611,7 @@ fn round2_creation_destroyed_in_its_own_probe_is_not_announced() {
 }
 
 #[test]
-fn round2_attachment_uses_metadata_current_at_its_probe_reply() {
+fn round2_attachment_keeps_current_inventory_but_not_its_title_after_a_failed_probe() {
     let mut cdp = pending(|call| {
         if call["method"] == "Target.attachToTarget" {
             return vec![round2_notice("Target.targetInfoChanged", &json!({"type":"page","targetId":"X","url":"https://ordinary.test/new","title":"current"})),
@@ -2621,7 +2621,12 @@ fn round2_attachment_uses_metadata_current_at_its_probe_reply() {
     });
     cdp.absorb(round2_notice("Target.attachedToTarget", &json!({"type":"page","targetId":"X","url":"about:blank","title":"stale"})));
     assert_eq!(cdp.events().len(), 2);
-    for event in cdp.events() { assert_eq!(event["params"]["targetInfo"]["title"], "current"); }
+    assert_eq!(cdp.targets["X"]["title"], "current");
+    for event in cdp.events() { assert_eq!(event["params"]["targetInfo"]["title"], "about:blank"); }
+    cdp.session_targets.insert("LIVE".into(), "X".into());
+    cdp.absorb(json!({"sessionId":"LIVE","method":"Page.frameNavigated","params":{"frame":{"id":"X","loaderId":"L2","url":"https://ordinary.test/new","securityOrigin":"https://ordinary.test"}}}));
+    assert!(!cdp.content_blocked("LIVE"));
+    assert_eq!(cdp.redact(&cdp.targets["X"].clone())["title"], "current");
 }
 
 #[test]

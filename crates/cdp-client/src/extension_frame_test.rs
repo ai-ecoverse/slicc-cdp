@@ -138,10 +138,11 @@ fn invalid_engine_keeps_extension_exemptions_from_opening_the_page() {
     assert!(listed["targetInfos"].as_array().unwrap().iter().any(|t| t["targetId"] == "T"));
     cdp.protect_origins(&["not an origin"]);
     browser.borrow_mut().calls.clear();
-    assert_eq!(cdp.extension_gate("DOM.getDocument", "T").unwrap_err(), "slicc: refused: invalid protection rules");
+    assert_eq!(cdp.extension_gate("DOM.getDocument", "T").unwrap_err(), "slicc: refused: invalid extraOrigins[0]");
     assert!(cdp.call("DOM.getDocument", json!({}), Some(&session)).unwrap_err().starts_with("slicc: refused:"));
     assert!(!browser.borrow().calls.iter().any(|c| c["method"] == "DOM.getDocument"));
-    assert_eq!(cdp.call("Target.getTargets", json!({}), None).unwrap()["targetInfos"], json!([]));
+    assert_eq!(cdp.call("Target.getTargets", json!({}), None).unwrap_err(), "slicc: refused: invalid extraOrigins[0]\n");
+    assert!(browser.borrow().calls.is_empty());
 }
 
 #[test]

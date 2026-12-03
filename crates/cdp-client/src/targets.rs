@@ -38,6 +38,7 @@ pub(super) struct Targets {
     changed: BTreeSet<String>,
     lifetimes: BTreeMap<String, u64>,
     next_lifetime: u64,
+    revisions: BTreeMap<String, u64>,
     verdicts: RefCell<BTreeMap<String, (String, Verdicts)>>,
 }
 
@@ -56,12 +57,16 @@ impl Targets {
             self.next_lifetime += 1;
             self.lifetimes.insert(key.clone(), self.next_lifetime);
         }
+        if self.infos.get(&key).is_none_or(|old| ["url", "title", "type", "parentFrameId", "openerId", "openerFrameId", "browserContextId"].iter().any(|k| old.get(k) != info.get(k))) {
+            *self.revisions.entry(key.clone()).or_default() += 1;
+        }
         self.changed.insert(key.clone());
         self.infos.insert(key, info)
     }
 
     pub(super) fn remove(&mut self, key: &str) -> Option<Value> {
         self.lifetimes.remove(key);
+        self.revisions.remove(key);
         self.verdicts.get_mut().remove(key);
         let previous = self.infos.remove(key);
         if previous.is_some() {
@@ -69,6 +74,8 @@ impl Targets {
         }
         previous
     }
+
+    pub(super) fn revision(&self, key: &str) -> u64 { self.revisions.get(key).copied().unwrap_or(0) }
 
     pub(super) fn lifetime(&self, key: &str) -> Option<u64> {
         self.lifetimes.get(key).copied()

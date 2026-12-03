@@ -104,6 +104,7 @@ fn web(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, command: &st
     let key = invocation.positionals.first().map(String::as_str).unwrap_or("");
     let value = invocation.positionals.get(1).map(String::as_str).unwrap_or("");
     let page = cookies::target(cdp, invocation, state)?;
+    cdp.require_content_target(&page.target_id)?;
     let expected = web_origin(cdp.guard(), &page.url).ok_or_else(|| refusal(cdp.guard(), &page.url))?;
     let session = cdp::attach(cdp, &page.target_id)?;
     let request = json!({ "kind": kind, "op": op, "key": key, "value": value, "expected": expected });

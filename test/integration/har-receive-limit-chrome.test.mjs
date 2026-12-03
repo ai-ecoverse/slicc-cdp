@@ -5,6 +5,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { launchBrowser, rawSocket } from './browser.mjs';
 import { chromeTest as test } from './chrome-policy.mjs';
+import {
+  counts,
+  forcedEvidenceLine,
+  forcedInjection,
+  holderEvents,
+  holderTimeline,
+} from './har-receive-evidence.mjs';
 import { harCommand, harHolder } from './har-support.mjs';
 import { receiveProxy } from './receive-proxy.mjs';
 import './watchdog.mjs';
@@ -135,12 +142,6 @@ async function observePage(work) {
   }
 }
 
-function counts(list) {
-  const out = {};
-  for (const item of list) out[item] = (out[item] ?? 0) + 1;
-  return out;
-}
-
 function line(report) {
   return [
     'HAR-RECEIVE-CHROME',
@@ -166,59 +167,10 @@ function line(report) {
     `checkpointEntries=${report.checkpointEntries}`,
     `archiveEntries=${report.archiveEntries}`,
     `stoppedEntries=${report.stoppedEntries}`,
+    `injectionTrigger=${report.injectionTrigger}`,
     `bytesFromHolderAfterInjection=${report.after}`,
     `settleMs=${report.settleMs}`,
   ].join(' ');
-}
-
-function holderTimeline(connections, started, stopRequestedAt, holderEndedAt) {
-  const byTime = (a, b) => a.at - b.at;
-  const stamp = ({ sessionId, at }) => ({ s: sessionId?.slice(-6) ?? null, at: at - started });
-  const answered = (entry) => entry.reply !== null && entry.reply <= holderEndedAt;
-  const unanswered = connections
-    .flatMap((peer) =>
-      peer.timeline
-        .filter((entry) => entry.at <= holderEndedAt && !answered(entry))
-        .map((entry) => ({
-          method: entry.method,
-          ageMs: holderEndedAt - entry.at,
-          ...stamp(entry),
-          c: peer.index,
-        }))
-    )
-    .sort(byTime);
-  const recent = connections
-    .flatMap((peer) => peer.timeline)
-    .filter((entry) => entry.at >= started - 5000 && entry.at <= holderEndedAt)
-    .sort(byTime);
-  const kept = recent.length > 400 ? [...recent.slice(0, 200), ...recent.slice(-200)] : recent;
-  const withheld = connections
-    .flatMap((peer) => peer.withheldLog)
-    .filter((event) => typeof event.method === 'string' && event.at >= stopRequestedAt)
-    .sort(byTime);
-  return {
-    stopRequestedAt: stopRequestedAt - started,
-    holderEndedAt: holderEndedAt - started,
-    entries: kept.map((entry) => ({
-      m: entry.method,
-      ...stamp(entry),
-      reply: answered(entry) ? entry.reply - started : null,
-      err: answered(entry) && entry.err,
-    })),
-    ...(kept.length < recent.length && {
-      truncated: { kept: kept.length, dropped: recent.length - kept.length },
-    }),
-    unansweredCount: unanswered.length,
-    unanswered,
-    withheldAfterStop: {
-      counts: counts(withheld.map((event) => event.method)),
-      first: withheld.slice(0, 20).map((event) => ({
-        m: event.method,
-        ...stamp(event),
-        ...(event.targetId !== undefined && { t: event.targetId.slice(-6) }),
-      })),
-    },
-  };
 }
 
 async function scenario(mode) {
@@ -226,6 +178,7 @@ async function scenario(mode) {
   const fixture = await servers();
   const { hits, origin, protectedUrl } = fixture;
   const report = { mode, chrome: 'unknown', sessions: [], deadSessions: [], pauses: {} };
+  const evidence = { marks: {}, pauses: {}, sessions: {}, holder: [] };
   let browser;
   let observer;
   let proxy;
@@ -253,6 +206,7 @@ async function scenario(mode) {
     proxy = await receiveProxy(browser.wsUrl);
     const file = path.join(home, `${mode}.har`);
     held = harHolder(proxy.url, ['har-start', '--tab', target, file], home, { killMs: 240000 });
+    evidence.holder = holderEvents(held.child.stdout);
     const holderEndTime = mode === 'forced' ? null : held.ended.then(() => Date.now());
     await within('holder ready', 30000, held.event('ready'));
     await within('holder paused', 30000, held.event('paused'));
@@ -280,6 +234,7 @@ async function scenario(mode) {
     );
     assert.ok(recording, 'the holder armed worker auto-attach on its session');
     assert.ok(guard, 'the guard enabled Document interception on its private session');
+    Object.assign(evidence.sessions, { recording, guard });
     proxy.withhold(
       (message) =>
         message.method === 'Fetch.requestPaused' &&
@@ -305,6 +260,7 @@ async function scenario(mode) {
           message.params?.request?.url === `${origin}/held`
       )
     );
+    evidence.pauses.response = response;
     let terminalResponse;
     const heldRequest = (params) => params.requestId === response.params.networkId;
     for (const method of ['Network.loadingFinished', 'Network.loadingFailed']) {
@@ -321,13 +277,17 @@ async function scenario(mode) {
           message.params?.targetInfo?.type === 'worker'
       )
     );
+    evidence.pauses.worker = worker;
+    evidence.sessions.worker = worker.params.sessionId;
     const protectedDocumentPause = (message) =>
       message.method === 'Fetch.requestPaused' &&
       message.params?.resourceType === 'Document' &&
       message.params?.responseStatusCode === undefined &&
       String(message.params?.request?.url).startsWith('http://seven.sliccy.ai:');
+    evidence.marks.withholdAll = Date.now();
     if (mode === 'graceful-visible') proxy.withhold(protectedDocumentPause);
     else proxy.withhold((message) => typeof message.method === 'string');
+    evidence.marks.protectedNavigation = Date.now();
     await observer.send(
       'Runtime.evaluate',
       {
@@ -341,6 +301,7 @@ async function scenario(mode) {
       30000,
       proxy.withheldMatching(protectedDocumentPause)
     );
+    evidence.pauses.document = document;
     report.pauses = {
       responseOnRecording: response.sessionId === recording,
       responseStatus: response.params.responseStatusCode,
@@ -370,11 +331,9 @@ async function scenario(mode) {
     let stopRequestedAt;
     const started = Date.now();
     if (mode === 'forced') {
-      await within(
-        'the injection',
-        30000,
-        proxy.injectOn((message) => message.method === 'Page.getFrameTree')
-      );
+      evidence.marks.rule = Date.now();
+      const injected = await within('the injection', 30000, forcedInjection(proxy));
+      report.injectionTrigger = injected.outstanding ? 'outstanding' : 'sent';
     } else {
       stopRequestedAt = Date.now();
       const stop = await harCommand(browser.wsUrl, ['har-stop'], home);
@@ -455,6 +414,7 @@ async function scenario(mode) {
     console.log(line(report));
     return report;
   } catch (error) {
+    const failedAt = Date.now();
     console.log(line(report));
     const output = held?.output();
     error.message = [
@@ -462,6 +422,9 @@ async function scenario(mode) {
       `report: ${JSON.stringify({ ...report, archive: undefined, checkpoint: undefined })}`,
       `holder stdout:\n${output?.stdout ?? ''}`,
       `holder stderr:\n${output?.stderr ?? ''}`,
+      ...(mode === 'forced' && proxy
+        ? [forcedEvidenceLine({ ...evidence, connections: proxy.connections, failedAt })]
+        : []),
     ].join('\n');
     throw error;
   } finally {

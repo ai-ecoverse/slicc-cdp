@@ -71,17 +71,34 @@ test('the nested extension detail diagnostic distinguishes refusals from backend
   }
 });
 
-for (const remote of [false, true]) {
-  test(`C8.iframe-error: settled ordinary parent of a failed ${remote ? 'remote' : 'inline'} child`, async (t) => {
+for (const renderer of ['inline', 'remote', 'swapped', 'swap during read']) {
+  const remote = renderer !== 'inline';
+  const name =
+    renderer === 'swap during read'
+      ? 'a child swap during the origin read invalidates the reply'
+      : `settled ordinary parent of a failed ${renderer} child`;
+  test(`C8.iframe-error: ${name}`, async (t) => {
     const ordinary = 'https://ordinary.test';
-    const failed = 'https://missing.test/doc';
+    const failed = 'http://nonexistent.invalid/';
     const childFrames = [];
     const root = { nodeId: 1, nodeType: 9, nodeName: '#document' };
     let framed;
+    let socket;
+    let swap;
     const fake = await fakeCdp({
       childFrames,
+      attachEvents: renderer === 'swapped' || renderer === 'swap during read',
       answers: { 'DOM.getDocument': { root } },
       intercept(message, send) {
+        socket = send;
+        if (
+          message.method === 'Page.getFrameTree' &&
+          fake.calls.at(-1)?.target === 'CHILD' &&
+          swap
+        ) {
+          swap();
+          swap = undefined;
+        }
         if (
           message.method !== 'Runtime.evaluate' ||
           message.params.expression !== 'Boolean(document.body)'
@@ -116,7 +133,7 @@ for (const remote of [false, true]) {
           event('Network.loadingFailed', {
             requestId: 'R',
             type: 'Document',
-            errorText: 'net::ERR_CONNECTION_REFUSED',
+            errorText: 'net::ERR_NAME_NOT_RESOLVED',
           });
           if (remote)
             fake.targets.push({
@@ -127,7 +144,27 @@ for (const remote of [false, true]) {
               tree: { frame },
             });
           else childFrames.push({ frame });
-          if (remote) event('Page.frameDetached', { frameId: 'CHILD', reason: 'swap' });
+          if (renderer === 'swapped' || renderer === 'swap during read') {
+            const targetInfo = {
+              targetId: 'CHILD',
+              type: 'iframe',
+              parentId: 'P',
+              parentFrameId: 'P',
+              browserContextId: 'CTX',
+              attached: false,
+            };
+            socket({
+              method: 'Target.targetCreated',
+              params: { targetInfo: { ...targetInfo, url: '' } },
+            });
+            socket({
+              method: 'Target.targetInfoChanged',
+              params: { targetInfo: { ...targetInfo, url: failed } },
+            });
+          }
+          const detach = () => event('Page.frameDetached', { frameId: 'CHILD', reason: 'swap' });
+          if (renderer === 'swap during read') swap = detach;
+          else if (remote) detach();
           else event('Page.frameNavigated', { frame });
         };
       },
@@ -156,14 +193,20 @@ for (const remote of [false, true]) {
         client.events.some((e) => e.method === 'Network.loadingFailed' && e.sessionId === sessionId)
       );
       assert.ok((await attach()).sessionId);
+      if (renderer === 'swap during read') {
+        await assert.rejects(send('DOM.getDocument', { depth: 1 }, sessionId), /slicc: refused:/);
+        assert.equal(swap, undefined);
+        assert.ok(!fake.calls.some((call) => call.method === 'DOM.getDocument'));
+        return;
+      }
+      const reply = await send('DOM.getDocument', { depth: 1 }, sessionId);
+      assert.deepEqual(reply, { root });
       const read = await send(
         'Runtime.evaluate',
         { expression: 'Boolean(document.body)', returnByValue: true },
         sessionId
       );
       assert.equal(read.result.value, true);
-      const reply = await send('DOM.getDocument', { depth: 1 }, sessionId);
-      assert.deepEqual(reply, { root });
       await send('Page.navigate', { url: `${ordinary}/doc` }, sessionId);
     } finally {
       await client.close();

@@ -269,6 +269,19 @@ struct Pending {
     worker: bool,
 }
 
+#[derive(PartialEq, Eq)]
+struct VerifiedPage {
+    frame: String,
+    loader: String,
+}
+
+#[derive(Default)]
+enum PeriodicCheck {
+    #[default]
+    Inactive,
+    Pending(Option<VerifiedPage>),
+}
+
 struct Holder {
     files: Files,
     id: String,
@@ -278,7 +291,8 @@ struct Holder {
     main_frame: String,
     seen: usize,
     paused: bool,
-    generation: u64,
+    navigations: u64,
+    periodic: PeriodicCheck,
     entries: Vec<Value>,
     walls: Vec<Option<u64>>,
     pending: BTreeMap<String, Pending>,
@@ -373,28 +387,52 @@ impl Holder {
         captured.and(saved).and(stored).and(emitted)
     }
 
-    fn verify(&mut self, cdp: &mut Cdp) -> Option<String> {
+    fn check_page(&mut self, cdp: &mut Cdp) -> Option<VerifiedPage> {
         let session = self.session.as_deref()?;
         if cdp.content_blocked(session) || cdp.is_protected_target(&self.target) { return None }
         let tree = cdp.call("Page.getFrameTree", json!({}), Some(session)).ok()?;
         let frame = tree.pointer("/frameTree/frame")?;
-        self.main_frame = text(frame, "id").to_string();
+        let id = text(frame, "id").to_string();
         let known = ordinary(cdp.guard(), text(frame, "url")) && ordinary(cdp.guard(), text(frame, "securityOrigin"))
-            && !text(frame, "id").is_empty() && !text(frame, "loaderId").is_empty() && text(frame, "unreachableUrl").is_empty();
-        if known { self.generation += 1; }
-        known.then(|| text(frame, "loaderId").to_string())
+            && !id.is_empty() && !text(frame, "loaderId").is_empty() && text(frame, "unreachableUrl").is_empty();
+        if !known { self.main_frame = id; return None }
+        Some(VerifiedPage { frame: id, loader: text(frame, "loaderId").to_string() })
+    }
+
+    fn accept_page(&mut self, page: VerifiedPage) -> String {
+        self.main_frame = page.frame;
+        page.loader
+    }
+
+    fn verify(&mut self, cdp: &mut Cdp) -> Option<String> {
+        let page = self.check_page(cdp);
+        if matches!(&self.periodic, PeriodicCheck::Pending(candidate) if *candidate != page) {
+            self.periodic = PeriodicCheck::Inactive;
+        }
+        page.map(|page| self.accept_page(page))
     }
 
     fn recheck(&mut self, cdp: &mut Cdp) -> Result<bool, String> {
         for _ in 0..RECHECKS {
-            let started = self.generation;
-            if let Some(loader) = self.verify(cdp) {
+            let started = self.navigations;
+            let before = cdp.events().len();
+            let mut page = self.check_page(cdp);
+            if page.is_none() || cdp.events().len() != before {
+                self.periodic = PeriodicCheck::Pending(page);
+                let closed = self.absorb(cdp);
+                let pending = std::mem::take(&mut self.periodic);
+                if closed? { return Ok(true) }
+                if self.navigations != started { continue }
+                let PeriodicCheck::Pending(candidate) = pending else { continue };
+                page = candidate;
+            }
+            if let Some(page) = page {
+                let loader = self.accept_page(page);
                 self.set_paused(cdp, false)?;
                 self.release(cdp, &loader, false)?;
                 return Ok(false);
             }
-            if self.absorb(cdp)? { return Ok(true) }
-            if self.generation == started { break }
+            break;
         }
         let protected = self.session.as_deref().is_some_and(|session| cdp.content_blocked(session))
             || cdp.is_protected_target(&self.target);
@@ -509,7 +547,7 @@ impl Holder {
             let id = text(params, "requestId");
             match text(&event, "method") {
                 "Page.frameNavigated" if !worker && params["frame"].get("parentId").is_none() => {
-                    self.generation += 1;
+                    self.navigations += 1;
                     self.checkpoint_event(cdp)?;
                     if let Some(loader) = self.verify(cdp) {
                         self.set_paused(cdp, false)?;
@@ -997,7 +1035,7 @@ mod tests {
         let mut cdp = crate::document_client::client(Box::new(Browser(Rc::clone(&state))), "S");
         let mut holder = Holder {
             files: Files { record: PathBuf::new(), stop: PathBuf::new() }, id: "rec-1".into(), target: "fixture-page".into(), session: Some("S".into()),
-            path: PathBuf::new(), main_frame: "F".into(), seen: cdp.events().len(), paused: false, generation: 0, entries: Vec::new(), walls: Vec::new(),
+            path: PathBuf::new(), main_frame: "F".into(), seen: cdp.events().len(), paused: false, navigations: 0, periodic: PeriodicCheck::Inactive, entries: Vec::new(), walls: Vec::new(),
             pending: BTreeMap::new(), failed: BTreeMap::new(), held: Vec::new(), denied: BTreeSet::new(), persisted: 0, announced: false, embed, withheld: false, minimal: false, credentials: false, filter: FilterSet::default(),
         };
         let url = "https://example.test/form";
@@ -1313,7 +1351,7 @@ mod tests {
     fn holding(root: &Path, cdp: &Cdp, embed: bool) -> Holder {
         Holder {
             files: Files { record: root.join("record.har.json"), stop: root.join("record.har.stop") }, id: "rec-1".into(), target: "fixture-page".into(), session: Some("S".into()),
-            path: root.join("traffic.har"), main_frame: "F".into(), seen: cdp.events().len(), paused: false, generation: 0, entries: Vec::new(), walls: Vec::new(),
+            path: root.join("traffic.har"), main_frame: "F".into(), seen: cdp.events().len(), paused: false, navigations: 0, periodic: PeriodicCheck::Inactive, entries: Vec::new(), walls: Vec::new(),
             pending: BTreeMap::new(), failed: BTreeMap::new(), held: Vec::new(), denied: BTreeSet::new(), persisted: 0, announced: false, embed, withheld: false, minimal: false, credentials: false, filter: FilterSet::default(),
         }
     }

@@ -53,6 +53,35 @@ impl Cdp {
         }
     }
 
+    pub fn eval_attach_attempt(&mut self, install: impl FnOnce(&mut Self) -> Result<Value, String>) -> (Result<Value, String>, bool) {
+        let before = self.last_evaluation;
+        let result = install(self);
+        (result, self.last_evaluation != before)
+    }
+
+    fn eval_attach_committed_root(&self, session: &str, loader: &str) -> Option<&str> {
+        let target = self.session_target(session)?;
+        let doc = self.documents.get(&target)?;
+        (!doc.navigating && !doc.previous && !doc.probed && doc.loader_id == loader && !self.content_blocked(session)).then_some(doc.frame_id.as_str())
+    }
+
+    pub fn eval_attach_recovered_root(&mut self, session: &str, loader: &str) -> bool {
+        if self.eval_attach_committed_root(session, loader).is_none() { return false }
+        let Ok((_, state)) = self.page_scope_state(Some(session), false, true, None) else { return false };
+        self.eval_attach_committed_root(session, loader).and_then(|id| state.frames.get(id)).is_some_and(|f| f[0] == loader && f[4].is_empty())
+            && !state.frames.keys().any(|id| self.sealed_children.contains_key(id))
+    }
+
+    pub fn eval_attach_replay_contexts(&mut self, session: &str, loader: &str) -> Result<Option<usize>, String> {
+        let Some(root) = self.eval_attach_committed_root(session, loader) else { return Ok(None) };
+        if self.sealed_event_session(session) && (!self.frame_verified(root)
+            || !self.eval_attach_recovered_root(session, loader)) { return Ok(None) }
+        self.call("Runtime.disable", json!({}), Some(session))?;
+        let from = self.events().len();
+        self.call("Runtime.enable", json!({}), Some(session))?;
+        Ok(Some(from))
+    }
+
     pub fn eval_attach_document(&mut self, session: &str, frame: &str) -> Result<Value, String> {
         let epoch = self.frame_epoch;
         let tree = self.call("Page.getFrameTree", json!({}), Some(session))?;

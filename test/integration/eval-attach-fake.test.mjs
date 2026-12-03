@@ -924,6 +924,160 @@ const until = async (check, ms = 30000) => {
   }
 };
 
+async function recoveryHolder(t, tab, options, world) {
+  const home = await mkdtemp(path.join(tmpdir(), 'slicc-holder-budget-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const backend = await evalBackend(options);
+  t.after(() => backend.close());
+  backend.targets.push(tab);
+  await writeFile(path.join(home, 'shim.js'), 'send("installed");');
+  const held = holder(
+    backend.url,
+    ['eval-attach', 'shim.js', '--tab', 'TAB', '--world', world],
+    home
+  );
+  t.after(() => held.child.kill('SIGKILL'));
+  return { backend, held };
+}
+
+test('eval-attach recovery: missing defaults stop replaying and a later context still installs', async (t) => {
+  const tab = { targetId: 'TAB', url: 'https://example.test/', loaderId: 'L' };
+  let wire;
+  let missing = true;
+  const { backend, held } = await recoveryHolder(
+    t,
+    tab,
+    {
+      intercept(message, send) {
+        wire = send;
+        if (!missing || message.method !== 'Runtime.enable') return false;
+        send({ id: message.id, sessionId: message.sessionId, result: {} });
+        return true;
+      },
+    },
+    'main'
+  );
+  const disables = () => backend.calls.filter((c) => c.method === 'Runtime.disable');
+  const fourth = await until(() => disables()[3]);
+  await until(
+    () =>
+      backend.calls
+        .slice(backend.calls.indexOf(fourth))
+        .filter((c) => c.method === 'Page.getFrameTree' && c.sessionId === fourth.sessionId)
+        .length >= 6
+  );
+  assert.equal(disables().length, 4);
+  missing = false;
+  wire({
+    sessionId: fourth.sessionId,
+    method: 'Runtime.executionContextCreated',
+    params: {
+      context: {
+        id: 1,
+        uniqueId: 'default:TAB:L',
+        origin: 'https://example.test',
+        name: '',
+        auxData: { frameId: 'TAB', isDefault: true },
+      },
+    },
+  });
+  await held.event('document-ready', (e) => e.loaderId === 'L');
+  held.child.stdin.end();
+  assert.equal((await held.ended).code, 0);
+  assert.deepEqual(
+    backend.calls.filter(installs).map((c) => c.params.uniqueContextId),
+    ['default:TAB:L']
+  );
+});
+
+for (const faults of [
+  ['create-world-failed'],
+  ['context-not-absorbed'],
+  ['tree-read-failed'],
+  ['pre-dispatch'],
+  ['create-world-failed', 'context-not-absorbed', 'tree-read-failed', 'pre-dispatch'],
+  ['pre-dispatch', 'pre-dispatch', 'pre-dispatch', 'pre-dispatch'],
+  ['dispatched'],
+]) {
+  test(`eval-attach recovery: ${faults.join(' then ')}`, async (t) => {
+    const tab = { targetId: 'TAB', url: 'https://example.test/top', loaderId: 'L' };
+    let calls;
+    let attempts = 0;
+    let laterAttempts = 0;
+    let guard;
+    let admitting = false;
+    const { backend, held } = await recoveryHolder(
+      t,
+      tab,
+      {
+        intercept(message, send) {
+          const world = message.method === 'Page.createIsolatedWorld';
+          if (tab.loaderId === 'LATER' && world && ++laterAttempts === 1)
+            return moveFrames({ sessionId: guard }, send);
+          if (tab.loaderId !== 'NEXT') return false;
+          if (world) attempts++;
+          if (message.method === 'Slicc.action') admitting = message.params.phase === 'start';
+          const fault = faults[attempts - 1];
+          const reply = (result) => send({ id: message.id, sessionId: message.sessionId, result });
+          if (world && fault === 'context-not-absorbed') reply({ executionContextId: 999 });
+          else if (admitting && fault === 'pre-dispatch' && message.method === 'Target.getTargets')
+            reply({ targetInfos: [] });
+          else if (
+            (world && fault === 'create-world-failed') ||
+            (fault === 'tree-read-failed' && holderTreeRead('TAB', 1)(message, calls))
+          )
+            return moveFrames({ sessionId: guard }, send);
+          else if (fault === 'dispatched' && installs(message)) {
+            send({
+              id: message.id,
+              sessionId: message.sessionId,
+              error: { code: -32000, message: 'slicc: refused: fixture' },
+            });
+          } else return false;
+          return true;
+        },
+      },
+      'isolated'
+    );
+    calls = backend.calls;
+    await held.event('document-ready', (e) => e.loaderId === 'L');
+    const client = worldCalls(calls)[0].sessionId;
+    guard = calls.find(
+      (c) => c.method === 'Page.enable' && c.target === 'TAB' && c.sessionId !== client
+    )?.sessionId;
+    assert.ok(guard);
+    const start = calls.length;
+    backend.navigate(tab, 'https://example.test/next', 'NEXT');
+    const terminal = faults.length === 4 || faults.includes('dispatched');
+    if (terminal) {
+      await held.event('refused', (e) => e.reason === 'installation');
+      const count = calls.length;
+      await until(
+        () => calls.slice(count).filter((c) => c.method === 'Page.getFrameTree').length >= 6
+      );
+    } else await held.event('document-ready', (e) => e.loaderId === 'NEXT');
+    assert.equal(attempts, terminal ? faults.length : faults.length + 1);
+    assert.deepEqual(
+      calls
+        .slice(start)
+        .filter(installs)
+        .map((c) => c.params.uniqueContextId),
+      terminal && !faults.includes('dispatched') ? [] : ['world:TAB:NEXT']
+    );
+    assert.equal(
+      held.events().filter((e) => e.event === 'document-ready' && e.loaderId === 'NEXT').length,
+      terminal ? 0 : 1
+    );
+    if (faults.length === 4) {
+      backend.navigate(tab, 'https://example.test/later', 'LATER');
+      await held.event('document-ready', (e) => e.loaderId === 'LATER');
+      assert.equal(laterAttempts, 2);
+    }
+    held.child.stdin.end();
+    assert.equal((await held.ended).code, 0);
+  });
+}
+
 for (const [runtime, start] of Object.entries(runtimes)) {
   for (const [name, row] of Object.entries(retryRows)) {
     test(`eval-attach fake isolated ${runtime}: ${name}`, async () => {

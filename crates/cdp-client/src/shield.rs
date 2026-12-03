@@ -658,6 +658,8 @@ const SCT_ORIGINS: &[&str] = &["Embedded in certificate", "TLS extension", "OCSP
 #[derive(Clone, Copy)]
 enum LoadedScope {
     Any,
+    StyleSheetAdded,
+    StyleSheetHeader,
     SecurityDetails,
     Timestamps,
     Timestamp,
@@ -665,6 +667,11 @@ enum LoadedScope {
 
 pub fn loaded_urls_protected(guard: &Protected, value: &Value) -> bool {
     loaded_urls_in(guard, value, LoadedScope::Any)
+}
+
+pub fn event_urls_protected(guard: &Protected, method: &str, params: &Value) -> bool {
+    let scope = if method == "CSS.styleSheetAdded" { LoadedScope::StyleSheetAdded } else { LoadedScope::Any };
+    loaded_urls_in(guard, params, scope)
 }
 
 fn loaded_urls_in(guard: &Protected, value: &Value, scope: LoadedScope) -> bool {
@@ -677,6 +684,12 @@ fn loaded_urls_in(guard: &Protected, value: &Value, scope: LoadedScope) -> bool 
             if FREE_FORM.contains(&key.as_str()) {
                 return false;
             }
+            if matches!(scope, LoadedScope::StyleSheetHeader) {
+                if key == "origin" { return !matches!(item.as_str(), Some("regular" | "user-agent" | "injected" | "inspector")) }
+                if matches!(key.as_str(), "sourceURL" | "sourceMapURL") {
+                    return item.as_str().is_none_or(|url| !url.is_empty() && (guard.url(url) || guard.url(&web_socket_as_http(url))));
+                }
+            }
             if matches!(scope, LoadedScope::Timestamp) && key == "origin" && item.as_str().is_some_and(|text| SCT_ORIGINS.contains(&text)) {
                 return false;
             }
@@ -686,6 +699,7 @@ fn loaded_urls_in(guard: &Protected, value: &Value, scope: LoadedScope) -> bool 
                 }
             }
             let next = match (scope, key.as_str()) {
+                (LoadedScope::StyleSheetAdded, "header") => LoadedScope::StyleSheetHeader,
                 (_, "securityDetails") => LoadedScope::SecurityDetails,
                 (LoadedScope::SecurityDetails, "signedCertificateTimestampList") => LoadedScope::Timestamps,
                 _ => LoadedScope::Any,
@@ -1583,7 +1597,6 @@ mod tests {
         }
         let observer = raw.session(target);
         let deadline = Instant::now() + Duration::from_secs(15);
-        let mut last_ready = None;
         loop {
             let _ = cdp.pump(Instant::now() + Duration::from_millis(100));
             let tree = raw.call("Page.getFrameTree", json!({}), Some(&observer));
@@ -1596,15 +1609,14 @@ mod tests {
                     && frame.get("parentId").is_none()
             }) && info.as_ref().ok().and_then(|info| info.pointer("/targetInfo/url")).and_then(Value::as_str) == Some(failed_url);
             if qualifies {
-                let ready = cdp.call("Runtime.evaluate", json!({ "expression": "document.readyState", "returnByValue": true }), Some(session));
-                if ready.as_ref().ok().and_then(|out| out.pointer("/result/value")).and_then(Value::as_str) == Some("complete") {
+                if cdp.content_blocked(session) {
+                    refused(cdp.call("Runtime.evaluate", json!({ "expression": "document.readyState", "returnByValue": true }), Some(session)), "sealed error document");
                     assert!(!cdp.session_blocked(session));
                     assert!(!cdp.target_protected(target, false).unwrap());
                     break;
                 }
-                last_ready = Some(ready);
             }
-            assert!(Instant::now() < deadline, "allowed error page never settled: tree={tree:?} info={info:?} last_ready={last_ready:?} subject_blocked={} target_protected={} content_blocked={} guard_document={}", cdp.session_blocked(session), cdp.is_protected_target(target), cdp.content_blocked(session), cdp.document_evidence(target));
+            assert!(Instant::now() < deadline, "sealed error page never settled: tree={tree:?} info={info:?} subject_blocked={} target_protected={} content_blocked={} guard_document={}", cdp.session_blocked(session), cdp.is_protected_target(target), cdp.content_blocked(session), cdp.document_evidence(target));
         }
         raw.call("Target.detachFromTarget", json!({ "sessionId": observer }), None).unwrap();
     }

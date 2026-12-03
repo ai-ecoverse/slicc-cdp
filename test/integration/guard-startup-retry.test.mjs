@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { waitExit } from './browser.mjs';
-import { browserStartup } from './guard-fixture.mjs';
+import { browserArgs, browserStartup } from './guard-fixture.mjs';
 
 const timeout = () => new Error('debugging port 9300 did not answer /json/version (fetch failed)');
 
@@ -18,6 +18,40 @@ test('unconfirmed process exit rejects cleanup and prevents startup retry', asyn
   await assert.rejects(startup.start([]), /chromium cleanup timed out/);
   assert.equal(calls, 1);
   assert.deepEqual(startup.retries, []);
+});
+
+test('the protected-child fixture reserves an isolated loopback peer profile', async () => {
+  const startup = browserStartup(async (args) => args);
+  const check = async (options) => {
+    const args = await startup.start(browserArgs(options));
+    return {
+      args,
+      features: args
+        .find((arg) => arg.startsWith('--disable-features='))
+        .split('=')[1]
+        .split(','),
+    };
+  };
+  const child = await check({ sealedChild: true });
+  assert.ok(child.args.includes('--site-per-process'));
+  assert.ok(
+    child.args
+      .find((arg) => arg.startsWith('--host-resolver-rules='))
+      .includes('MAP vault.sliccy.ai 127.0.0.1')
+  );
+  for (const isolation of [false, true]) {
+    const other = await check({ siteIsolationOff: isolation });
+    assert.ok(!other.args.includes('--site-per-process'));
+    assert.equal(other.args.includes('--disable-site-isolation-trials'), isolation);
+    for (const feature of [
+      'LocalNetworkAccessChecks',
+      'LocalNetworkAccessRestrictions',
+      'PrivateNetworkAccessSendPreflights',
+    ]) {
+      assert.ok(child.features.includes(feature));
+      assert.ok(!other.features.includes(feature));
+    }
+  }
 });
 
 test('successful browser startup needs no retry', async () => {

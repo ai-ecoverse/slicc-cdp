@@ -601,7 +601,7 @@ fn cmd_snapshot(
     };
     report.tab(&target);
     report.begin(cdp);
-    let session = match browser::watch_attach(cdp, state, &target) {
+    let session = match browser::watch_content(cdp, state, &target) {
         Ok(session) => session,
         Err(message) => return Output::err(message),
     };
@@ -939,7 +939,7 @@ fn cmd_screenshot(
         }
     }
     report.begin(cdp);
-    let session = match browser::watch_attach(cdp, state, &target) {
+    let session = match browser::watch_content(cdp, state, &target) {
         Ok(session) => session,
         Err(message) => return Output::err(message),
     };
@@ -1052,7 +1052,7 @@ pub(crate) fn evaluate_source(
     let target = resolve_target(cdp, invocation, state, &pages, false)?;
     report.tab(&target);
     report.begin(cdp);
-    let session = browser::watch_attach(cdp, state, &target)?;
+    let session = browser::watch_content(cdp, state, &target)?;
     let result: Result<String, String> = (|| {
         let value = if invocation.flags.contains_key("attachment") {
             crate::eval_frames::evaluate(cdp, invocation, &target, &session, expression).or_else(|err| {
@@ -1489,9 +1489,17 @@ fn cmd_go_back(
         Ok(session) => session,
         Err(message) => return Output::err(message),
     };
-    let result = browser::evaluate(cdp, &session, "history.back()", false);
+    let recovery = cdp.content_blocked(&session);
+    let mut result = if recovery {
+        cdp.call("Page.getNavigationHistory", serde_json::json!({}), Some(&session)).and_then(|history| {
+            let index = history["currentIndex"].as_u64().and_then(|i| i.checked_sub(1)).and_then(|i| usize::try_from(i).ok());
+            let entry = index.and_then(|i| history["entries"][i]["id"].as_i64()).ok_or_else(|| "No previous history entry\n".to_string())?;
+            cdp.call("Page.navigateToHistoryEntry", serde_json::json!({"entryId":entry}), Some(&session)).map(|_| ())
+        })
+    } else { browser::evaluate(cdp, &session, "history.back()", false).map(|_| ()) };
     if result.is_ok() {
         let _ = cdp.wait_load(&session);
+        if recovery { result = browser::arm_network_when_ordinary(cdp, &session, state); }
     }
     let watched = browser::watch_detach(cdp, state, &target, &session);
     match result {
@@ -1563,7 +1571,10 @@ fn cmd_reload(
         Ok(session) => session,
         Err(message) => return Output::err(message),
     };
-    let result = cdp.call("Page.reload", serde_json::json!({}), Some(&session));
+    let recovery = cdp.content_blocked(&session);
+    let result = cdp.call("Page.reload", serde_json::json!({}), Some(&session)).and_then(|_| {
+        if recovery { browser::arm_network_when_ordinary(cdp, &session, state) } else { Ok(()) }
+    });
     let watched = browser::watch_detach(cdp, state, &target, &session);
     match result {
         Ok(_) => {
@@ -1846,7 +1857,7 @@ fn cmd_pdf(
     };
     report.tab(&target);
     report.begin(cdp);
-    let session = match browser::watch_attach(cdp, state, &target) {
+    let session = match browser::watch_content(cdp, state, &target) {
         Ok(session) => session,
         Err(message) => return Output::err(message),
     };

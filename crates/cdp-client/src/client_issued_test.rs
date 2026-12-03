@@ -235,7 +235,7 @@ fn an_armed_session_keeps_page_traffic_live_and_disable_releases_what_it_held() 
     cdp.absorb(pause("R2", "N2", "https://app.example/page", "Image"));
     let held = cdp.next_paused(Some("S"), Duration::ZERO).unwrap().unwrap();
     assert_eq!(held.request_id, "R2");
-    cdp.paused.push_back(held);
+    cdp.paused.push_back(cdp.stamp_pause(held));
     cdp.call("Fetch.disable", json!({}), Some("S")).unwrap();
     assert!(cdp.next_paused(Some("S"), Duration::ZERO).unwrap().is_none());
     cdp.absorb(pause("R3", "N3", "https://app.example/page", "Script"));
