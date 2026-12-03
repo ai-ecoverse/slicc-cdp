@@ -449,7 +449,8 @@ export async function runPartition(t, id) {
             return {};
           }
           const siteIsolationOff = vector.requires?.includes('siteIsolationOff') === true;
-          const sealedChild = vector.trigger.some((step) => step.sealedAttach === 'child');
+          const sealedChild =
+            vector.trigger?.some((step) => step.sealedAttach === 'child') === true;
           const key = `${slot}/${sealedChild ? 'sealed-child' : siteIsolationOff ? 'shared' : 'isolated'}`;
           if (!browsers.has(key))
             browsers.set(
@@ -491,8 +492,6 @@ export async function runPartition(t, id) {
             'C5.document',
             'C5.continue-request',
             'C8.iframe-error',
-            'C8.sealed-attach.burst',
-            'C8.protected-error-page',
             'C9.page-drivable',
           ].includes(vector.id)
             ? await guardDiagnostics(browser.wsUrl, { id: vector.id, target, variant, slot })
