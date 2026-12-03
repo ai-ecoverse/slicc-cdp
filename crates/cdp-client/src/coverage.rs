@@ -22,6 +22,7 @@ pub(super) struct Sources {
     ids: BTreeMap<(Kind, String), Record>,
     contexts: BTreeMap<i64, Option<String>>,
     sequence: u64,
+    pub(super) generation: u64,
 }
 
 struct Record {
@@ -106,7 +107,7 @@ impl Cdp {
         if method == "Runtime.executionContextCreated" {
             let c = &event["params"]["context"];
             if let Some(id) = c["id"].as_i64() {
-                let contexts = &mut self.subscriptions.entry(s.into()).or_default().sources.contexts;
+                let contexts = &mut self.coverage_sources.entry(s.into()).or_default().contexts;
                 let unique = c["uniqueId"].as_str().filter(|u| !u.is_empty());
                 if let Some(first) = contexts.get_mut(&id) {
                     if first.as_deref() != unique {
@@ -120,18 +121,15 @@ impl Cdp {
         }
         let Some(key) = source(method, &event["params"]) else { return };
         let replay_ok = key.0 != Kind::Script
-            || self.subscriptions.get(s).is_none_or(|sub| {
-                !sub.enabling
-                    || event["params"]["executionContextId"]
-                        .as_i64()
-                        .and_then(|id| sub.sources.contexts.get(&id))
-                        .is_some_and(Option::is_some)
-            });
+            || !self.subscriptions.get(s).is_some_and(|sub| sub.enabling)
+            || event["params"]["executionContextId"].as_i64()
+                .and_then(|id| self.coverage_sources.get(s)?.contexts.get(&id))
+                .is_some_and(Option::is_some);
         let owner =
             (replay_ok && method != "CSS.styleSheetRemoved" && self.subscription_page(s) && !self.hidden(event))
                 .then(|| self.coverage_owner(key.0, s, &event["params"]))
                 .flatten();
-        let sources = &mut self.subscriptions.entry(s.into()).or_default().sources;
+        let sources = self.coverage_sources.entry(s.into()).or_default();
         if let Some(prior) = sources.ids.get_mut(&key) {
             prior.ambiguous |= prior.owner != owner;
             prior.owner = owner;
@@ -155,7 +153,7 @@ impl Cdp {
 
     fn coverage_placed(&self, session: &str, key: &(Kind, String), state: &DocumentState) -> bool {
         let Some(owner) =
-            self.subscriptions.get(session).and_then(|s| s.sources.ids.get(key)).and_then(|r| r.owner.as_ref())
+            self.coverage_sources.get(session).and_then(|s| s.ids.get(key)).and_then(|r| r.owner.as_ref())
         else {
             return false;
         };
@@ -176,12 +174,12 @@ impl Cdp {
     ) -> bool {
         let Some(key) = source(method, params) else { return false };
         self.coverage_placed(session, &key, state)
-            && self.subscriptions[session].sources.ids[&key].owner == self.coverage_owner(key.0, session, params)
+            && self.coverage_sources[session].ids[&key].owner == self.coverage_owner(key.0, session, params)
     }
 
     pub(super) fn coverage_published(&mut self, session: &str, method: &str, params: &Value) {
         if let Some(key) = source(method, params) {
-            if let Some(sources) = self.subscriptions.get_mut(session).map(|sub| &mut sub.sources) {
+            if let Some(sources) = self.coverage_sources.get_mut(session) {
                 if let Some(r) = sources.ids.get_mut(&key) {
                     sources.sequence += 1;
                     r.published = Some(sources.sequence);
@@ -191,8 +189,8 @@ impl Cdp {
     }
 
     pub(super) fn clear_sheet_publications(&mut self, session: &str) {
-        if let Some(sub) = self.subscriptions.get_mut(session) {
-            for ((kind, _), r) in &mut sub.sources.ids {
+        if let Some(sources) = self.coverage_sources.get_mut(session) {
+            for ((kind, _), r) in &mut sources.ids {
                 if *kind == Kind::Sheet {
                     r.published = None;
                 }
@@ -201,14 +199,14 @@ impl Cdp {
     }
 
     pub(super) fn coverage_sequence(&self, session: &str) -> u64 {
-        self.subscriptions.get(session).map_or(0, |sub| sub.sources.sequence)
+        self.coverage_sources.get(session).map_or(0, |sources| sources.sequence)
     }
 
     fn coverage_readable(&self, s: &str, key: &(Kind, String), state: &DocumentState, through: u64) -> bool {
-        self.subscriptions.get(s).is_some_and(|sub| {
-            sub.sources.ids.get(key).is_some_and(|r| r.published.is_some_and(|at| at <= through) && !r.ambiguous)
-                && (key.0 != Kind::Script || sub.debugger && sub.has_script(&key.1))
-        }) && self.coverage_placed(s, key, state)
+        self.coverage_sources.get(s).and_then(|sources| sources.ids.get(key))
+            .is_some_and(|r| r.published.is_some_and(|at| at <= through) && !r.ambiguous)
+            && (key.0 != Kind::Script || self.subscriptions.get(s).is_some_and(|sub| sub.debugger && sub.has_script(&key.1)))
+            && self.coverage_placed(s, key, state)
     }
 
     pub(super) fn coverage_admit(
@@ -259,7 +257,7 @@ impl Cdp {
                 let key = (kind, id.to_string());
                 self.coverage_readable(s, &key, state, through)
                     && (kind == Kind::Sheet
-                        || self.subscriptions[s].sources.ids[&key]
+                        || self.coverage_sources[s].ids[&key]
                             .owner
                             .as_ref()
                             .is_some_and(|owner| row["url"].as_str() == Some(&owner.url)))

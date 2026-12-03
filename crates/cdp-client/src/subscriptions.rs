@@ -25,9 +25,7 @@ pub(super) struct Subscriptions {
     pub(super) enabling: bool,
     bindings: BTreeMap<String, BTreeSet<World>>,
     scripts: BTreeMap<String, String>,
-    pub(super) sources: coverage::Sources,
     paused: Option<ShownPause>,
-    generation: u64,
 }
 
 impl Subscriptions {
@@ -82,16 +80,28 @@ impl Cdp {
     }
 
     pub(super) fn queued_subscription_world(&self, event: &Value) -> Option<(u64, Option<String>)> {
-        if !subscriptions::event(event["method"].as_str()?) {
-            return None;
-        }
         let s = event["sessionId"].as_str()?;
-        Some((self.subscriptions.get(s)?.generation, self.subscription_context(s, &event["params"])))
+        let sub = self.subscriptions.get(s);
+        let subscribed = match event["method"].as_str()? {
+            "CSS.styleSheetAdded" => true,
+            "Runtime.bindingCalled" => event["params"]["name"].as_str()
+                .is_some_and(|name| sub.is_some_and(|sub| sub.bindings.contains_key(name))),
+            "Debugger.scriptParsed" | "Debugger.scriptFailedToParse" | "Debugger.paused" | "Debugger.resumed" => {
+                sub.is_some_and(|sub| sub.debugger)
+            }
+            _ => false,
+        };
+        subscribed.then(|| {
+            let generation = self.coverage_sources.get(s).map_or(0, |sources| sources.generation);
+            (generation, self.subscription_context(s, &event["params"]))
+        })
     }
 
     pub(super) fn retire_subscription_worlds(&mut self, session: &str) {
+        if let Some(sources) = self.coverage_sources.get_mut(session) {
+            sources.generation += 1;
+        }
         if let Some(sub) = self.subscriptions.get_mut(session) {
-            sub.generation += 1;
             sub.scripts.retain(|_, u| self.context_proofs.contains_key(&(session.into(), u.clone())));
         }
     }
@@ -174,6 +184,7 @@ impl Cdp {
         }
         if coverage::command(method) {
             self.coverage_admit(method, params, session, checks, self.coverage_sequence(session))?;
+            return Ok(None);
         }
         let world = if method == "Runtime.addBinding" && params.get("executionContextId").is_some() {
             let unique = self.subscription_context(session, params).ok_or_else(|| self.refusal())?;
@@ -190,17 +201,18 @@ impl Cdp {
         } else {
             World::All
         };
-        let sub = self.subscriptions.entry(session.into()).or_default();
         let added = match method {
             "Debugger.enable" => {
+                let sub = self.subscriptions.entry(session.into()).or_default();
                 sub.enabling = true;
                 !std::mem::replace(&mut sub.debugger, true)
             }
             "Debugger.resume" => {
-                sub.paused.as_mut().unwrap().resume = Resume::Sent;
+                self.subscriptions.get_mut(session).unwrap().paused.as_mut().unwrap().resume = Resume::Sent;
                 false
             }
             "Runtime.addBinding" => {
+                let sub = self.subscriptions.entry(session.into()).or_default();
                 sub.bindings.entry(params["name"].as_str().unwrap().into()).or_default().insert(world.clone())
             }
             _ => false,
@@ -239,9 +251,11 @@ impl Cdp {
             if method == "Runtime.addBinding" && !ok {
                 if let (Some(scopes), Some(world)) = (sub.bindings.get_mut(name), added) {
                     scopes.remove(&world);
+                    if scopes.is_empty() { sub.bindings.remove(name); }
                 }
             }
         }
+        if !sub.debugger && sub.bindings.is_empty() { self.subscriptions.remove(session); }
     }
 
     pub(super) fn release_stale_subscription_pauses(&mut self) {
@@ -289,8 +303,11 @@ impl Cdp {
 
     fn subscription_payload(&self, event: &Value, unique: Option<&str>, state: &DocumentState) -> bool {
         let session = event["sessionId"].as_str().unwrap_or("");
-        let Some(sub) = self.subscriptions.get(session) else { return false };
         let p = &event["params"];
+        if event["method"] == "CSS.styleSheetAdded" {
+            return self.coverage_event_placed(session, "CSS.styleSheetAdded", p, state);
+        }
+        let Some(sub) = self.subscriptions.get(session) else { return false };
         let context = unique.and_then(|u| self.subscription_world(session, u, state));
         let script =
             |id: &str| sub.scripts.get(id).is_some_and(|u| self.subscription_world(session, u, state).is_some());
@@ -304,7 +321,6 @@ impl Cdp {
                     })
                 })
             }),
-            Some("CSS.styleSheetAdded") => self.coverage_event_placed(session, "CSS.styleSheetAdded", p, state),
             Some("Debugger.scriptParsed" | "Debugger.scriptFailedToParse") => {
                 sub.debugger
                     && p["scriptId"].as_str().is_some_and(|s| !s.is_empty())
@@ -338,13 +354,13 @@ impl Cdp {
                 sub.scripts.remove(id);
             }
         }
-        if self.subscription_page(&s) && self.subscriptions.contains_key(&s) && !self.hidden(&value) {
+        let world = self.queued_subscription_world(&value);
+        if world.is_some() && self.subscription_page(&s) && !self.hidden(&value) {
             if self.checking_page_events {
                 self.queue_event(value, None, None);
                 return;
             }
             let document = self.event_document(&s);
-            let world = self.queued_subscription_world(&value);
             let unique = world.as_ref().and_then(|(_, u)| u.as_deref());
             self.checking_page_events = true;
             let proof = self.verify_page_scope_state(Some(&s));
@@ -360,7 +376,7 @@ impl Cdp {
                 self.publish_checked_event(value.clone(), Some(&mut published));
                 if published {
                     self.coverage_published(&s, &method, &value["params"]);
-                    let sub = self.subscriptions.get_mut(&s).unwrap();
+                    let Some(sub) = self.subscriptions.get_mut(&s) else { return };
                     if parsed {
                         sub.scripts.insert(id.unwrap(), unique.unwrap().into());
                     }

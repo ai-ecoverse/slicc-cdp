@@ -189,6 +189,11 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     },
     'coverage_test.rs': {
       sent: [
+        'DOM.enable',
+        'CSS.enable',
+        'Runtime.addBinding',
+        'Debugger.enable',
+        'Debugger.disable',
         'Profiler.startPreciseCoverage',
         'Profiler.takePreciseCoverage',
         'Profiler.getBestEffortCoverage',
@@ -199,7 +204,13 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'CSS.startRuleUsageTracking',
         'CSS.stopRuleUsageTracking',
       ],
-      events: ['CSS.styleSheetAdded', 'Profiler.preciseCoverageDeltaUpdate', 'Page.frameNavigated'],
+      events: [
+        'CSS.styleSheetAdded',
+        'Debugger.scriptParsed',
+        'Debugger.scriptFailedToParse',
+        'Profiler.preciseCoverageDeltaUpdate',
+        'Page.frameNavigated',
+      ],
     },
     'subscriptions_test.rs': {
       sent: [

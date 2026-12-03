@@ -84,6 +84,43 @@ fn coverage_sample(cdp: &mut Cdp, s: &str, expected: &str) {
 }
 
 #[test]
+fn coverage_observation_without_a_client_debugger_neither_probes_nor_publishes_parses() {
+    let (mut cdp, _, s, sent) = subscription_seed();
+    for setup in [None, Some("Runtime.addBinding"), Some("Profiler.startPreciseCoverage"), Some("Debugger.disable")] {
+        if let Some(method) = setup {
+            if method == "Debugger.disable" {
+                cdp.call("Debugger.enable", json!({}), Some(&s)).unwrap();
+            }
+            let params = if method == "Runtime.addBinding" { json!({"name":"subscriber"}) } else { json!({}) };
+            cdp.call(method, params, Some(&s)).unwrap();
+        }
+        sent.borrow_mut().clear();
+        let mark = cdp.events.len();
+        for i in 0..5 {
+            let mut event = subscription_script(&s, &i.to_string(), COVERAGE_URL);
+            if i == 4 { event["method"] = json!("Debugger.scriptFailedToParse"); }
+            cdp.absorb(event);
+        }
+        assert_eq!(cdp.events.len(), mark, "after {setup:?}");
+        assert!(sent.borrow().is_empty(), "after {setup:?}: {:?}", sent.borrow());
+    }
+}
+
+#[test]
+fn css_coverage_does_not_need_a_client_debugger_or_binding() {
+    let (mut cdp, _, s) = coverage_seed();
+    for method in ["DOM.enable", "CSS.enable", "CSS.startRuleUsageTracking"] {
+        cdp.call(method, json!({}), Some(&s)).unwrap();
+    }
+    assert!(cdp.events.contains(&coverage_sheet(&s, "replay", "T")));
+    let text = cdp.call("CSS.getStyleSheetText", json!({"styleSheetId":"replay"}), Some(&s)).unwrap();
+    assert_eq!(text["text"], "ordinary sheet");
+    let css = cdp.call("CSS.stopRuleUsageTracking", json!({}), Some(&s)).unwrap();
+    assert_eq!(css["ruleUsage"], json!([{"styleSheetId":"replay","startOffset":0,"endOffset":8,"used":true}]));
+    assert!(!cdp.subscriptions.contains_key(&s));
+}
+
+#[test]
 fn coverage_ordinary_stock_commands_read_only_published_sources_and_ranges() {
     let (mut cdp, _, s) = coverage_seed();
     coverage_setup(&mut cdp, &s);

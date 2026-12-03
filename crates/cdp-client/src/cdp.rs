@@ -341,6 +341,7 @@ pub struct Cdp {
     route_attested: bool,
     eval_early: eval_early::Early,
     subscriptions: BTreeMap<String, subscriptions::Subscriptions>,
+    coverage_sources: BTreeMap<String, coverage::Sources>,
     har: har_guard::Har,
     receive_budget: Option<crate::net::ReceiveBudget>,
     waiting_calls: BTreeSet<i64>,
@@ -596,6 +597,7 @@ impl Cdp {
             route_attested: false,
             eval_early: eval_early::Early::default(),
             subscriptions: BTreeMap::new(),
+            coverage_sources: BTreeMap::new(),
             har: har_guard::Har::default(),
             receive_budget: None,
             waiting_calls: BTreeSet::new(),
@@ -5137,7 +5139,7 @@ impl Cdp {
             } else if method == "Page.frameDetached" {
                 let id = params.get("frameId").and_then(Value::as_str).unwrap_or("").to_string();
                 if params.get("reason").and_then(Value::as_str) == Some("remove") { self.note_frame_removal(&target, &id); }
-                let peers: Vec<_> = self.subscriptions.keys().filter(|s| self.session_target(s).as_ref() == Some(&target)).cloned().collect();
+                let peers: Vec<_> = self.client_sessions.iter().filter(|s| self.session_target(s).as_ref() == Some(&target)).cloned().collect();
                 for peer in peers {
                     self.context_proofs.retain(|(owner, _), proof| owner != &peer || proof.frame != id);
                     self.retire_subscription_worlds(&peer);
@@ -6596,6 +6598,7 @@ impl Cdp {
         self.issued.forget(session);
         self.eval_early.arms.remove(session);
         self.subscriptions.remove(session);
+        self.coverage_sources.remove(session);
         self.har_forget(session);
     }
 
