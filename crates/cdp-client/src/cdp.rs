@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 #[path = "document_verification.rs"]
 mod document_verification;
-pub use document_verification::FramePlacement;
+pub use document_verification::{EvalAttachTree, FramePlacement};
 #[path = "eval_early.rs"]
 mod eval_early;
 #[path = "har_guard.rs"]

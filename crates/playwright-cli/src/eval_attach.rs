@@ -125,6 +125,13 @@ struct Holder<'a> {
     id: &'a str,
 }
 
+#[derive(Default)]
+struct Visit<'a> {
+    infos: &'a [Value],
+    locked: bool,
+    named: bool,
+}
+
 impl Holder<'_> {
     fn refuse(&mut self, target: &str, document: &str, reason: &str) -> Result<(), String> {
         if self.refused.get(target).is_some_and(|known| known == document) { return Ok(()) }
@@ -207,8 +214,16 @@ impl Holder<'_> {
 
     fn tick(&mut self, cdp: &mut Cdp, target: &str, tab: &mut Tab) -> Result<(), String> {
         absorb(cdp, tab);
-        let tree = match cdp.eval_attach_tree(&tab.session) {
-            Ok(tree) => tree,
+        let tree = match cdp.eval_attach_tree(&tab.session, self.same_origin || !self.origins.is_empty()) {
+            Ok(cdp::EvalAttachTree::Open(tree)) => tree,
+            Ok(cdp::EvalAttachTree::Locked { tree, infos, scope_url }) => {
+                tab.installed = None;
+                if !self.scope.matches(target, &scope_url) { return Ok(()) }
+                let mut visit = Visit { infos: &infos, locked: true, named: false };
+                self.visit(cdp, target, tab, &tree["frameTree"], &[], &mut visit)?;
+                return if visit.named { Ok(()) } else { self.refuse(target, "blocked", "guard") };
+            }
+            Err(message) if cdp::transport_error(&message) => return Err(message),
             Err(_) => { tab.installed = None; return self.refuse(target, "blocked", "guard") }
         };
         snapshot(cdp, tab);
@@ -231,24 +246,26 @@ impl Holder<'_> {
                 Err(message) if cdp::transport_error(&message) => return Err(message),
                 listed => listed.ok().and_then(|value| value["targetInfos"].as_array().cloned()),
             };
-            let Some(infos) = listed else { return self.visit(cdp, target, tab, &json!({"frame":frame}), &[], &[]) };
+            let Some(infos) = listed else { return self.visit(cdp, target, tab, &json!({"frame":frame}), &[], &mut Visit::default()) };
             infos
         } else { Vec::new() };
         prune_children(cdp, tab, &infos);
-        self.visit(cdp, target, tab, &tree["frameTree"], &[], &infos)
+        self.visit(cdp, target, tab, &tree["frameTree"], &[], &mut Visit { infos: &infos, ..Default::default() })
     }
 
-    fn visit(&mut self, cdp: &mut Cdp, target: &str, tab: &mut Tab, node: &Value, ancestors: &[crate::eval_frames::Document], infos: &[Value]) -> Result<(), String> {
+    fn visit(&mut self, cdp: &mut Cdp, target: &str, tab: &mut Tab, node: &Value, ancestors: &[crate::eval_frames::Document], visit: &mut Visit) -> Result<(), String> {
+        let infos = visit.infos;
         if ancestors.len() >= 64 { return Ok(()) }
         absorb(cdp, tab);
         let frame = &node["frame"];
         let mut chain = ancestors.to_vec();
         chain.push(crate::eval_frames::Document { target: tab.target.clone(), session: tab.session.clone(), frame: frame.clone() });
         let child = !ancestors.is_empty();
+        visit.named |= child;
         let origin = text(frame, "securityOrigin");
         let requested = !child || self.same_origin && origin == chain[0].text("securityOrigin") || self.origins.iter().any(|wanted| wanted == origin);
         let withheld_here = child && crate::eval_frames::positive_origin(cdp, &frame["securityOrigin"]);
-        let reason = if child && (withheld_here || cdp.document_locked(&tab.session) || crate::eval_frames::verify(cdp, &chain).is_err()) { Some("guard") }
+        let reason = if child && (visit.locked || withheld_here || cdp.document_locked(&tab.session) || crate::eval_frames::verify(cdp, &chain).is_err()) { Some("guard") }
             else if !requested { Some("origin-not-requested") }
             else if child && origin != chain[0].text("securityOrigin") && !self.cross_origin { Some(crate::eval_frames::UNAVAILABLE) }
             else { None };
@@ -262,12 +279,12 @@ impl Holder<'_> {
                 let placeholder = withheld.last().unwrap().frame.clone();
                 for node in node["childFrames"].as_array().cloned().unwrap_or_default() {
                     if !infos.iter().any(|info| info["type"] == "iframe" && info["targetId"] == node["frame"]["id"] && info["parentFrameId"] == frame["id"]) {
-                        self.visit(cdp, target, tab, &node, &withheld, infos)?;
+                        self.visit(cdp, target, tab, &node, &withheld, visit)?;
                     }
                 }
-                return self.remote(cdp, target, tab, &placeholder, &withheld, infos);
+                return self.remote(cdp, target, tab, &placeholder, &withheld, visit);
             }
-        } else {
+        } else if !visit.locked {
             self.document(cdp, target, tab, frame, &chain)?;
         }
         if !child && self.early && tab.finish_early {
@@ -278,17 +295,18 @@ impl Holder<'_> {
         let locals = node["childFrames"].as_array().cloned().unwrap_or_default();
         for node in &locals {
             if !infos.iter().any(|info| info["type"] == "iframe" && info["targetId"] == node["frame"]["id"] && info["parentFrameId"] == frame["id"]) {
-                self.visit(cdp, target, tab, node, &chain, infos)?;
+                self.visit(cdp, target, tab, node, &chain, visit)?;
             }
         }
-        self.remote(cdp, target, tab, frame, &chain, infos)
+        self.remote(cdp, target, tab, frame, &chain, visit)
     }
 
-    fn remote(&mut self, cdp: &mut Cdp, target: &str, tab: &mut Tab, frame: &Value, chain: &[crate::eval_frames::Document], infos: &[Value]) -> Result<(), String> {
-        let remote: Vec<_> = infos.iter().filter(|info| info["type"] == "iframe" && info["parentFrameId"] == frame["id"]).collect();
+    fn remote(&mut self, cdp: &mut Cdp, target: &str, tab: &mut Tab, frame: &Value, chain: &[crate::eval_frames::Document], visit: &mut Visit) -> Result<(), String> {
+        let remote: Vec<_> = visit.infos.iter().filter(|info| info["type"] == "iframe" && info["parentFrameId"] == frame["id"]).collect();
         for info in remote {
             let id = text(info, "targetId");
             if id.is_empty() || chain.iter().any(|document| document.text("id") == id) { continue }
+            visit.named = true;
             let origin = url::Url::parse(text(info, "url")).ok().map(|url| url.origin().ascii_serialization()).unwrap_or_default();
             let seed = json!({"id":id,"parentId":frame["id"],"securityOrigin":origin});
             if cdp.is_protected_target(id) || !browser::ordinary_frame_url(cdp.guard(), text(info, "url")) {
@@ -298,7 +316,7 @@ impl Holder<'_> {
                     withheld.push(crate::eval_frames::Document::withheld(id, &frame["id"]));
                     if crate::eval_frames::verify(cdp, &withheld).is_err() { continue }
                     let placeholder = withheld.last().unwrap().frame.clone();
-                    self.remote(cdp, target, tab, &placeholder, &withheld, infos)?;
+                    self.remote(cdp, target, tab, &placeholder, &withheld, visit)?;
                 }
                 continue;
             }
@@ -307,7 +325,7 @@ impl Holder<'_> {
                 self.refuse_document(target, &seed, chain, "blocked", if requested { crate::eval_frames::UNAVAILABLE } else { "origin-not-requested" })?;
                 continue;
             }
-            if tab.children.len() >= 256 && !tab.children.contains_key(id) { self.refuse_document(target, &seed, chain, "blocked", "guard")?; continue; }
+            if visit.locked || tab.children.len() >= 256 && !tab.children.contains_key(id) { self.refuse_document(target, &seed, chain, "blocked", "guard")?; continue; }
             let opened = if let Some(child) = tab.children.remove(id) { Ok(child) } else {
                 let seen = cdp.events().len();
                 cdp::attach(cdp, id).and_then(|session| {
@@ -321,7 +339,7 @@ impl Holder<'_> {
                     if let Ok(tree) = cdp.call("Page.getFrameTree", json!({}), Some(&child.session)) {
                         snapshot(cdp, &mut child);
                         if tree["frameTree"]["frame"]["id"] == id && tree["frameTree"]["frame"]["parentId"] == frame["id"] {
-                            self.visit(cdp, target, &mut child, &tree["frameTree"], chain, infos)?;
+                            self.visit(cdp, target, &mut child, &tree["frameTree"], chain, visit)?;
                         } else { self.refuse_document(target, &seed, chain, "blocked", "guard")?; }
                     } else { self.refuse_document(target, &seed, chain, "blocked", "guard")?; }
                     tab.children.insert(id.to_string(), child);
@@ -333,7 +351,6 @@ impl Holder<'_> {
     }
 
     fn refuse_document(&mut self, target: &str, frame: &Value, chain: &[crate::eval_frames::Document], document: &str, reason: &str) -> Result<(), String> {
-        if reason == "guard" { return self.refuse(target, "blocked", reason) }
         self.refuse_site(target, frame, chain, document, reason, None, None, None)
     }
 

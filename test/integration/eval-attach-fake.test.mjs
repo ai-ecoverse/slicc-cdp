@@ -44,7 +44,14 @@ for (const world of ['main', 'isolated']) {
         }
         if (mode === 'scriptless') {
           backend.navigate(tab, 'https://vault.sliccy.ai/private', 'PROTECTED');
-          await held.event('refused', (event) => event.reason === 'guard');
+          const { attachmentId } = await held.event('ready');
+          assert.deepEqual(await held.event('refused', (event) => event.reason === 'guard'), {
+            event: 'refused',
+            attachmentId,
+            tab: 'TAB',
+            frameId: 'TAB',
+            reason: 'guard',
+          });
           assert.doesNotMatch(JSON.stringify(held.events()), /vault|private|PROTECTED/);
         }
         held.child.stdin.end();
@@ -1216,7 +1223,14 @@ for (const world of ['main', 'isolated']) {
     const sealed = backend.calls.length;
     backend.navigate(tab, 'chrome-error://chromewebdata/', 'SEALED', { unreachableUrl: failed });
     announce();
-    await held.event('refused', (e) => e.reason === 'guard' && e.tab === 'TAB');
+    const { attachmentId } = await held.event('ready');
+    assert.deepEqual(await held.event('refused', (e) => e.reason === 'guard'), {
+      event: 'refused',
+      attachmentId,
+      tab: 'TAB',
+      frameId: 'TAB',
+      reason: 'guard',
+    });
     await until(() =>
       backend.calls
         .slice(sealed)
