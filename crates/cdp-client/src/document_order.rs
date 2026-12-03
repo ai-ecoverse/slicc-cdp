@@ -143,8 +143,8 @@ impl Cdp {
             let receipt = self.removed_frames.get(&(owner.clone(), id.clone()));
             if removed(owner, peer, id, doc) { doc.retirement = Some(ChildRetirement { root:root.clone(), removal:receipt.cloned() }); }
             !(private && doc.retirement.as_ref().is_some_and(|end| end.root == root && match &end.removal {
-                Some(proof) => receipt == Some(proof),
-                None => no_iframe_owner(id),
+                Some(proof @ FrameRemoval::IframeGone { .. }) => receipt == Some(proof),
+                proof => no_iframe_owner(id) && proof.as_ref().is_none_or(|proof| receipt == Some(proof)),
             }))
         });
     }

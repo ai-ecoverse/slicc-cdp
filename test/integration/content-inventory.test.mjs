@@ -167,6 +167,7 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Page.loadEventFired',
         'Target.targetCreated',
         'Target.targetDestroyed',
+        'Target.targetInfoChanged',
       ],
     },
     'batch_test.rs': { sent: ['DOM.describeNode'], events: ['Page.frameNavigated'] },
