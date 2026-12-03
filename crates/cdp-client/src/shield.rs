@@ -1583,7 +1583,7 @@ mod tests {
         }
         let observer = raw.session(target);
         let deadline = Instant::now() + Duration::from_secs(15);
-        let mut last_ready = None;
+
         loop {
             let _ = cdp.pump(Instant::now() + Duration::from_millis(100));
             let tree = raw.call("Page.getFrameTree", json!({}), Some(&observer));
@@ -1596,15 +1596,14 @@ mod tests {
                     && frame.get("parentId").is_none()
             }) && info.as_ref().ok().and_then(|info| info.pointer("/targetInfo/url")).and_then(Value::as_str) == Some(failed_url);
             if qualifies {
-                let ready = cdp.call("Runtime.evaluate", json!({ "expression": "document.readyState", "returnByValue": true }), Some(session));
-                if ready.as_ref().ok().and_then(|out| out.pointer("/result/value")).and_then(Value::as_str) == Some("complete") {
+                if cdp.content_blocked(session) {
+                    refused(cdp.call("Runtime.evaluate", json!({ "expression": "document.readyState", "returnByValue": true }), Some(session)), "sealed error document");
                     assert!(!cdp.session_blocked(session));
                     assert!(!cdp.target_protected(target, false).unwrap());
                     break;
                 }
-                last_ready = Some(ready);
             }
-            assert!(Instant::now() < deadline, "allowed error page never settled: tree={tree:?} info={info:?} last_ready={last_ready:?} subject_blocked={} target_protected={} content_blocked={} guard_document={}", cdp.session_blocked(session), cdp.is_protected_target(target), cdp.content_blocked(session), cdp.document_evidence(target));
+            assert!(Instant::now() < deadline, "sealed error page never settled: tree={tree:?} info={info:?} subject_blocked={} target_protected={} content_blocked={} guard_document={}", cdp.session_blocked(session), cdp.is_protected_target(target), cdp.content_blocked(session), cdp.document_evidence(target));
         }
         raw.call("Target.detachFromTarget", json!({ "sessionId": observer }), None).unwrap();
     }

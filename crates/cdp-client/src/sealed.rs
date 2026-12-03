@@ -5,20 +5,20 @@ impl Cdp {
     pub(super) fn document_class_for(&self, info: &Value, doc: Option<&MainDocument>) -> DocumentClass {
         let target = info["targetId"].as_str().unwrap_or("");
         let context = self.own_target_context_origins(target).find(|s| self.guard.url(s));
-        self.root_class(info, doc.map(|d| d.url.as_str()), doc.map(|d| d.unreachable_url.as_str()), doc.map(|d| d.origin.as_str()), context)
+        let inherited = doc.is_none() && self.failed_origin_reads.contains(target) && !self.guard.url(info["url"].as_str().unwrap_or(""));
+        self.root_class(info, doc.map(|d| d.url.as_str()).or(inherited.then_some("about:blank")), doc.map(|d| d.unreachable_url.as_str()), doc.map(|d| d.origin.as_str()), context)
     }
 
     pub(super) fn root_frame_class(&self, info: &Value, frame: &Value) -> DocumentClass {
         self.root_class(info, frame["url"].as_str(), frame["unreachableUrl"].as_str(), frame["securityOrigin"].as_str(), self.page_scope_origin(frame))
     }
 
-    fn root_class(&self, info: &Value, document: Option<&str>, failed: Option<&str>, origin: Option<&str>, context: Option<&str>) -> DocumentClass {
+    pub(super) fn root_class(&self, info: &Value, document: Option<&str>, failed: Option<&str>, origin: Option<&str>, context: Option<&str>) -> DocumentClass {
         let target = info["targetId"].as_str().unwrap_or("");
         let read = if self.failed_origin_reads.contains(target) { OriginRead::Failed } else { OriginRead::None };
         let reported = info["url"].as_str().unwrap_or("");
         let url = match document {
             Some(doc) if !self.guard.error_page_url(doc) => doc,
-            None if read == OriginRead::Failed && !self.guard.url(reported) => "about:blank",
             _ => reported,
         };
         let facts = TargetFacts { url:url.into(), kind:info["type"].as_str().map(str::to_owned), document_url:document.map(str::to_owned),
@@ -28,7 +28,8 @@ impl Cdp {
 
     pub(super) fn root_read_consistent(&self, target: &str, frame: &Value) -> bool {
         let Some(doc) = self.documents.get(target).filter(|doc| !doc.probed && !doc.navigating) else { return true };
-        if !self.guard.error_page_url(&doc.url) && !self.failed_origin_reads.contains(target) { return true }
+        let info = self.targets.get(target).unwrap_or(&Value::Null);
+        if !self.failed_origin_reads.contains(target) && !self.document_class_for(info, Some(doc)).sealed && !self.root_frame_class(info, frame).sealed { return true }
         frame["id"].as_str() == Some(&doc.frame_id) && (doc.loader_id.is_empty() || frame["loaderId"].as_str() == Some(&doc.loader_id))
             && frame["url"].as_str() == Some(&doc.url) && frame["unreachableUrl"].as_str().unwrap_or("") == doc.unreachable_url
     }
@@ -115,7 +116,17 @@ impl Cdp {
         let Some(target) = self.session_target(session) else { return false };
         let Some(root) = self.documents.get(&target).filter(|d| !d.previous && !d.navigating && !d.probed && !self.sealed_session(session)) else { return false };
         let frame = match method {
-            "DOM.documentUpdated" => Some(root.frame_id.as_str()),
+            "DOM.documentUpdated" | "Runtime.executionContextsCleared" => Some(root.frame_id.as_str()),
+            m if m.starts_with("Page.") || m.starts_with("Network.") => {
+                let id = params["frameId"].as_str().or_else(|| params.pointer("/frame/id").and_then(Value::as_str));
+                let loader = params["loaderId"].as_str().or_else(|| params.pointer("/frame/loaderId").and_then(Value::as_str));
+                match (id, loader) {
+                    (Some(id), Some(loader)) if self.frame_loaders.get(id).is_none_or(|l| l != loader) => None,
+                    (Some(id), _) => Some(id),
+                    (None, Some(loader)) if !loader.is_empty() && loader == root.loader_id => Some(root.frame_id.as_str()),
+                    _ => None,
+                }
+            }
             "Runtime.executionContextCreated" => params.pointer("/context/auxData/frameId").and_then(Value::as_str),
             "Runtime.executionContextDestroyed" => self.context_proofs.iter().find(|((owner, unique), proof)| owner == session
                 && params["executionContextId"].as_i64() == Some(proof.id) && params["executionContextUniqueId"].as_str().is_none_or(|id| id == unique)
@@ -165,6 +176,8 @@ impl Cdp {
 
     pub(super) fn sealed_method_allowed(&self, method: &str, params: &Value) -> bool {
         (matches!(method, "Page.getFrameTree" | "Page.getResourceTree") || self.guard.sealed_allowed(method))
+            && (method != "Page.navigate" || params["url"].as_str().is_some_and(|text| text.trim().eq_ignore_ascii_case("about:blank")
+                || url::Url::parse(text).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))))
             && !(method == "Page.reload" && params.get("scriptToEvaluateOnLoad").is_some())
     }
 

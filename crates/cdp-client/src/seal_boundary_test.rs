@@ -1,3 +1,104 @@
+#[test]
+fn boundary_ordinary_diagnostics_remain_specific() {
+    let mut cdp = error_page_client();
+    for (method, session) in [("Browser.getVersion", None), ("Page.enable", Some("unobserved"))] {
+        cdp.call_replies.insert(42, json!({"id":42,"error":{"message":"fixture diagnostic"}}));
+        assert_eq!(cdp.raw_reply(method, 42, session, DOCUMENT_CHECK, false).unwrap_err(), format!("{method}: fixture diagnostic\n"));
+    }
+    let id = cdp.start_navigation(json!({"url":POPUP_ORDINARY}), Some("S")).unwrap();
+    cdp.absorb(json!({"id":id,"error":{"message":"fixture navigation"}}));
+    assert_eq!(cdp.poll_navigation(id).unwrap().unwrap_err(), "Page.navigate: fixture navigation\n");
+}
+
+#[test]
+fn boundary_only_navigation_destinations_are_admitted() {
+    let cdp = boundary_fixture();
+    for url in ["https://example.test/", "http://example.test/", "about:blank"] {
+        assert!(cdp.sealed_method_allowed("Page.navigate", &json!({"url":url})), "{url}");
+    }
+    for url in ["data:,fixture", "javascript:", "a", "about:srcdoc", ""] {
+        assert!(!cdp.sealed_method_allowed("Page.navigate", &json!({"url":url})), "{url}");
+    }
+}
+
+#[test]
+fn boundary_mixed_events_follow_their_frame() {
+    let mut cdp = error_page_client();
+    let mut child = own_error_frame("C1", POPUP_SEVEN);
+    child["id"] = json!("C");
+    child["parentId"] = json!("F");
+    cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":child}}));
+    for (frame, visible) in [("F", true), ("C", false)] {
+        for method in ["Network.responseReceived", "Network.requestWillBeSent", "Page.javascriptDialogOpening"] {
+            let count = cdp.events().len();
+            cdp.publish_event(json!({"method":method,"sessionId":"S","params":{"frameId":frame,"type":"Script"}}));
+            assert_eq!(cdp.events().len(), count + usize::from(visible), "{frame} {method}");
+        }
+    }
+    let count = cdp.events().len();
+    cdp.absorb(json!({"method":"Runtime.executionContextsCleared","sessionId":"S","params":{}}));
+    assert_eq!(cdp.events().len(), count + 1);
+}
+
+#[test]
+fn boundary_ordinary_child_commit_does_not_retire_a_route() {
+    let mut cdp = error_page_client();
+    boundary_pause(&mut cdp);
+    cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"C","parentId":"F","loaderId":"C1","url":POPUP_ORDINARY,"securityOrigin":"https://example.test"}}}));
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = calls.clone();
+    cdp.set_decider("S", Some(Box::new(move |_| { seen.set(seen.get() + 1); crate::fetch::Decision::default() })));
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn boundary_detached_seal_needs_a_later_guard_commit_and_tree() {
+    let mut cdp = error_page_client();
+    observe_document(&mut cdp);
+    let frame = |loader: &str| json!({"id":"F","loaderId":loader,"url":"https://example.test/","securityOrigin":"https://example.test"});
+    let commit = |cdp: &mut Cdp, session: &str, frame: Value| cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":session,"params":{"frame":frame}}));
+    commit(&mut cdp, "G", frame("L1"));
+    cdp.session_targets.insert("P".into(), "T".into());
+    let mut failed = own_error_frame("LE", POPUP_SEVEN);
+    failed["id"] = json!("F");
+    commit(&mut cdp, "P", failed);
+    cdp.forget_session("P");
+    assert!(cdp.sealed_session("S"));
+    assert!(cdp.verify_document_order(&json!({"frameTree":{"frame":frame("L1")}}), Some("G")).is_err());
+    commit(&mut cdp, "G", frame("L2"));
+    cdp.verify_document_order(&json!({"frameTree":{"frame":frame("L2")}}), Some("G")).unwrap();
+    assert!(!cdp.sealed_session("S"));
+}
+
+#[test]
+fn boundary_fresh_ordinary_error_renderer_tree_is_readable() {
+    let mut cdp = error_page_client();
+    let frame = |loader: &str| json!({"id":"C","parentId":"F","loaderId":loader,"url":POPUP_ERROR,"securityOrigin":"://","unreachableUrl":POPUP_ORDINARY});
+    cdp.targets.insert("C".into(), json!({"targetId":"C","type":"iframe","parentFrameId":"F","url":POPUP_ORDINARY}));
+    cdp.guards.insert("C".into(), "CG".into());
+    cdp.guard_sessions.insert("CG".into());
+    cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"CG","params":{"frame":frame("C1")}}));
+    cdp.ws = Box::new(Pending { inbox: VecDeque::new(), answer: |call| vec![json!({"id":call["id"],"result":{"frameTree":{"frame":{"id":"C","parentId":"F","loaderId":"C2","url":POPUP_ERROR,"securityOrigin":"://","unreachableUrl":POPUP_ORDINARY}}}})] });
+    let fresh = cdp.raw_call("Page.getFrameTree", json!({}), Some("CG"), DOCUMENT_CHECK).unwrap();
+    assert_eq!(fresh["frameTree"]["frame"], frame("C2"));
+    assert!(!cdp.unchecked_document("C"));
+}
+
+#[test]
+fn boundary_root_assembly_matches_the_document_vectors() {
+    let rows = slicc_browsers::protected::vectors();
+    let mut cdp = error_page_client();
+    cdp.guard = crate::protected::Protected::new(&rows.origins.iter().map(String::as_str).collect::<Vec<_>>());
+    for row in rows.targets.into_iter().chain(rows.frames) {
+        let info = json!({"targetId":"T","url":row.url,"type":row.kind});
+        if row.origin_read.as_deref() == Some("failed") { cdp.failed_origin_reads.insert("T".into()); } else { cdp.failed_origin_reads.clear(); }
+        let class = cdp.root_class(&info, row.document_url.as_deref(), row.unreachable_url.as_deref(), row.security_origin.as_deref(), row.context_origin.as_deref());
+        assert_eq!((class.protected, class.sealed), (row.protected, row.sealed.unwrap_or(false)), "{row:?}");
+        if let Some(role) = &row.role { assert_eq!(serde_json::to_value(class.role).unwrap(), role.as_str(), "{row:?}"); }
+        if row.origin.is_some() { assert_eq!(class.origin, row.origin, "{row:?}"); }
+    }
+}
+
 fn boundary_fixture() -> Cdp {
     let mut cdp = error_page_client();
     error_commit(&mut cdp, POPUP_SEVEN, "://");

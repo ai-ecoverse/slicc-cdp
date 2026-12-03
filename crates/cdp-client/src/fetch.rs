@@ -1063,7 +1063,7 @@ mod tests {
         while cdp.next_paused(Some("S"), Duration::from_millis(10)).unwrap().is_some() {}
         let bad = json!({ "requestId": "R1", "responseCode": 0 });
         let good = json!({ "requestId": "R1", "responseCode": 200 });
-        assert_eq!(cdp.call("Fetch.fulfillRequest", bad.clone(), Some("S")).unwrap_err(), "Fetch.fulfillRequest: CDP error\n");
+        assert_eq!(cdp.call("Fetch.fulfillRequest", bad.clone(), Some("S")).unwrap_err(), "Fetch.fulfillRequest: Invalid http status code\n");
         cdp.call("Fetch.fulfillRequest", good.clone(), Some("S")).unwrap();
         assert!(refused(cdp.call("Fetch.fulfillRequest", good, Some("S"))));
         let bad = json!({ "requestId": "R2", "responseCode": 0 });

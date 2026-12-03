@@ -122,22 +122,26 @@ for (const attachEvents of [false, true]) {
 }
 
 for (const reported of [VAULT, ERROR]) {
-  test(`unproven ${reported} history and live vault documents stay refused`, async (t) => {
+  test(`sealed ${reported} allows attach and navigation, not content or live vault attach`, async (t) => {
     const { fake, client } = await fixture(t, [
       errorTab(reported, VAULT),
       { targetId: 'LIVE', url: VAULT },
     ]);
-    for (const targetId of ['1790572252', 'LIVE']) {
-      await assert.rejects(
-        client.send('Target.attachToTarget', { targetId, flatten: true }),
-        /slicc: refused/
-      );
-    }
-    assert.equal(
-      fake.calls.filter((call) => touching.has(call.method) || call.method === 'Page.navigate')
-        .length,
-      0
+    const { sessionId } = await client.send('Target.attachToTarget', {
+      targetId: '1790572252',
+      flatten: true,
+    });
+    await assert.rejects(
+      client.send('Runtime.evaluate', { expression: '1' }, sessionId),
+      /slicc: refused/
     );
+    await assert.rejects(
+      client.send('Target.attachToTarget', { targetId: 'LIVE', flatten: true }),
+      /slicc: refused/
+    );
+    assert.equal(fake.calls.filter((call) => touching.has(call.method)).length, 0);
+    await client.send('Page.navigate', { url: AFTER }, sessionId);
+    assert.equal(fake.targets[0].url, AFTER);
   });
 }
 
@@ -298,6 +302,25 @@ function run(args, home) {
     });
   });
 }
+
+test('CLI goes back from a sealed document without a runtime evaluation', async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), 'slicc-sealed-history-'));
+  const fake = await fakeCdp({ tabSessions: true });
+  t.after(async () => {
+    await fake.close();
+    await rm(home, { recursive: true, force: true });
+  });
+  const tab = errorTab(ERROR, AFTER);
+  fake.targets.push(tab);
+  const back = await run(['--cdp', fake.url, 'go-back', '--tab', tab.targetId], home);
+  assert.equal(back.code, 0, back.stderr);
+  assert.ok(
+    fake.calls.some(
+      (call) => call.method === 'Page.navigateToHistoryEntry' && call.params.entryId === 17
+    )
+  );
+  assert.ok(!fake.calls.some((call) => touching.has(call.method)));
+});
 
 for (const reported of [ERROR, new URL(VAULT).origin]) {
   test(`CLI fresh connection recovers blocked-hop shape ${reported}`, async (t) => {

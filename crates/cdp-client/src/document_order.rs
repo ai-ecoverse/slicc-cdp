@@ -81,6 +81,26 @@ impl Cdp {
                 && self.documents.get(target).is_none_or(|doc| !self.guard.error_page_url(&doc.url) || self.unverified_error(&doc.url, &doc.unreachable_url))
     }
 
+    pub(super) fn refresh_ordinary_error_order(&mut self, session: &str, frame: &Value) {
+        if self.unchecked_documents.is_empty() { return }
+        let Some(target) = self.session_target(session) else { return };
+        if self.guards.get(&target).is_none_or(|guard| guard != session) || self.failed_origin_reads.contains(&target) { return }
+        let info = self.targets.get(&target).unwrap_or(&Value::Null);
+        let ordinary_error = |f: &Value| {
+            self.guard.error_document(f["url"].as_str().unwrap_or(""), f["securityOrigin"].as_str().unwrap_or(""))
+                && f["unreachableUrl"].as_str().is_some_and(|url| Self::ordinary_http_document_url_for(&self.guard, url))
+                && { let class = self.root_frame_class(info, f); !class.protected && !class.sealed }
+        };
+        if !(ordinary_document(&self.guard, frame) || ordinary_error(frame)) || !frame["loaderId"].as_str().is_some_and(frame_text_known) { return }
+        let retired: Vec<_> = self.unchecked_documents.iter().filter(|((owner, peer, _), observed)| {
+            let old = &observed.frame;
+            owner == &target && peer == session && ordinary_error(old) && old["parentId"] == frame["parentId"]
+                && (old.get("parentId").is_none() || info["type"] == "iframe" && old["id"] == frame["id"] && info["parentFrameId"] == frame["parentId"])
+                && (old["id"] != frame["id"] || old["loaderId"] != frame["loaderId"])
+        }).map(|(key, _)| key.clone()).collect();
+        for key in retired { self.unchecked_documents.remove(&key); }
+    }
+
     pub(super) fn verify_document_order(&mut self, tree: &Value, session: Option<&str>) -> Result<(), String> {
         let Some(session) = session else { return Ok(()) };
         let Some(target) = self.session_target(session) else { return Ok(()) };
@@ -112,12 +132,18 @@ impl Cdp {
                 }
             }
             let detached_confirmed: Vec<_> = self.unchecked_documents.iter().filter(|((owner, peer, id), observed)| {
-                owner == &target && self.session_target(peer).is_none() && self.observed_seal(owner, &observed.frame).is_some()
-                    && frames.get(id.as_str()).is_some_and(|fresh| document_matches(&self.guard, &observed.frame, fresh))
-                    && if observed.frame.get("parentId").is_some() { self.sealed_children.contains_key(id) } else {
-                        self.documents.get(owner).is_some_and(|doc| doc.frame_id == *id && doc.loader_id == observed.frame["loaderId"].as_str().unwrap_or("")
-                            && doc.unreachable_url == observed.frame["unreachableUrl"].as_str().unwrap_or("") && self.document_class_for(self.targets.get(owner).unwrap_or(&Value::Null), Some(doc)).sealed)
-                    }
+                if owner != &target || self.session_target(peer).is_some() || self.observed_seal(owner, &observed.frame).is_none() { return false }
+                let Some(fresh) = frames.get(id.as_str()) else { return false };
+                if !document_matches(&self.guard, &observed.frame, fresh) {
+                    return self.guards.get(owner).is_some_and(|guard| guard == session) && observed.frame.get("parentId").is_none() && fresh.get("parentId").is_none()
+                        && ordinary_document(&self.guard, fresh) && fresh["loaderId"] != observed.frame["loaderId"]
+                        && self.document_versions.get(&(owner.clone(), id.clone())).is_some_and(|loader| fresh["loaderId"] == *loader)
+                        && self.unchecked_documents.get(&(owner.clone(), session.to_string(), id.clone())).is_some_and(|commit|
+                            commit.epoch > observed.epoch && document_matches(&self.guard, &commit.frame, fresh));
+                }
+                if observed.frame.get("parentId").is_some() { return self.sealed_children.contains_key(id) }
+                self.documents.get(owner).is_some_and(|doc| doc.frame_id == *id && doc.loader_id == observed.frame["loaderId"].as_str().unwrap_or("")
+                    && doc.unreachable_url == observed.frame["unreachableUrl"].as_str().unwrap_or("") && self.document_class_for(self.targets.get(owner).unwrap_or(&Value::Null), Some(doc)).sealed)
             }).map(|(key, _)| key.clone()).collect();
             for key in detached_confirmed { self.unchecked_documents.remove(&key); }
             let guard = &self.guard;

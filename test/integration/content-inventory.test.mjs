@@ -134,6 +134,7 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     'Target.getTargets',
     'Target.getTargetInfo',
     'Page.getFrameTree',
+    'Page.navigateToHistoryEntry',
     'Runtime.enable',
     'Fetch.disable',
     'Page.enable',
@@ -249,8 +250,18 @@ test('every Rust CLI and client method has an explicit content policy', async ()
       events: ['Target.attachedToTarget', 'Target.targetCreated', 'Target.targetInfoChanged'],
     },
     'seal_boundary_test.rs': {
-      sent: ['Page.enable', 'Page.getFrameTree', 'Page.getNavigationHistory', 'Page.reload'],
+      sent: [
+        'Browser.getVersion',
+        'Page.enable',
+        'Page.getFrameTree',
+        'Page.getNavigationHistory',
+        'Page.navigate',
+        'Page.reload',
+      ],
       events: [
+        'Page.frameNavigated',
+        'Runtime.executionContextsCleared',
+        'Network.requestWillBeSent',
         'Network.webSocketFrameReceived',
         'Page.javascriptDialogOpening',
         'Network.responseReceived',

@@ -124,8 +124,8 @@ fn a_close_during_an_error_page_refresh_is_passed_through() {
     assert_eq!(cdp.call("Runtime.evaluate", json!({"expression":"1"}), Some("S")).unwrap_err(), GONE);
     let (mut cdp, _) = closing_client(|_| false);
     guarded_error_page(&mut cdp);
-    assert_eq!(cdp.refresh("T", Duration::from_secs(10)), Ok(false));
-    assert_eq!(cdp.documents["T"].frame_id, "F");
+    assert_eq!(cdp.refresh("T", Duration::from_secs(10)), Ok(true));
+    assert_eq!(cdp.documents["T"].frame_id, "T");
 }
 
 #[test]
