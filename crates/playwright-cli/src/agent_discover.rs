@@ -1875,11 +1875,35 @@ fn redact_event(event: &DiscoveryEvent) -> DiscoveryEvent {
     redacted.summary = cdp_client::sanitize::redact_json_urls(&redacted.summary);
     redacted
 }
+fn listed(event: DiscoveryEvent) -> DiscoveryEvent {
+    let apply = |text: &str| cdp_client::url_params::apply(text);
+    DiscoveryEvent {
+        standard: apply(&event.standard),
+        aliases: event.aliases.map(|aliases| aliases.iter().map(|alias| apply(alias)).collect()),
+        origin: apply(&event.origin),
+        url: apply(&event.url),
+        page: apply(&event.page),
+        target_id: apply(&event.target_id),
+        summary: listed_value(event.summary),
+        reason: event.reason.map(|reason| apply(&reason)),
+        ..event
+    }
+}
+
+fn listed_value(value: Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(cdp_client::url_params::apply(&text)),
+        Value::Array(items) => Value::Array(items.into_iter().map(listed_value).collect()),
+        Value::Object(map) => Value::Object(map.into_iter().map(|(key, value)| (cdp_client::url_params::apply(&key), listed_value(value))).collect()),
+        other => other,
+    }
+}
+
 fn emit_event(state: &mut WatcherState, event: &DiscoveryEvent) -> String {
     let mut event = event.clone();
     sanitize_event_urls(&mut event);
     state.events_emitted += 1;
-    let display = redact_event(&event);
+    let display = listed(redact_event(&event));
     let json_line = format!("{}\n", safe_json_str(&display.to_json()));
     match &state.sink {
         Sink::Exec { cmd, timeout } => {
@@ -3490,6 +3514,119 @@ mod tests {
         let content = std::fs::read_to_string(&out).unwrap();
         assert!(content.contains("$(touch /tmp/pwned2)"), "hostile URL must pass through as literal in env: {content}");
         std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    const LISTED_CHILD: &str = "SLICC_DISCOVER_LISTED_CHILD";
+
+    fn in_listed_child(name: &str) -> bool {
+        if std::env::var_os(LISTED_CHILD).is_some() {
+            return true;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("agent_discover::tests::{name}"), "--test-threads=1"])
+            .env(LISTED_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{stdout}{}", String::from_utf8_lossy(&child.stderr));
+        assert!(stdout.contains("test result: ok. 1 passed;"), "{stdout}");
+        false
+    }
+
+    fn listed_scratch(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("slicc-discover-{label}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    fn listed_watcher(sink: Sink) -> WatcherState {
+        WatcherState {
+            dedup: DedupSet::new(),
+            probed_origins: BTreeSet::new(),
+            probes: default_probes(),
+            classifiers: default_classifiers(),
+            sessions: BTreeMap::new(),
+            json_mode: false,
+            follow_mode: false,
+            robots_probe: false, nlweb_probe: false,
+            no_probe: false,
+            events_emitted: 0, event_cursor: 0, sink, payments: Payments::default(),
+        }
+    }
+
+    fn listed_event() -> DiscoveryEvent {
+        DiscoveryEvent {
+            v: EVENT_VERSION,
+            standard: "ard".into(),
+            aliases: None,
+            origin: "https://example.com".into(),
+            url: "https://example.com/.well-known/ard.json?code=abc&state=s".into(),
+            via: Via::WellKnown,
+            page: "https://example.com/cb?code=abc&state=s#code=t".into(),
+            target_id: "T1".into(),
+            status: Validity::Valid,
+            summary: json!({"href": "https://example.com/next?CODE=n1", "links": ["https://example.com/a?code=a1&x=1"]}),
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn exec_sink_receives_listed_values_as_redacted() {
+        if !in_listed_child("exec_sink_receives_listed_values_as_redacted") { return }
+        let dir = listed_scratch("exec");
+        let run = |name: &str| -> (Value, String) {
+            let stdin = dir.join(format!("{name}.json"));
+            let env = dir.join(format!("{name}.env"));
+            let cmd = format!(
+                "cat > '{}' && printf '%s|%s|%s' \"$SLICC_DISCOVER_STANDARD\" \"$SLICC_DISCOVER_ORIGIN\" \"$SLICC_DISCOVER_URL\" > '{}'",
+                stdin.display(),
+                env.display()
+            );
+            let mut state = listed_watcher(Sink::Exec { cmd, timeout: Duration::from_secs(5) });
+            assert_eq!(emit_event(&mut state, &listed_event()), "");
+            (serde_json::from_str(&std::fs::read_to_string(&stdin).unwrap()).unwrap(), std::fs::read_to_string(&env).unwrap())
+        };
+        let (full, full_env) = run("full");
+        assert_eq!(full["url"], "https://example.com/.well-known/ard.json?code=abc&state=s");
+        assert_eq!(full["page"], "https://example.com/cb?code=abc&state=s#code=t");
+        assert_eq!(full["summary"], json!({"href": "https://example.com/next?CODE=n1", "links": ["https://example.com/a?code=a1&x=1"]}));
+        assert_eq!(full_env, "ard|https://example.com|https://example.com/.well-known/ard.json?code=abc&state=s");
+        cdp_client::url_params::install(vec!["code".into()]);
+        let (listed, listed_env) = run("listed");
+        assert_eq!(listed["url"], "https://example.com/.well-known/ard.json?code=<redacted>&state=s");
+        assert_eq!(listed["page"], "https://example.com/cb?code=<redacted>&state=s#code=<redacted>");
+        assert_eq!(listed["summary"], json!({"href": "https://example.com/next?CODE=<redacted>", "links": ["https://example.com/a?code=<redacted>&x=1"]}));
+        assert_eq!((&listed["standard"], &listed["origin"], &listed["targetId"]), (&json!("ard"), &json!("https://example.com"), &json!("T1")));
+        assert_eq!(listed_env, "ard|https://example.com|https://example.com/.well-known/ard.json?code=<redacted>&state=s");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lick_file_holds_listed_values_as_redacted_under_the_same_name() {
+        if !in_listed_child("lick_file_holds_listed_values_as_redacted_under_the_same_name") { return }
+        let dir = listed_scratch("lick");
+        let write = |name: &str| -> (String, Value) {
+            let slicc = dir.join(name).join(".slicc");
+            std::fs::create_dir_all(slicc.join("discoveries")).unwrap();
+            let mut state = listed_watcher(Sink::Lick { slicc_dir: slicc.to_string_lossy().to_string() });
+            assert_eq!(emit_event(&mut state, &listed_event()), "");
+            let entries: Vec<_> = std::fs::read_dir(slicc.join("discoveries")).unwrap().filter_map(|e| e.ok()).collect();
+            assert_eq!(entries.len(), 1);
+            let file = entries[0].file_name().to_string_lossy().to_string();
+            (file, serde_json::from_str(&std::fs::read_to_string(entries[0].path()).unwrap()).unwrap())
+        };
+        let (full_name, full) = write("full");
+        assert_eq!(full["url"], "https://example.com/.well-known/ard.json?code=abc&state=s");
+        assert_eq!(full["page"], "https://example.com/cb?code=abc&state=s#code=t");
+        cdp_client::url_params::install(vec!["code".into()]);
+        let (listed_name, listed) = write("listed");
+        assert_eq!(listed_name, full_name);
+        assert_eq!(listed["url"], "https://example.com/.well-known/ard.json?code=<redacted>&state=s");
+        assert_eq!(listed["page"], "https://example.com/cb?code=<redacted>&state=s#code=<redacted>");
+        assert_eq!(listed["summary"], json!({"href": "https://example.com/next?CODE=<redacted>", "links": ["https://example.com/a?code=<redacted>&x=1"]}));
+        assert_eq!((&listed["standard"], &listed["origin"], &listed["targetId"]), (&json!("ard"), &json!("https://example.com"), &json!("T1")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
