@@ -203,6 +203,7 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Profiler.takePreciseCoverage',
         'Profiler.getBestEffortCoverage',
         'Profiler.stopPreciseCoverage',
+        'Profiler.stop',
         'Debugger.getScriptSource',
         'Debugger.setSkipAllPauses',
         'CSS.getStyleSheetText',

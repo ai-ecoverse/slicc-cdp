@@ -11,9 +11,9 @@ struct Owner {
     frame: String,
     loader: String,
     world: Option<String>,
-    url: String,
+    display_url: String,
+    resource_url: String,
     map: Option<String>,
-    embedder: Option<String>,
     symbol_urls: Vec<String>,
 }
 
@@ -45,6 +45,10 @@ pub(super) fn command(method: &str) -> bool {
     )
 }
 
+pub(super) fn filters_reply(method: &str) -> bool {
+    command(method) || method == "Profiler.stop"
+}
+
 pub(super) fn source(method: &str, params: &Value) -> Option<(Kind, String)> {
     let (kind, id) = match method {
         "Debugger.scriptParsed" | "Debugger.scriptFailedToParse" | "Debugger.getScriptSource" => {
@@ -57,19 +61,23 @@ pub(super) fn source(method: &str, params: &Value) -> Option<(Kind, String)> {
     Some((kind, id.as_str().filter(|id| !id.is_empty())?.into()))
 }
 
+fn flag(metadata: &Value, key: &str) -> Option<bool> {
+    metadata.get(key).map_or(Some(false), Value::as_bool)
+}
+
 impl Cdp {
     fn coverage_owner(&self, kind: Kind, session: &str, params: &Value) -> Option<Owner> {
-        let metadata = match kind { Kind::Script => params, Kind::Sheet => &params["header"] };
-        if metadata.get("hasSourceURL").is_some_and(|flag| flag.as_bool() != Some(false)) {
-            return None;
-        }
-        let mut embedder = None;
         let mut symbol_urls = Vec::new();
-        let (frame, world, url, map) = match kind {
+        let (frame, world, metadata, display_url, resource_url) = match kind {
             Kind::Script => {
-                if let Some(name) = params.get("embedderName") {
-                    embedder = Some(name.as_str()?.to_owned());
-                }
+                let unique = self.subscription_context(session, params)?;
+                let proof = self.context_proofs.get(&(session.into(), unique.clone()))?;
+                let display = params["url"].as_str()?;
+                let resource = match params.get("embedderName") {
+                    Some(name) => name.as_str()?,
+                    None if !flag(params, "hasSourceURL")? => display,
+                    None => return None,
+                };
                 if let Some(symbols) = params.get("debugSymbols") {
                     for entry in symbols.as_array()? {
                         if let Some(url) = entry.as_object()?.get("externalURL") {
@@ -77,13 +85,17 @@ impl Cdp {
                         }
                     }
                 }
-                let unique = self.subscription_context(session, params)?;
-                let proof = self.context_proofs.get(&(session.into(), unique.clone()))?;
-                (&proof.frame[..], Some(unique), &params["url"], params.get("sourceMapURL"))
+                (&proof.frame[..], Some(unique), params, display, resource)
             }
             Kind::Sheet => {
                 let h = &params["header"];
-                (h["frameId"].as_str()?, None, &h["sourceURL"], h.get("sourceMapURL"))
+                let display = h["sourceURL"].as_str()?;
+                let resource = match (flag(h, "isInline")?, flag(h, "hasSourceURL")?) {
+                    (true, _) => "",
+                    (false, false) => display,
+                    (false, true) => return None,
+                };
+                (h["frameId"].as_str()?, None, h, display, resource)
             }
         };
         let target = self.session_target(session)?;
@@ -95,10 +107,10 @@ impl Cdp {
             frame: frame.into(),
             loader,
             world,
-            embedder,
             symbol_urls,
-            url: url.as_str()?.into(),
-            map: match map {
+            display_url: display_url.into(),
+            resource_url: resource_url.into(),
+            map: match metadata.get("sourceMapURL") {
                 Some(m) => Some(m.as_str()?.into()),
                 None => None,
             },
@@ -144,15 +156,24 @@ impl Cdp {
     }
 
     fn ordinary_source_urls(&self, session: &str, owner: &Owner, frame_url: &str) -> bool {
-        if std::iter::once(&owner.url).chain(&owner.embedder).chain(&owner.symbol_urls)
-            .any(|url| !url.is_empty() && self.resource_protected(session, url))
+        let resource = &owner.resource_url;
+        if !resource.is_empty() && (url::Url::parse(resource).is_err() || self.guard.url(resource)
+            || self.guard.url(&shield::web_socket_as_http(resource))
+            || self.guard.resource_key(resource).is_some_and(|key| self.resource_marked(session, key)))
+            || owner.symbol_urls.iter().any(|url| !url.is_empty() && self.resource_protected(session, url))
         {
             return false;
         }
         let Some(map) = owner.map.as_deref().filter(|m| !m.is_empty()) else { return true };
         url::Url::parse(map)
-            .or_else(|_| url::Url::parse(if owner.url.is_empty() { frame_url } else { &owner.url })?.join(map))
+            .or_else(|_| url::Url::parse(if owner.resource_url.is_empty() { frame_url } else { &owner.resource_url })?.join(map))
             .is_ok_and(|url| !self.resource_protected(session, url.as_str()))
+    }
+
+    pub(super) fn script_display_label(&self, s: &str, id: &str, url: &str) -> bool {
+        let owner = self.coverage_sources.get(s).and_then(|sources| sources.ids.get(&(Kind::Script, id.into())))
+            .and_then(|record| record.owner.as_ref());
+        owner.is_some_and(|o| o.display_url != o.resource_url && (url == o.display_url || url == shield::redact_text(&self.guard, &o.display_url).0))
     }
 
     fn coverage_placed(&self, session: &str, key: &(Kind, String), state: &DocumentState) -> bool {
@@ -206,11 +227,15 @@ impl Cdp {
         self.coverage_sources.get(session).map_or(0, |sources| sources.sequence)
     }
 
-    fn coverage_readable(&self, s: &str, key: &(Kind, String), state: &DocumentState, through: u64) -> bool {
-        self.coverage_sources.get(s).and_then(|sources| sources.ids.get(key))
-            .is_some_and(|r| r.published.is_some_and(|at| at <= through) && !r.ambiguous)
-            && (key.0 != Kind::Script || self.subscriptions.get(s).is_some_and(|sub| sub.debugger && sub.has_script(&key.1)))
-            && self.coverage_placed(s, key, state)
+    fn published_owner(&self, s: &str, key: &(Kind, String), state: &DocumentState, through: u64) -> Option<&Owner> {
+        let record = self.coverage_sources.get(s)?.ids.get(key)?;
+        record.owner.as_ref().filter(|_| !record.ambiguous && record.published.is_some_and(|at| at <= through)
+            && self.coverage_placed(s, key, state))
+    }
+
+    pub(super) fn coverage_readable(&self, s: &str, key: &(Kind, String), state: &DocumentState, through: u64) -> bool {
+        (key.0 != Kind::Script || self.subscriptions.get(s).is_some_and(|sub| sub.debugger && sub.has_script(&key.1)))
+            && self.published_owner(s, key, state, through).is_some()
     }
 
     pub(super) fn coverage_admit(
@@ -239,6 +264,18 @@ impl Cdp {
             .ok_or_else(|| self.refusal())
     }
 
+    pub(super) fn project_cpu_profile(&self, s: &str, state: &DocumentState, through: u64, profile: &mut Value) -> Result<(), String> {
+        let nodes = profile.get_mut("nodes").and_then(Value::as_array_mut).ok_or_else(|| self.refusal())?;
+        for node in nodes {
+            let frame = node.get_mut("callFrame").filter(|f| f.is_object()).ok_or_else(|| self.refusal())?;
+            let owner = frame["scriptId"].as_str().and_then(|id| self.published_owner(s, &(Kind::Script, id.into()), state, through));
+            if !owner.is_some_and(|o| frame["url"].as_str() == Some(&o.display_url)) {
+                *frame = json!({"functionName":"","scriptId":"0","url":"","lineNumber":-1,"columnNumber":-1});
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn coverage_reply(
         &self,
         method: &str,
@@ -248,6 +285,10 @@ impl Cdp {
         through: u64,
         result: &mut Value,
     ) -> Result<(), String> {
+        if method == "Profiler.stop" {
+            let profile = result.get_mut("profile").ok_or_else(|| self.refusal())?;
+            return self.project_cpu_profile(s, self.coverage_state(s, checks)?, through, profile);
+        }
         self.coverage_admit(method, params, s, checks, through)?;
         let (kind, field, id) = match method {
             "Profiler.takePreciseCoverage" | "Profiler.getBestEffortCoverage" => (Kind::Script, "result", "scriptId"),
@@ -264,7 +305,7 @@ impl Cdp {
                         || self.coverage_sources[s].ids[&key]
                             .owner
                             .as_ref()
-                            .is_some_and(|owner| row["url"].as_str() == Some(&owner.url)))
+                            .is_some_and(|owner| row["url"].as_str() == Some(&owner.display_url)))
             })
         });
         Ok(())

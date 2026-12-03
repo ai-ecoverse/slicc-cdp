@@ -137,34 +137,37 @@ fn ordinary_debugger_delivers_replay_pauses_and_cleanup() {
 #[test]
 fn script_metadata_controls_both_parse_and_later_pause_delivery() {
     let ordinary = "https://example.test/resource.js";
-    let mut observed = Vec::new();
-    for (alias, embedder, symbols) in [
-        (false, ordinary, ordinary),
-        (false, POPUP_SEVEN, ordinary),
-        (false, ordinary, POPUP_SEVEN),
-        (true, ordinary, ordinary),
+    for (alias, display, embedder, symbols, protect_later, parse, pause) in [
+        (false, ordinary, ordinary, ordinary, false, true, true),
+        (true, ordinary, POPUP_SEVEN, ordinary, false, false, false),
+        (true, ordinary, "not a URL", ordinary, false, false, false),
+        (true, ordinary, ordinary, POPUP_SEVEN, false, false, false),
+        (true, "bundle.js", "", ordinary, false, true, true),
+        (true, POPUP_SEVEN, ordinary, ordinary, false, true, true),
+        (false, ordinary, ordinary, ordinary, true, true, false),
     ] {
         let (mut cdp, _, s, sent) = subscription_seed();
         cdp.call("Debugger.enable", json!({}), Some(&s)).unwrap();
-        let mut parsed = subscription_script(&s, "replay", "https://example.test/display.js");
+        let mut parsed = subscription_script(&s, "current", display);
         parsed["params"]["hasSourceURL"] = json!(alias);
         parsed["params"]["embedderName"] = json!(embedder);
+        parsed["params"]["sourceMapURL"] = json!("./metadata.map");
         parsed["params"]["debugSymbols"] = json!([
             {"type":"EmbeddedDWARF"}, {"type":"ExternalDWARF","externalURL":symbols}
         ]);
-        let paused = subscription_pause(&s, "replay");
+        let mut paused = subscription_pause(&s, "current");
+        paused["params"]["callFrames"][0]["url"] = json!(display);
+        paused["params"]["asyncStackTrace"] = json!({"callFrames":[{"scriptId":"current","url":display}]});
         let mark = cdp.events.len();
         let wire = sent.borrow().len();
         cdp.absorb(parsed);
+        if protect_later { cdp.protect_resource(&s, embedder); }
         cdp.absorb(paused);
         let events = &cdp.events[mark..];
-        observed.push((
-            events.iter().any(|e| e["method"] == "Debugger.scriptParsed"),
-            events.iter().any(|e| e["method"] == "Debugger.paused"),
-            sent.borrow()[wire..].iter().filter(|c| c["sessionId"] == s && c["method"] == "Debugger.resume").count(),
-        ));
+        assert_eq!(events.iter().any(|e| e["method"] == "Debugger.scriptParsed"), parse, "{display} / {embedder}");
+        assert_eq!(events.iter().any(|e| e["method"] == "Debugger.paused"), pause, "{display} / {embedder}");
+        assert_eq!(sent.borrow()[wire..].iter().filter(|c| c["sessionId"] == s && c["method"] == "Debugger.resume").count(), usize::from(!pause));
     }
-    assert_eq!(observed, [(true, true, 0), (false, false, 1), (false, false, 1), (false, false, 1)]);
 }
 
 #[test]

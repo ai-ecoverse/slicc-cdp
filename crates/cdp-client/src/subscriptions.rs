@@ -43,7 +43,7 @@ pub(super) fn command(method: &str) -> bool {
 }
 
 pub(super) fn event(method: &str) -> bool {
-    method.starts_with("Debugger.") || method == "CSS.styleSheetAdded"
+    method.starts_with("Debugger.") || matches!(method, "CSS.styleSheetAdded" | "Profiler.consoleProfileFinished")
 }
 
 impl Cdp {
@@ -83,7 +83,7 @@ impl Cdp {
         let s = event["sessionId"].as_str()?;
         let sub = self.subscriptions.get(s);
         let subscribed = match event["method"].as_str()? {
-            "CSS.styleSheetAdded" => true,
+            "CSS.styleSheetAdded" | "Profiler.consoleProfileFinished" => true,
             "Debugger.scriptParsed" | "Debugger.scriptFailedToParse" | "Debugger.paused" | "Debugger.resumed" => {
                 sub.is_some_and(|sub| sub.debugger)
             }
@@ -96,9 +96,8 @@ impl Cdp {
     }
 
     pub(super) fn retire_subscription_worlds(&mut self, session: &str) {
-        if let Some(sources) = self.coverage_sources.get_mut(session) {
-            sources.generation += 1;
-        }
+        if !self.client_sessions.contains(session) { return }
+        self.coverage_sources.entry(session.into()).or_default().generation += 1;
         if let Some(sub) = self.subscriptions.get_mut(session) {
             sub.scripts.retain(|_, u| self.context_proofs.contains_key(&(session.into(), u.clone())));
         }
@@ -251,16 +250,17 @@ impl Cdp {
         self.execution_origin_verified(session, &self.session_target(session)?, state, proof).then_some(proof)
     }
 
-    fn subscription_payload(&self, event: &Value, unique: Option<&str>, state: &DocumentState) -> bool {
-        let session = event["sessionId"].as_str().unwrap_or("");
+    fn subscription_payload(&self, session: &str, event: &mut Value, unique: Option<&str>, state: &DocumentState, through: u64) -> bool {
+        if event["method"] == "Profiler.consoleProfileFinished" {
+            return event.pointer_mut("/params/profile").is_some_and(|p| self.project_cpu_profile(session, state, through, p).is_ok());
+        }
         let p = &event["params"];
         if event["method"] == "CSS.styleSheetAdded" {
             return self.coverage_event_placed(session, "CSS.styleSheetAdded", p, state);
         }
         let Some(sub) = self.subscriptions.get(session) else { return false };
         let context = unique.and_then(|u| self.subscription_world(session, u, state));
-        let script =
-            |id: &str| sub.scripts.get(id).is_some_and(|u| self.subscription_world(session, u, state).is_some());
+        let script = |id: &str| self.coverage_readable(session, &(coverage::Kind::Script, id.into()), state, through);
         match event["method"].as_str() {
             Some("Debugger.scriptParsed" | "Debugger.scriptFailedToParse") => {
                 sub.debugger
@@ -302,6 +302,7 @@ impl Cdp {
                 return;
             }
             let document = self.event_document(&s);
+            let through = self.coverage_sequence(&s);
             let unique = world.as_ref().and_then(|(_, u)| u.as_deref());
             self.checking_page_events = true;
             let proof = self.verify_page_scope_state(Some(&s));
@@ -309,7 +310,7 @@ impl Cdp {
             if self.subscription_page(&s)
                 && document == self.event_document(&s)
                 && world == self.queued_subscription_world(&value)
-                && proof.is_ok_and(|(_, state)| self.subscription_payload(&value, unique, &state))
+                && proof.is_ok_and(|(_, state)| self.subscription_payload(&s, &mut value, unique, &state, through))
             {
                 let id = value["params"]["scriptId"].as_str().map(str::to_string);
                 self.watch(&mut value);

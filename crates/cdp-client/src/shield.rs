@@ -658,6 +658,11 @@ const SCT_ORIGINS: &[&str] = &["Embedded in certificate", "TLS extension", "OCSP
 #[derive(Clone, Copy)]
 enum LoadedScope {
     Any,
+    ScriptParsed,
+    Paused,
+    StackTrace,
+    CallFrames,
+    CallFrame,
     StyleSheetAdded,
     StyleSheetHeader,
     SecurityDetails,
@@ -666,25 +671,51 @@ enum LoadedScope {
 }
 
 pub fn loaded_urls_protected(guard: &Protected, value: &Value) -> bool {
-    loaded_urls_in(guard, value, LoadedScope::Any)
+    loaded_urls_in(guard, value, LoadedScope::Any, None)
 }
 
 pub fn event_urls_protected(guard: &Protected, method: &str, params: &Value) -> bool {
-    let scope = if method == "CSS.styleSheetAdded" { LoadedScope::StyleSheetAdded } else { LoadedScope::Any };
-    loaded_urls_in(guard, params, scope)
+    attributed_event_urls_protected(guard, method, params, None)
 }
 
-fn loaded_urls_in(guard: &Protected, value: &Value, scope: LoadedScope) -> bool {
+type DisplayLabel<'a> = Option<&'a dyn Fn(&str, &str) -> bool>;
+
+pub(crate) fn attributed_event_urls_protected(guard: &Protected, method: &str, params: &Value, label: DisplayLabel<'_>) -> bool {
+    let scope = match method {
+        "Debugger.scriptParsed" | "Debugger.scriptFailedToParse" => LoadedScope::ScriptParsed,
+        "Debugger.paused" => LoadedScope::Paused,
+        "CSS.styleSheetAdded" => LoadedScope::StyleSheetAdded,
+        _ => LoadedScope::Any,
+    };
+    loaded_urls_in(guard, params, scope, label)
+}
+
+fn loaded_urls_in(guard: &Protected, value: &Value, scope: LoadedScope, label: DisplayLabel<'_>) -> bool {
     match value {
         Value::Array(items) => {
-            let next = if matches!(scope, LoadedScope::Timestamps) { LoadedScope::Timestamp } else { LoadedScope::Any };
-            items.iter().any(|item| loaded_urls_in(guard, item, next))
+            let next = match scope {
+                LoadedScope::Timestamps => LoadedScope::Timestamp,
+                LoadedScope::CallFrames => LoadedScope::CallFrame,
+                _ => LoadedScope::Any,
+            };
+            items.iter().any(|item| loaded_urls_in(guard, item, next, label))
         }
         Value::Object(items) => items.iter().any(|(key, item)| {
             if FREE_FORM.contains(&key.as_str()) {
                 return false;
             }
+            if let ("url", Some(label)) = (key.as_str(), label) {
+                if matches!(scope, LoadedScope::ScriptParsed) && items.contains_key("embedderName") { return !item.is_string() }
+                if matches!(scope, LoadedScope::CallFrame) {
+                    let id = value.get("scriptId").or_else(|| value.pointer("/location/scriptId")).and_then(Value::as_str);
+                    if id.zip(item.as_str()).is_some_and(|(id, url)| label(id, url)) { return false }
+                }
+            }
             if matches!(scope, LoadedScope::StyleSheetHeader) {
+                if label.is_some() {
+                    if key == "sourceURL" && value["isInline"] == true { return !item.is_string() }
+                    if key == "sourceMapURL" && item.as_str().is_some_and(|url| url::Url::parse(url) == Err(url::ParseError::RelativeUrlWithoutBase)) { return false }
+                }
                 if key == "origin" { return !matches!(item.as_str(), Some("regular" | "user-agent" | "injected" | "inspector")) }
                 if matches!(key.as_str(), "sourceURL" | "sourceMapURL") {
                     return item.as_str().is_none_or(|url| !url.is_empty() && (guard.url(url) || guard.url(&web_socket_as_http(url))));
@@ -699,12 +730,14 @@ fn loaded_urls_in(guard: &Protected, value: &Value, scope: LoadedScope) -> bool 
                 }
             }
             let next = match (scope, key.as_str()) {
+                (LoadedScope::ScriptParsed, "stackTrace") | (LoadedScope::Paused, "asyncStackTrace") | (LoadedScope::StackTrace, "parent") => LoadedScope::StackTrace,
+                (LoadedScope::Paused | LoadedScope::StackTrace, "callFrames") => LoadedScope::CallFrames,
                 (LoadedScope::StyleSheetAdded, "header") => LoadedScope::StyleSheetHeader,
                 (_, "securityDetails") => LoadedScope::SecurityDetails,
                 (LoadedScope::SecurityDetails, "signedCertificateTimestampList") => LoadedScope::Timestamps,
                 _ => LoadedScope::Any,
             };
-            loaded_urls_in(guard, item, next)
+            loaded_urls_in(guard, item, next, label)
         }),
         _ => false,
     }

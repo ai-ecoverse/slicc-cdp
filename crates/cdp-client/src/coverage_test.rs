@@ -6,8 +6,17 @@ fn coverage_sheet(s: &str, id: &str, frame: &str) -> Value {
 
 fn coverage_profiles(s: &str) -> [Value; 2] {
     ["Profiler.consoleProfileStarted", "Profiler.consoleProfileFinished"].map(|method| {
-        json!({"method":method,"sessionId":s,"params":{"id":"profile","title":"ordinary profile","location":{"scriptId":"replay","lineNumber":0}}})
+        let mut event = json!({"method":method,"sessionId":s,"params":{"id":"profile","title":"ordinary profile","location":{"scriptId":"replay","lineNumber":0}}});
+        if method == "Profiler.consoleProfileFinished" { event["params"]["profile"] = json!({"nodes":[]}); }
+        event
     })
+}
+
+fn coverage_cpu_profile() -> Value {
+    let node = |id, script, name| json!({"id":id,"callFrame":{"scriptId":script,"functionName":name,"url":COVERAGE_URL,"lineNumber":0,"columnNumber":0}});
+    let mut root = node(1, "replay", "ordinaryFn");
+    root["children"] = json!([2,3]);
+    json!({"nodes":[root,node(2,"current","protectedFn"),node(3,"absent","unseenFn")],"startTime":0,"endTime":3,"samples":[1,2,3],"timeDeltas":[1,1,1]})
 }
 
 struct CoverageWire {
@@ -34,12 +43,15 @@ impl Transport for CoverageWire {
                 self.inbox.push_back(coverage_sheet(s, "replay", "T").to_string());
                 return self.peer.send_text(text);
             }
+            "Debugger.getScriptSource" if msg["params"]["scriptId"] == "current" => json!({"scriptSource":format!("void 0;\n//# sourceURL={COVERAGE_URL}")}),
             "Debugger.getScriptSource" => json!({"scriptSource":"ordinary source"}),
             "CSS.getStyleSheetText" => json!({"text":"ordinary sheet"}),
             "Profiler.takePreciseCoverage" | "Profiler.getBestEffortCoverage" => {
                 self.inbox.push_back(subscription_script(s, "unseen", COVERAGE_URL).to_string());
-                json!({"timestamp":123,"result":ids.map(|id| json!({"scriptId":id,"url":COVERAGE_URL,"functions":[{"functionName":id,"ranges":[{"startOffset":0,"endOffset":8,"count":2}],"isBlockCoverage":true}]}))})
+                let rows = ids.into_iter().map(|id| (id, COVERAGE_URL)).chain([("current", POPUP_SEVEN)]);
+                json!({"timestamp":123,"result":rows.map(|(id,url)| json!({"scriptId":id,"url":url,"functions":[{"functionName":id,"ranges":[{"startOffset":0,"endOffset":8,"count":2}],"isBlockCoverage":true}]})).collect::<Vec<_>>()})
             }
+            "Profiler.stop" => json!({"profile":coverage_cpu_profile()}),
             "CSS.stopRuleUsageTracking" => {
                 self.inbox.push_back(coverage_sheet(s, "unseen", "T").to_string());
                 json!({"ruleUsage":ids.map(|id| json!({"styleSheetId":id,"startOffset":0,"endOffset":8,"used":true}))})
@@ -161,30 +173,116 @@ fn coverage_ordinary_stock_commands_read_only_published_sources_and_ranges() {
 }
 
 #[test]
-fn coverage_requires_an_unaliased_script_or_sheet_even_with_an_ordinary_display_url() {
-    let (mut cdp, _, s) = coverage_seed_with(|msg| {
-        assert!(!matches!(msg["method"].as_str(), Some("Debugger.getScriptSource" | "CSS.getStyleSheetText")),
-            "unpublished source read forwarded: {msg}");
-        None
-    });
-    coverage_setup(&mut cdp, &s);
-    let mut script = subscription_script(&s, "current", COVERAGE_URL);
-    script["params"]["hasSourceURL"] = json!(true);
-    script["params"]["embedderName"] = json!(COVERAGE_URL);
-    let mut sheet = coverage_sheet(&s, "current", "T");
-    sheet["params"]["header"]["hasSourceURL"] = json!(true);
-    for (event, method, key) in [
-        (script, "Debugger.getScriptSource", "scriptId"),
-        (sheet, "CSS.getStyleSheetText", "styleSheetId"),
+fn coverage_judges_source_comments_by_the_script_embedder_or_sheet_kind() {
+    for (script, inline, alias, loaded, display, expected) in [
+        (true, false, true, "", COVERAGE_URL, true),
+        (true, false, true, COVERAGE_URL, POPUP_SEVEN, true),
+        (true, false, true, POPUP_SEVEN, COVERAGE_URL, false),
+        (true, false, true, "not a URL", COVERAGE_URL, false),
+        (true, false, true, "data:text/javascript,1", COVERAGE_URL, true),
+        (false, true, true, "", POPUP_SEVEN, true),
+        (false, false, false, "", COVERAGE_URL, true),
+        (false, false, false, "", POPUP_SEVEN, false),
+        (false, false, true, "", COVERAGE_URL, false),
     ] {
+        let (mut cdp, _, s) = if expected { coverage_seed() } else { coverage_seed_with(|msg| {
+            assert!(!matches!(msg["method"].as_str(), Some("Debugger.getScriptSource" | "CSS.getStyleSheetText")), "unpublished source read forwarded: {msg}");
+            None
+        }) };
+        coverage_setup(&mut cdp, &s);
+        let (event, method, key) = if script {
+            let mut event = subscription_script(&s, "current", display);
+            event["params"]["hasSourceURL"] = json!(alias);
+            event["params"]["embedderName"] = json!(loaded);
+            (event, "Debugger.getScriptSource", "scriptId")
+        } else {
+            let mut event = coverage_sheet(&s, "current", "T");
+            let h = &mut event["params"]["header"];
+            h["sourceURL"] = json!(display);
+            h["hasSourceURL"] = json!(alias);
+            h["isInline"] = json!(inline);
+            h["sourceMapURL"] = json!("./sheet.map");
+            (event, "CSS.getStyleSheetText", "styleSheetId")
+        };
         let mark = cdp.events.len();
-        cdp.absorb(event);
-        assert_eq!(cdp.events.len(), mark, "{method}");
-        assert!(cdp.call(method, json!({key:"current"}), Some(&s)).is_err());
+        cdp.absorb(event.clone());
+        assert_eq!(cdp.events[mark..].iter().any(|e| e["method"] == event["method"]), expected, "{event}");
+        let source = cdp.call(method, json!({key:"current"}), Some(&s));
+        assert_eq!(source.is_ok(), expected, "{event}");
+        if script && loaded.is_empty() {
+            assert_eq!(source.unwrap()["scriptSource"], format!("void 0;\n//# sourceURL={COVERAGE_URL}"));
+        }
+        if script {
+            for method in ["Profiler.takePreciseCoverage", "Profiler.getBestEffortCoverage"] {
+                let sample = cdp.call(method, json!({}), Some(&s)).unwrap();
+                assert_eq!(sample["result"].as_array().unwrap().iter().filter(|r| r[key] == "current").count(), usize::from(expected), "{method}: {event}");
+            }
+        } else {
+            let sample = cdp.call("CSS.stopRuleUsageTracking", json!({}), Some(&s)).unwrap();
+            assert_eq!(sample["ruleUsage"].as_array().unwrap().iter().any(|r| r[key] == "current"), expected, "{event}");
+        }
     }
-    coverage_sample(&mut cdp, &s, "replay");
-    let best = cdp.call("Profiler.getBestEffortCoverage", json!({}), Some(&s)).unwrap();
-    assert!(!best["result"].as_array().unwrap().iter().any(|row| row["scriptId"] == "current"));
+}
+
+#[test]
+fn coverage_source_comments_cannot_replace_a_failed_page_read() {
+    let (mut cdp, state, s) = coverage_seed();
+    coverage_setup(&mut cdp, &s);
+    state.borrow_mut().frame = PopupFrame::Error;
+    let mut eval = subscription_script(&s, "current", COVERAGE_URL);
+    eval["params"]["embedderName"] = json!("");
+    eval["params"]["hasSourceURL"] = json!(true);
+    let mut sheet = coverage_sheet(&s, "current", "T");
+    sheet["params"]["header"]["isInline"] = json!(true);
+    sheet["params"]["header"]["hasSourceURL"] = json!(true);
+    let mark = cdp.events.len();
+    cdp.absorb(eval);
+    cdp.absorb(sheet);
+    cdp.absorb(subscription_pause(&s, "replay"));
+    cdp.absorb(coverage_profiles(&s)[1].clone());
+    assert_eq!(cdp.events.len(), mark);
+    for (method, params) in [
+        ("Debugger.getScriptSource", json!({"scriptId":"replay"})),
+        ("CSS.getStyleSheetText", json!({"styleSheetId":"replay"})),
+        ("Profiler.takePreciseCoverage", json!({})),
+        ("CSS.stopRuleUsageTracking", json!({})),
+        ("Profiler.stop", json!({})),
+    ] { assert!(cdp.call(method, params, Some(&s)).is_err(), "{method}"); }
+}
+
+#[test]
+fn coverage_retirement_advances_even_before_the_first_source_observation() {
+    let (mut cdp, _, s) = coverage_seed();
+    cdp.coverage_sources.remove(&s);
+    cdp.retire_subscription_worlds(&s);
+    let event = coverage_sheet(&s, "first", "T");
+    assert_eq!(cdp.queued_subscription_world(&event), Some((1, None)));
+}
+
+#[test]
+fn cpu_profiles_keep_the_graph_but_not_unplaced_function_names() {
+    let (mut cdp, _, s) = coverage_seed();
+    cdp.call("Debugger.enable", json!({}), Some(&s)).unwrap();
+    let mut hidden = subscription_script(&s, "current", COVERAGE_URL);
+    hidden["params"]["hasSourceURL"] = json!(true);
+    hidden["params"]["embedderName"] = json!(POPUP_SEVEN);
+    cdp.absorb(hidden);
+    let mut event = coverage_profiles(&s)[1].clone();
+    event["params"]["profile"] = coverage_cpu_profile();
+    let mark = cdp.events.len();
+    cdp.absorb(event);
+    let reply = cdp.call("Profiler.stop", json!({}), Some(&s)).unwrap();
+    let check = |profile: &Value| {
+        assert_eq!(profile["nodes"][0]["callFrame"]["functionName"], "ordinaryFn");
+        assert_eq!(profile["nodes"][0]["children"], json!([2,3]));
+        assert_eq!(profile["samples"], json!([1,2,3]));
+        for name in ["protectedFn", "unseenFn"] { assert!(!profile.to_string().contains(name), "{profile}"); }
+    };
+    check(&reply["profile"]);
+    let finish = cdp.events[mark..].iter().find(|e| e["method"] == "Profiler.consoleProfileFinished").unwrap();
+    check(&finish["params"]["profile"]);
+    cdp.call("Debugger.disable", json!({}), Some(&s)).unwrap();
+    check(&cdp.call("Profiler.stop", json!({}), Some(&s)).unwrap()["profile"]);
 }
 
 #[test]

@@ -1457,7 +1457,7 @@ impl Cdp {
         self.runtime_stage(method, "forward");
         let subscription = !holder_debugger && subscriptions::command(method);
         let added = subscription && self.start_subscription(method, &params, session_id.unwrap_or(""), &checks)?;
-        let coverage = coverage::command(method).then(|| self.coverage_sequence(session_id.unwrap_or("")));
+        let coverage = coverage::filters_reply(method).then(|| self.coverage_sequence(session_id.unwrap_or("")));
         let answer = if method.ends_with(".enable") && forwarded == method {
             self.exchange_reply_code(method, sent, session_id, timeout, false, missing_method)
         } else { self.raw_call_execution(&forwarded, sent, compile_session.as_deref().or(session_id), timeout, executed) };
@@ -2110,7 +2110,7 @@ impl Cdp {
         let mut checks = Vec::new();
         if !content { return Ok(checks) }
         let runtime = method.starts_with("Runtime.");
-        let page_scope = if page_scope::content(method) || coverage::command(method) {
+        let page_scope = if page_scope::content(method) || coverage::filters_reply(method) {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() { return Err(self.refusal()) }
             let attempt_until = Instant::now() + left.min(DOCUMENT_CHECK);
@@ -5073,7 +5073,11 @@ impl Cdp {
 
     fn resource_protected(&self, session: &str, url: &str) -> bool {
         let Some(key) = self.guard.resource_key(url) else { return true };
-        self.guard.url(url) || self.protected_resources.contains(&(session.to_string(), key.clone()))
+        self.guard.url(url) || self.resource_marked(session, key)
+    }
+
+    fn resource_marked(&self, session: &str, key: String) -> bool {
+        self.protected_resources.contains(&(session.to_string(), key.clone()))
             || self.session_target(session).is_some_and(|target| self.protected_target_resources.contains(&(target, key)))
     }
 
@@ -5583,7 +5587,9 @@ impl Cdp {
                 return true;
             }
         }
-        shield::event_urls_protected(&self.guard, method, params)
+        shield::attributed_event_urls_protected(&self.guard, method, params, Some(&|id, url| {
+            value["sessionId"].as_str().is_some_and(|s| self.script_display_label(s, id, url))
+        }))
     }
 
     fn fail_seen_network(&mut self, value: &Value) {
