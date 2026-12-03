@@ -17,6 +17,8 @@ import {
   guardDiagnostics,
   observeErrorFrameSnapshot,
   observeNestedExtensionDetail,
+  reportDiagnostics,
+  traceFragmentRow,
 } from './guard-diagnostics.mjs';
 import { browserArgs, browserStartup, origins } from './guard-fixture.mjs';
 import { inboundClients } from './inbound-clients.mjs';
@@ -488,12 +490,15 @@ export async function runPartition(t, id) {
             startup.markRowStarted();
             return made;
           }
+          const metadata = { id: vector.id, target, variant, slot };
+          const fragment = traceFragmentRow(metadata);
           const trace =
+            fragment ||
             (vector.id === 'C5.paused' && target === 'own') ||
             ['C5.document', 'C5.continue-request', 'C8.iframe-error', 'C9.page-drivable'].includes(
               vector.id
             )
-              ? await guardDiagnostics(browser.wsUrl, { id: vector.id, target, variant, slot })
+              ? await guardDiagnostics(browser.wsUrl, metadata)
               : null;
           let client;
           try {
@@ -564,6 +569,7 @@ export async function runPartition(t, id) {
               browsers.delete(key);
             }
           }
+          if (fragment) trace.wrap(unguarded, 'observer');
           let diagnostic;
           if (vector.id === 'C5.guessed-id.continue-response') {
             diagnostic = {
@@ -733,7 +739,7 @@ export async function runPartition(t, id) {
         load,
         browsers: launched.length,
         deaths,
-        diagnostics: diagnostics.map(({ references, ...record }) => record),
+        diagnostics: reportDiagnostics(diagnostics, results),
       },
       null,
       2
