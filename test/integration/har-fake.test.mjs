@@ -814,7 +814,10 @@ test('HAR refuses protected and unclassifiable selected tabs before any body met
       'unclassifiable',
     ].entries()) {
       const targetId = `REFUSED${index}`;
-      backend.targets.push({ targetId, url });
+      const frame = URL.canParse(url)
+        ? undefined
+        : { id: targetId, loaderId: 'L', url, securityOrigin: '://' };
+      backend.targets.push({ targetId, url, frame });
       const result = await harCommand(
         backend.url,
         ['har-start', '--tab', targetId, '--content=embed', '--include-credentials', file],

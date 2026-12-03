@@ -75,7 +75,7 @@ export class CDPClient {
     });
   }
 
-  send(method, params, sessionId, timeout = 30000) {
+  send(method, params, sessionId, timeout = 30000, onReply) {
     if (this.#failure) return Promise.reject(this.#failure);
     if (this.#state !== 'connected' || !this.#ws) {
       return Promise.reject(new Error('CDP client is not connected\n'));
@@ -92,7 +92,7 @@ export class CDPClient {
         this.#pending.delete(id);
         reject(new Error(`${method} timed out\n`));
       }, timeout);
-      this.#pending.set(id, { resolve, reject, timer, method });
+      this.#pending.set(id, { resolve, reject, timer, method, onReply });
       try {
         this.#ws.send(JSON.stringify(message));
       } catch (err) {
@@ -158,11 +158,18 @@ export class CDPClient {
     if (!entry) return false;
     this.#pending.delete(message.id);
     clearTimeout(entry.timer);
-    if (message.error) {
-      entry.reject(new Error(`${entry.method}: ${errorText(message.error)}\n`));
-    } else {
-      entry.resolve(message.result ?? null);
+    const error = message.error
+      ? new Error(`${entry.method}: ${errorText(message.error)}\n`)
+      : undefined;
+    const result = message.result ?? null;
+    try {
+      entry.onReply?.(error, result);
+    } catch (cause) {
+      entry.reject(cause);
+      return true;
     }
+    if (error) entry.reject(error);
+    else entry.resolve(result);
     return true;
   }
 

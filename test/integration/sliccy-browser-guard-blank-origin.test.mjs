@@ -98,6 +98,7 @@ function evaluations(from, targetId) {
 }
 
 test('a discovered blank tab with a protected main-frame origin is refused before any evaluation reaches the browser', async () => {
+  assert.equal(await browser.findTab({ urlMatch: '^about:blank$' }), null);
   for (const blank of blanks) {
     const from = fake.calls.length;
     await assert.rejects(() => browser.eval({ targetId: blank.targetId }, "'blank-probe'"), {

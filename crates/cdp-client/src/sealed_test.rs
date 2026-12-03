@@ -1,0 +1,257 @@
+#[test]
+fn sealed_after_restore_is_attachable_listed_and_closable() {
+    for (failed, origin) in [(POPUP_SEVEN, "https://seven.sliccy.ai"), ("https://vault.sliccy.ai/private", "https://vault.sliccy.ai"), ("http://[", "about:blank")] {
+        let info = popup_info(failed, "private");
+        let frame = popup_error_frame(failed);
+        let mut cdp = popup_client(info.clone(), PopupFrame::Frame(frame.clone()));
+        cdp.session_targets.insert("W".into(), "P".into());
+        cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"W","params":{"type":"BackForwardCacheRestore","frame":{"id":"P","loaderId":"real","url":POPUP_SEVEN,"securityOrigin":"https://seven.sliccy.ai"}}}));
+        assert!(cdp.is_protected_target("P"));
+        cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"W","params":{"frame":frame}}));
+        assert!(!cdp.is_protected_target("P"), "{failed}");
+        let reply = cdp.call("Target.attachToTarget", json!({"targetId":"P","flatten":true}), None).unwrap();
+        let session = reply["sessionId"].as_str().unwrap();
+        let list = cdp.call("Target.getTargets", json!({}), None).unwrap();
+        let tab = list["targetInfos"].as_array().unwrap().iter().find(|i| i["targetId"] == "P").unwrap();
+        assert_eq!(tab["url"], origin);
+        assert_eq!(tab["title"], origin);
+        for method in ["Page.captureScreenshot", "Page.printToPDF", "Page.startScreencast", "DOM.getDocument", "Input.insertText"] {
+            assert!(cdp.call(method, json!({}), Some(session)).is_err(), "{method}");
+        }
+        assert!(cdp.call("Page.reload", json!({}), Some(session)).is_ok());
+        assert!(cdp.call("Target.closeTarget", json!({"targetId":"P"}), None).is_ok());
+    }
+}
+
+#[test]
+fn sealed_child_is_withheld_and_reclassified_by_its_next_read() {
+    let info = json!({"targetId":"P","type":"iframe","url":POPUP_ERROR,"parentFrameId":"O"});
+    let state = own_state(info.clone(), PopupFrame::Frame(popup_error_frame(POPUP_SEVEN)));
+    let mut cdp = own_client_from(state.clone(), &info);
+    let listing = cdp.call("Target.getTargets", json!({}), None).unwrap();
+    assert!(listing["targetInfos"].as_array().unwrap().iter().all(|i| i["targetId"] != "P"));
+    assert!(cdp.call("Target.attachToTarget", json!({"targetId":"P","flatten":true}), None).is_err());
+    let mut ordinary = popup_error_frame(POPUP_ORDINARY);
+    ordinary["loaderId"] = json!("L2");
+    state.borrow_mut().frame = PopupFrame::Frame(ordinary);
+    let listing = cdp.call("Target.getTargets", json!({}), None).unwrap();
+    assert!(listing["targetInfos"].as_array().unwrap().iter().any(|i| i["targetId"] == "P"));
+}
+
+#[test]
+fn sealed_metadata_hides_unparseable_page_and_network_urls() {
+    let failed = "http://[/sample-path?q=sample#sample-fragment";
+    let mut cdp = error_page_client_url(failed);
+    let mark = cdp.events().len();
+    error_commit(&mut cdp, failed, "://");
+    cdp.absorb(json!({"method":"Network.requestWillBeSent","sessionId":"S","params":{"requestId":"r","request":{"url":"https://example.test/"},"documentURL":failed,"urlFragment":"#sample-fragment"}}));
+    let events = &cdp.events()[mark..];
+    let commit = events.iter().find(|e| e["method"] == "Page.frameNavigated").unwrap();
+    assert_eq!(commit["params"]["frame"]["unreachableUrl"], "about:blank");
+    assert!(events.iter().all(|e| !e.to_string().contains("sample")));
+    let listed = cdp.call("Target.getTargets", json!({}), None).unwrap();
+    let tab = listed["targetInfos"].as_array().unwrap().iter().find(|i| i["targetId"] == "T").unwrap();
+    assert_eq!(tab["url"], "about:blank");
+    assert_eq!(tab["title"], "about:blank");
+}
+
+#[test]
+fn sealed_forwards_stock_setup_and_withholds_the_enable_burst() {
+    let info = own_info("https://example.test/", "ordinary");
+    let state = own_state(info.clone(), PopupFrame::Frame(json!({"id":"T","loaderId":"L0","url":info["url"],"securityOrigin":"https://example.test"})));
+    let mut cdp = own_client_from(state.clone(), &info);
+    let attached = cdp.call("Target.attachToTarget", json!({"targetId":"T","flatten":true}), None).unwrap();
+    let session = attached["sessionId"].as_str().unwrap();
+    for method in ["Runtime.enable", "Log.enable", "Network.enable", "DOM.enable", "Accessibility.enable", "Performance.enable"] {
+        cdp.call(method, json!({}), Some(session)).unwrap();
+    }
+    let mark = cdp.events().len();
+    cdp.absorb(json!({"sessionId":session,"method":"DOM.documentUpdated","params":{}}));
+    assert!(cdp.events()[mark..].iter().any(|e| e["method"] == "DOM.documentUpdated"));
+    let guard = cdp.guards["T"].clone();
+    let frame = own_error_frame("L1", POPUP_SEVEN);
+    state.borrow_mut().frame = PopupFrame::Frame(frame.clone());
+    cdp.absorb(json!({"sessionId":guard,"method":"Page.frameNavigated","params":{"frame":frame}}));
+    let forwarded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    struct Burst { session: String, peer: Box<dyn Transport>, replay: Option<String>, calls: std::rc::Rc<std::cell::RefCell<Vec<Value>>> }
+    impl Transport for Burst {
+        fn send_text(&mut self, text: &str) -> Result<(), String> {
+            let call: Value = serde_json::from_str(text).unwrap();
+            if call["sessionId"] == self.session {
+                self.calls.borrow_mut().push(call.clone());
+                let event = match call["method"].as_str() {
+                    Some("Runtime.enable") => "Runtime.executionContextCreated",
+                    Some("DOM.enable") => "DOM.documentUpdated",
+                    Some("CSS.enable") => "CSS.styleSheetAdded",
+                    Some("Log.enable") => "Log.entryAdded",
+                    Some("Audits.enable") => "Audits.issueAdded",
+                    Some("Performance.enable") => "Performance.metrics",
+                    _ => "",
+                };
+                if !event.is_empty() { self.replay = Some(json!({"sessionId":self.session,"method":event,"params":{"payload":"burst-fixture"}}).to_string()); }
+            }
+            self.peer.send_text(text)
+        }
+
+        fn recv_text(&mut self, deadline: Instant) -> Result<Option<String>, String> {
+            if self.replay.is_some() { return Ok(self.replay.take()) }
+            self.peer.recv_text(deadline)
+        }
+    }
+    let peer = std::mem::replace(&mut cdp.ws, Box::new(Pending { inbox:VecDeque::new(), answer:|_| vec![] }));
+    cdp.ws = Box::new(Burst { session:session.to_string(), peer, replay:None, calls:forwarded.clone() });
+    for (method, params) in [("Runtime.enable", json!({})), ("Network.enable", json!({})), ("Log.enable", json!({})),
+        ("Page.enable", json!({})), ("DOM.enable", json!({})), ("CSS.enable", json!({})), ("Audits.enable", json!({})), ("Performance.enable", json!({})),
+        ("Emulation.setDeviceMetricsOverride", json!({"width":800,"height":600,"deviceScaleFactor":1,"mobile":false})),
+        ("Emulation.setTouchEmulationEnabled", json!({"enabled":false})),
+        ("Target.setAutoAttach", json!({"autoAttach":true,"flatten":true,"waitForDebuggerOnStart":false}))] {
+        assert!(cdp.settled_refusal(method, &params, Some(session)).is_none(), "{method}");
+        let reply = cdp.call(method, params.clone(), Some(session)).unwrap_or_else(|e| panic!("{method}: {e}"));
+        assert_eq!(reply, json!({}), "{method}");
+        assert!(forwarded.borrow().iter().any(|c| c["method"] == method && c["params"] == params), "{method}");
+        assert!(cdp.events()[mark..].iter().all(|e| !e.to_string().contains("burst-fixture")), "{method}");
+    }
+    for method in ["Accessibility.nodesUpdated", "Debugger.scriptParsed", "Runtime.bindingCalled", "DOM.documentUpdated", "Media.playerEventsAdded", "Runtime.executionContextsCleared", "Log.entryAdded"] {
+        let mark = cdp.events().len();
+        cdp.absorb(json!({"sessionId":session,"method":method,"params":{"payload":"sample"}}));
+        assert_eq!(cdp.events().len(), mark, "{method}");
+    }
+    let frame = json!({"id":"T","loaderId":"L2","url":info["url"],"securityOrigin":"https://example.test"});
+    state.borrow_mut().frame = PopupFrame::Frame(frame.clone());
+    cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":guard,"params":{"frame":frame}}));
+    let mark = cdp.events().len();
+    cdp.absorb(json!({"sessionId":session,"method":"Audits.issueAdded","params":{"issue":{"code":"MixedContentIssue"}}}));
+    assert!(cdp.events()[mark..].iter().any(|e| e["method"] == "Audits.issueAdded"));
+}
+
+fn failed_read_fixture() -> Cdp {
+    let info = own_info("about:blank", "fixture");
+    let state = own_state(info.clone(), PopupFrame::Error);
+    let mut cdp = own_client_from(state, &info);
+    cdp.session_targets.insert("S".into(), "T".into());
+    cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"T","loaderId":"L","url":"about:blank","securityOrigin":""}}}));
+    assert!(cdp.content_blocked("S"));
+    cdp
+}
+
+#[test]
+fn sealed_page_auto_attach_binds_children_to_their_own_targets() {
+    let mut cdp = boundary_fixture();
+    let params = json!({"autoAttach":true,"flatten":true,"waitForDebuggerOnStart":false});
+    cdp.call("Target.setAutoAttach", params.clone(), Some("S")).unwrap();
+    assert!(cdp.call("Target.setAutoAttach", params.clone(), None).is_err());
+    for (target, url, shown) in [("O", POPUP_ORDINARY, true), ("P", POPUP_SEVEN, false)] {
+        let child = format!("auto-{target}");
+        let mark = cdp.events().len();
+        cdp.absorb(json!({"sessionId":"S","method":"Target.attachedToTarget","params":{"sessionId":child,"targetInfo":{"targetId":target,"type":"iframe","url":url,"parentFrameId":"F"}}}));
+        assert_eq!(cdp.events()[mark..].iter().any(|v| v["params"]["sessionId"] == child), shown);
+        if shown { assert_eq!(cdp.session_target(&child).as_deref(), Some(target)); }
+        else { assert!(cdp.blocked.contains(&child)); }
+    }
+}
+
+#[test]
+fn failed_read_dialog_is_textless_and_dismissible_once() {
+    let mut cdp = failed_read_fixture();
+    cdp.absorb(json!({"method":"Page.javascriptDialogOpening","sessionId":"S","params":{"frameId":"T","url":"about:blank","type":"prompt","message":"fixture","defaultPrompt":"fixture"}}));
+    let opening = cdp.events().last().unwrap();
+    assert_eq!(opening["method"], "Page.javascriptDialogOpening");
+    assert_eq!(opening["params"], json!({"frameId":"T","type":"prompt","url":"","message":"","defaultPrompt":""}));
+    cdp.call("Page.handleJavaScriptDialog", json!({"accept":false}), Some("S")).unwrap();
+    assert!(cdp.call("Page.handleJavaScriptDialog", json!({"accept":false}), Some("S")).is_err());
+    cdp.absorb(json!({"method":"Page.javascriptDialogClosed","sessionId":"S","params":{"frameId":"T","result":false,"userInput":"fixture"}}));
+    assert_eq!(cdp.events().last().unwrap()["params"], json!({"frameId":"T","result":false,"userInput":""}));
+}
+
+fn failed_read_network(cdp: &mut Cdp, method: &str) {
+    cdp.absorb(json!({"method":method,"sessionId":"S","params":{"requestId":"R","frameId":"T","loaderId":"L","type":"XHR","request":{"method":"POST","url":"https://example.test/path","postData":"fixture","headers":{"X":"fixture"}},"response":{"url":"https://example.test/path","status":200,"securityDetails":{"subjectName":"fixture"},"headersText":"fixture"}}}));
+}
+
+#[test]
+fn failed_read_network_uses_origins_and_withholds_payloads_including_late_events() {
+    let mut cdp = failed_read_fixture();
+    for method in ["Network.requestWillBeSent", "Network.responseReceived", "Network.loadingFinished"] {
+        failed_read_network(&mut cdp, method);
+        let e = cdp.events().last().unwrap();
+        assert_eq!(e["method"], method);
+        assert_eq!(e["params"]["request"]["method"], "POST");
+        assert_eq!(e["params"]["response"]["url"], "https://example.test");
+        assert!(!e.to_string().contains("fixture"));
+    }
+    for recovered in [false, true] {
+        if recovered { cdp.main_commit("S", &json!({"id":"T","loaderId":"L2","url":POPUP_ORDINARY,"securityOrigin":"https://example.test"})); }
+        for method in ["Network.requestWillBeSentExtraInfo", "Network.responseReceivedExtraInfo"] {
+            let mark = cdp.events().len();
+            failed_read_network(&mut cdp, method);
+            assert_eq!(cdp.events().len(), mark, "{method} recovered={recovered}");
+        }
+    }
+}
+
+#[test]
+fn recovered_pauses_check_sealed_ids_at_receipt_and_delivery() {
+    let pause = |id: &str, network: &str| json!({"method":"Fetch.requestPaused","sessionId":"S","params":{"requestId":id,"networkId":network,"frameId":"T","resourceType":"Fetch","request":{"method":"GET","url":POPUP_ORDINARY}}});
+    for inline in [true, false] {
+        let mut cdp = failed_read_fixture();
+        failed_read_network(&mut cdp, "Network.requestWillBeSent");
+        cdp.main_commit("S", &json!({"id":"T","loaderId":"L2","url":POPUP_ORDINARY,"securityOrigin":"https://example.test"}));
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        cdp.absorb(pause("queued", "later-sealed"));
+        assert_eq!(cdp.paused.len(), 1);
+        cdp.sealed_requests.insert("later-sealed".into());
+        if inline {
+            let seen = seen.clone();
+            cdp.set_decider("S", Some(Box::new(move |p| { seen.borrow_mut().push(p.request_id.clone()); crate::fetch::Decision::default() })));
+        }
+        cdp.absorb(pause("retained", "R"));
+        assert!(cdp.sealed_requests.contains("retained"));
+        assert!(!cdp.handed.contains(&("S".into(), "retained".into())));
+        cdp.absorb(pause("fresh", "new-network"));
+        if !inline {
+            let p = cdp.next_paused(Some("S"), Duration::ZERO).unwrap().unwrap();
+            seen.borrow_mut().push(p.request_id);
+            assert!(cdp.next_paused(Some("S"), Duration::ZERO).unwrap().is_none());
+        }
+        assert_eq!(*seen.borrow(), ["fresh"]);
+    }
+}
+
+#[test]
+fn failed_read_body_ids_remain_refused_after_recovery() {
+    let mut cdp = failed_read_fixture();
+    failed_read_network(&mut cdp, "Network.requestWillBeSent");
+    cdp.absorb(json!({"method":"Network.requestIntercepted","sessionId":"S","params":{"interceptionId":"I","request":{"url":"https://example.test/path"}}}));
+    for recovered in [false, true] {
+        if recovered { cdp.main_commit("S", &json!({"id":"T","loaderId":"L2","url":POPUP_ORDINARY,"securityOrigin":"https://example.test"})); }
+        for method in ["Network.getRequestPostData", "Network.getResponseBody", "Network.searchInResponseBody", "Network.streamResourceContent", "Network.replayXHR", "Audits.getEncodedResponse", "Network.getResponseBodyForInterception", "Network.takeResponseBodyForInterceptionAsStream", "Fetch.getResponseBody", "Fetch.takeResponseBodyAsStream"] {
+            let params = if method.contains("Interception") { json!({"interceptionId":"I"}) } else { json!({"requestId":"R"}) };
+            assert_eq!(cdp.admit(method, &params, Some("S")), Err(cdp.refusal()), "{method} recovered={recovered}");
+        }
+    }
+}
+
+#[test]
+fn sealed_failed_origin_read_retries_without_holding_the_page() {
+    for url in ["about:blank", "about:srcdoc", ""] {
+        for failure in [PopupFrame::Silent, PopupFrame::Error] {
+            let info = own_info(url, "private");
+            let state = own_state(info.clone(), failure);
+            let mut cdp = own_client_from(state.clone(), &info);
+            cdp.session_targets.insert("S".into(), "T".into());
+            assert!(cdp.content_blocked("S"), "{url:?}");
+            let attached = cdp.call("Target.attachToTarget", json!({"targetId":"T","flatten":true}), None).unwrap();
+            assert!(cdp.content_blocked(attached["sessionId"].as_str().unwrap()));
+            assert!(cdp.call("Target.closeTarget", json!({"targetId":"T"}), None).is_ok());
+            for (method, params) in [("Runtime.evaluate", json!({"expression":"0"})), ("Page.captureScreenshot", json!({})), ("Input.insertText", json!({"text":"a"}))] {
+                assert!(cdp.call(method, params, Some("S")).is_err(), "{url:?} {method}");
+            }
+            assert!(cdp.call_batch("DOM.describeNode", vec![json!({"nodeId":1}); 2], Some("S")).is_err());
+            assert!(cdp.call("Page.navigate", json!({"url":"https://example.test/"}), Some("S")).is_ok());
+            let listed = cdp.call("Target.getTargetInfo", json!({"targetId":"T"}), None).unwrap();
+            assert_ne!(listed["targetInfo"]["title"], "private");
+            state.borrow_mut().frame = PopupFrame::Frame(json!({"id":"T","loaderId":"L","url":url,"securityOrigin":"https://example.test"}));
+            assert!(cdp.call("Runtime.evaluate", json!({"expression":"0"}), Some("S")).is_ok());
+            assert!(!cdp.content_blocked("S"));
+        }
+    }
+}

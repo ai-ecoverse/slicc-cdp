@@ -97,15 +97,21 @@ const INSTALL: &str = "Page.addScriptToEvaluateOnNewDocument";
 struct Wire {
     sent: std::rc::Rc<std::cell::RefCell<Vec<Value>>>,
     inbox: std::collections::VecDeque<String>,
-    during_tree: Vec<Value>,
+    during: (&'static str, Vec<Value>),
+    replies: std::collections::VecDeque<(Value, Option<Value>)>,
 }
 
 impl Transport for Wire {
     fn send_text(&mut self, text: &str) -> Result<(), String> {
         let command: Value = serde_json::from_str(text).unwrap();
         self.sent.borrow_mut().push(command.clone());
-        let result = if command["method"] == "Page.getFrameTree" {
-            for event in self.during_tree.drain(..) { self.inbox.push_back(event.to_string()); }
+        if command["method"] == self.during.0 {
+            for event in self.during.1.drain(..) { self.inbox.push_back(event.to_string()); }
+        }
+        let result = if let Some((reply, event)) = self.replies.pop_front() {
+            if let Some(event) = event { self.inbox.push_back(event.to_string()); }
+            reply
+        } else if command["method"] == "Page.getFrameTree" {
             attach_tree()
         } else if command["method"] == INSTALL { json!({"identifier":"1"}) } else { json!({}) };
         self.inbox.push_back(json!({"id":command["id"],"sessionId":command["sessionId"],"result":result}).to_string());
@@ -124,8 +130,16 @@ fn attach_tree() -> Value {
 }
 
 fn attach_client(during_tree: Vec<Value>) -> (Cdp, std::rc::Rc<std::cell::RefCell<Vec<Value>>>) {
+    client_with_events("Page.getFrameTree", during_tree)
+}
+
+fn client_with_events(method: &'static str, events: Vec<Value>) -> (Cdp, std::rc::Rc<std::cell::RefCell<Vec<Value>>>) {
+    wire_client(method, events, Default::default())
+}
+
+fn wire_client(method: &'static str, events: Vec<Value>, replies: std::collections::VecDeque<(Value, Option<Value>)>) -> (Cdp, std::rc::Rc<std::cell::RefCell<Vec<Value>>>) {
     let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    (Cdp::from_transport(Box::new(Wire { sent: sent.clone(), inbox: Default::default(), during_tree })), sent)
+    (Cdp::from_transport(Box::new(Wire { sent: sent.clone(), inbox: Default::default(), during: (method, events), replies })), sent)
 }
 
 fn child_committed_during_tree_read() -> Value {
@@ -196,6 +210,188 @@ fn eval_attach_refuses_when_the_epoch_moves_and_the_target_is_content_blocked() 
     let (mut cdp, sent) = attach_client(vec![child_committed_during_tree_read()]);
     seal(&mut cdp);
     assert_refused_and_uninstalled(&mut cdp, &sent, "both");
+}
+
+#[test]
+fn eval_attach_replays_only_for_a_committed_ordinary_root_with_the_requested_loader() {
+    let load = json!({"sessionId":"S","method":"Page.loadEventFired","params":{"timestamp":1}});
+    let (mut cdp, sent) = client_with_events("Runtime.disable", vec![load]);
+    cdp.session_targets.insert("S".into(), "PAGE".into());
+    cdp.targets.insert("PAGE".into(), json!({"targetId":"PAGE","type":"page","url":"https://ordinary.test/"}));
+    let quiet = |cdp: &mut Cdp, loader, case| {
+        let replay = cdp.eval_attach_replay_contexts("S", loader);
+        assert_eq!(replay, Ok(None), "{case}: {:?}", methods(&sent));
+        assert!(sent.borrow().is_empty(), "{case}: {:?}", methods(&sent));
+    };
+    let root = &attach_tree()["frameTree"]["frame"];
+    cdp.main_commit("S", root);
+    quiet(&mut cdp, "OTHER", "loader mismatch");
+    cdp.documents.get_mut("PAGE").unwrap().navigating = true;
+    quiet(&mut cdp, "LROOT", "navigating");
+
+    let error = json!({"id":"ROOT","loaderId":"ERR","url":"chrome-error://chromewebdata/","securityOrigin":"://","unreachableUrl":"https://vault.sliccy.ai/"});
+    cdp.main_commit("S", &error);
+    assert!(cdp.sealed_session("S"));
+    quiet(&mut cdp, "ERR", "sealed root");
+    cdp.main_commit("S", &json!({"id":"ROOT","loaderId":"BLANK","url":"about:blank","securityOrigin":""}));
+    cdp.note_origin_read("PAGE", true, None);
+    assert!(cdp.failed_read_session("S"));
+    quiet(&mut cdp, "BLANK", "failed origin read");
+
+    cdp.main_commit("S", root);
+    let mut child = error;
+    child["id"] = json!("CHILD");
+    child["parentId"] = json!("ROOT");
+    cdp.absorb(json!({"sessionId":"S","method":"Page.frameNavigated","params":{"frame":child}}));
+    assert!(!cdp.content_blocked("S") && cdp.sealed_event_session("S"));
+    quiet(&mut cdp, "LROOT", "sealed child on ordinary root");
+    cdp.absorb(child_committed_during_tree_read());
+
+    let before = cdp.events().len();
+    assert_eq!(cdp.eval_attach_replay_contexts("S", "LROOT"), Ok(Some(before + 1)));
+    assert_eq!(cdp.events()[before]["method"], "Page.loadEventFired");
+    assert_eq!(methods(&sent), ["Runtime.disable", "Runtime.enable"]);
+    assert!(sent.borrow().iter().all(|call| call["sessionId"] == "S"));
+}
+
+#[test]
+fn eval_attach_replay_measures_the_private_tree_while_the_client_has_a_sealed_child() {
+    let mut sealed = attach_tree();
+    let frame = &mut sealed["frameTree"]["childFrames"][0]["frame"];
+    frame["url"] = json!("chrome-error://chromewebdata/");
+    frame["securityOrigin"] = json!("://");
+    frame["unreachableUrl"] = json!("https://vault.sliccy.ai/");
+    let child_commit = json!({"sessionId":"OOP","method":"Page.frameNavigated","params":{"frame":frame}});
+    let omitted = json!({"frameTree":{"frame":sealed["frameTree"]["frame"]}});
+    let mut listed = sealed.clone();
+    listed["frameTree"]["childFrames"][0]["frame"]["unreachableUrl"] = json!("https://ordinary.test/missing");
+    let page = json!({"targetId":"PAGE","type":"page","url":"https://ordinary.test/"});
+    let sibling = json!({"targetId":"SIBLING","parentFrameId":"ROOT","type":"iframe","url":"https://ordinary.test/"});
+    let replies = [
+        (json!({"targetInfos":[page,sibling]}), None),
+        (listed, None),
+        (json!({"frameTree":bounds_node("SIBLING")}), Some(child_commit.clone())),
+        (json!({"targetInfos":[page]}), None),
+        (omitted, None),
+    ];
+    let (mut cdp, sent) = wire_client("", Vec::new(), replies.into());
+    cdp.targets.insert("PAGE".into(), page);
+    cdp.targets.insert("SIBLING".into(), sibling);
+    cdp.page_scope_owners.insert("ROOT".into(), "PAGE".into());
+    cdp.session_targets.insert("S".into(), "PAGE".into());
+    cdp.session_targets.insert("OOP".into(), "CHILD".into());
+    cdp.guards.insert("SIBLING".into(), "GS".into());
+    cdp.guard_sessions.insert("GS".into());
+    cdp.guards.insert("PAGE".into(), "G".into());
+    cdp.guard_sessions.insert("G".into());
+    cdp.main_commit("G", &sealed["frameTree"]["frame"]);
+    cdp.absorb(child_commit);
+    cdp.record_frames(&sealed, "S");
+    cdp.runtime_preparing = true;
+    for present in [true, false] {
+        cdp.runtime_probe.clear();
+        assert!(cdp.frame_verified("ROOT") && cdp.sealed_event_session("S"));
+        assert!(cdp.sealed_children.contains_key("CHILD"));
+        let replay = cdp.eval_attach_replay_contexts("S", "LROOT").unwrap();
+        assert!(cdp.runtime_probe.iter().any(|p| p["category"] == "page-proof-complete"));
+        assert_eq!(cdp.eval_attach_committed_root("S", "LROOT"), Some("ROOT"));
+        assert_eq!(replay, (!present).then_some(cdp.events().len()));
+        let commands = sent.take();
+        let observed: Vec<_> = commands.iter().map(|c| (c["method"].as_str().unwrap(), c["sessionId"].as_str())).collect();
+        let mut expected = vec![("Target.getTargets", None), ("Page.getFrameTree", Some("G"))];
+        if present { expected.push(("Page.getFrameTree", Some("GS"))); }
+        else { expected.extend([("Runtime.disable", Some("S")), ("Runtime.enable", Some("S"))]); }
+        assert_eq!(observed, expected);
+    }
+}
+
+fn commit_frame(cdp: &mut Cdp, session: &str, frame: &Value) {
+    cdp.absorb(json!({"sessionId":session,"method":"Page.frameNavigated","params":{"frame":frame}}));
+}
+
+fn private_tree(cdp: &mut Cdp, tree: &Value) -> Result<(), String> {
+    cdp.confirm_child_retirements("G", tree);
+    cdp.verify_document_order(tree, Some("G"))
+}
+
+fn missing_sealed_child_after_root_change() -> (Cdp, Value, Value) {
+    let (mut cdp, _) = client_with_events("", Vec::new());
+    cdp.session_targets.insert("S".into(), "PAGE".into());
+    cdp.guards.insert("PAGE".into(), "G".into());
+    cdp.guard_sessions.insert("G".into());
+    let root = bounds_node("ROOT")["frame"].clone();
+    let mut next = root.clone();
+    next["loaderId"] = json!("NEXT");
+    let child = json!({"id":"CHILD","parentId":"ROOT","loaderId":"ERR","url":"chrome-error://chromewebdata/","securityOrigin":"://","unreachableUrl":"https://vault.sliccy.ai/"});
+    let fresh = json!({"frameTree":{"frame":next}});
+    commit_frame(&mut cdp, "S", &root);
+    commit_frame(&mut cdp, "G", &next);
+    commit_frame(&mut cdp, "S", &child);
+    assert!(private_tree(&mut cdp, &fresh).is_err());
+    commit_frame(&mut cdp, "S", &next);
+    (cdp, fresh, child)
+}
+
+#[test]
+fn missing_sealed_child_needs_a_replacement_on_its_own_stream_and_the_current_private_tree() {
+    let (mut cdp, fresh, child) = missing_sealed_child_after_root_change();
+    let key = ("PAGE".into(), "S".into(), "CHILD".into());
+    let mut present = fresh.clone();
+    present["frameTree"]["childFrames"] = json!([{"frame":child}]);
+    private_tree(&mut cdp, &present).unwrap();
+    assert!(cdp.unchecked_documents.contains_key(&key));
+    assert!(private_tree(&mut cdp, &fresh).is_err());
+    assert!(cdp.unchecked_documents.contains_key(&key));
+    commit_frame(&mut cdp, "S", &child);
+    commit_frame(&mut cdp, "S", &fresh["frameTree"]["frame"]);
+    assert!(private_tree(&mut cdp, &fresh).is_err());
+    cdp.absorb(json!({"sessionId":"S","method":"Page.frameDetached","params":{"frameId":"CHILD","reason":"remove"}}));
+    private_tree(&mut cdp, &fresh).unwrap();
+}
+
+#[test]
+fn missing_sealed_child_with_a_live_iframe_owner_is_not_retired_on_root_change() {
+    for target in ["CHILD", "IFRAME"] {
+        let (mut cdp, fresh, _) = missing_sealed_child_after_root_change();
+        cdp.absorb(json!({"method":"Target.targetCreated","params":{"targetInfo":{"targetId":target,"type":"iframe","parentFrameId":"ROOT","url":"https://ordinary.test/"}}}));
+        if target != "CHILD" { cdp.iframe_own_frames.insert("CHILD".into(), target.into()); }
+        assert!(private_tree(&mut cdp, &fresh).is_err(), "live {target}");
+        cdp.absorb(json!({"method":"Target.targetDestroyed","params":{"targetId":target}}));
+        private_tree(&mut cdp, &fresh).unwrap();
+    }
+}
+
+#[test]
+fn a_peer_remove_receipt_cannot_retire_a_sealed_child_that_is_still_present() {
+    for presence in ["tree", "target", "alias"] {
+        let (mut cdp, fresh, child) = missing_sealed_child_after_root_change();
+        commit_frame(&mut cdp, "S", &child);
+        cdp.absorb(json!({"sessionId":"G","method":"Page.frameDetached","params":{"frameId":"CHILD","reason":"remove"}}));
+        cdp.confirm_child_retirements("S", &fresh);
+        let key = ("PAGE".into(), "S".into(), "CHILD".into());
+        assert!(cdp.unchecked_documents[&key].retirement.is_some());
+        if presence == "tree" {
+            let mut present = fresh.clone();
+            present["frameTree"]["childFrames"] = json!([{"frame":child}]);
+            private_tree(&mut cdp, &present).unwrap();
+        } else {
+            let target = if presence == "target" { "CHILD" } else { "OOPIF" };
+            cdp.absorb(json!({"method":"Target.targetInfoChanged","params":{"targetInfo":{"targetId":target,"type":"iframe","parentFrameId":"ROOT","url":"https://ordinary.test/"}}}));
+            if presence == "alias" { cdp.note_iframe_own_frame(target, "CHILD"); }
+        }
+        assert!(private_tree(&mut cdp, &fresh).is_err(), "{presence}");
+        assert!(cdp.unchecked_documents.contains_key(&key));
+    }
+}
+
+#[test]
+fn a_private_listing_of_another_child_loader_does_not_cancel_the_root_change() {
+    let (mut cdp, fresh, mut child) = missing_sealed_child_after_root_change();
+    child["loaderId"] = json!("REPLACED");
+    let mut present = fresh.clone();
+    present["frameTree"]["childFrames"] = json!([{"frame":child}]);
+    assert!(private_tree(&mut cdp, &present).is_err());
+    private_tree(&mut cdp, &fresh).unwrap();
 }
 
 #[test]

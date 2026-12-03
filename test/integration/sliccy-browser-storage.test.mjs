@@ -28,7 +28,13 @@ test('sliccy:browser localStorage preserves stored strings', async () => {
       calls.push(message);
       const { id, method, params, sessionId } = message;
       let result = {};
-      if (method === 'Target.attachToTarget') {
+      if (method === 'Target.getTargets') {
+        result = {
+          targetInfos: [{ type: 'page', url: 'https://ordinary.test/', targetId: 'tab' }],
+        };
+      } else if (method === 'Page.getFrameTree') {
+        result = { frameTree: { frame: { id: 'tab', url: 'https://ordinary.test/' } } };
+      } else if (method === 'Target.attachToTarget') {
         assert.deepEqual(params, { targetId: 'tab', flatten: true });
         result = { sessionId: 'session' };
       } else {

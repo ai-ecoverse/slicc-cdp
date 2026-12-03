@@ -1,5 +1,5 @@
 import { connect } from './connect.js';
-import { isProtectedUrl } from './guard.js';
+import { refusal as catalogRefusal, isProtectedUrl } from './guard.js';
 import { socketClass } from './socket.js';
 
 const ENABLE_TIMEOUT_MS = 10000;
@@ -218,8 +218,8 @@ async function refuse(hold, dialog, outcome) {
   return false;
 }
 
-export function refusal(targetId) {
-  return `browser: tab ${targetId} is showing a dialog this script may not answer, because its page isn't a verified ordinary page. The page waits until the dialog is answered in the browser, or the tab is reloaded or closed.`;
+export function refusal() {
+  return catalogRefusal('dialog.unavailable');
 }
 
 function fallback(type) {

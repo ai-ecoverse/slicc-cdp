@@ -627,6 +627,7 @@ fn page_scope_prepare_retry_ignores_leftover_records_but_not_error_urls() {
             }),
             epoch: 0,
             root: Some(("T".into(), "L0".into())),
+            retirement: None,
         },
     );
     assert!(cdp.page_scope_prepare_retry_allowed("DOM.describeNode", Some(&session)));

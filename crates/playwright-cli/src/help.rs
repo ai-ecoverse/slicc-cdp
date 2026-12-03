@@ -215,7 +215,7 @@ fn implemented_page(name: &str) -> Option<String> {
             "network-state-set <state>",
             &[
                 "Set the browser network state to online or offline",
-                "The state is saved with the session. Offline applies to each tab while a later command is attached to it.",
+                "The state is saved with the session. Offline applies to each tab while a later command is attached to it. During goto from a sealed error page or a blank, srcdoc or empty document sealed by a failed origin read, offline is applied only after the ordinary destination loads, even if saved routes are already armed.",
             ],
             &[("<state>", "set to \"offline\" to simulate offline mode, \"online\" to restore network connectivity")],
             &[],
@@ -724,7 +724,7 @@ fn implemented_page(name: &str) -> Option<String> {
             &[
                 "Mock network requests matching a URL pattern",
                 "",
-                "Routes are saved with the session and apply while a later command is attached to a tab. Requests to seven's origins and the vault are never routed. Cookies are added from the browser's cookie jar after a route runs, so --remove-header cannot drop them.",
+                "Routes are saved with the session and apply while a later command is attached to a tab. On goto from a confirmed sealed error page to an ordinary HTTP(S) destination, routes are armed after the destination loads. If only a failed origin read seals a blank, srcdoc or empty document, routes can be armed before goto navigates. Matching ordinary requests paused while the source is sealed, including the destination document request, continue without calling a route. A pause tied to a request ID recorded on the sealed source still bypasses routes after commit. Fresh matching requests from the committed ordinary destination can use the route. Requests to seven's origins and the vault are never routed. Cookies are added from the browser's cookie jar after a route runs, so --remove-header cannot drop them.",
             ],
             &[("<pattern>", "url pattern to match (e.g., \"**/api/users\")")],
             &[

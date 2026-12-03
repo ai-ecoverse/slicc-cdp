@@ -13,12 +13,12 @@ import {
 import { resolveCdpEndpoint } from './discover.js';
 import { buildBrowserFetchScript } from './fetch-script.js';
 import {
+  documentDecision,
+  documentRefusal,
   dropProtectedCookies,
-  inheritingDocumentUrl,
-  isProtectedDocument,
-  isProtectedHost,
   isProtectedUrl,
   REFUSAL,
+  refusal,
   refuseProtected,
 } from './guard.js';
 import { version } from './version.js';
@@ -49,7 +49,7 @@ const RECORDER = `(() => {
 })()`;
 
 let opening;
-let guarded = false;
+let discovered = false;
 let endpoint;
 const sessions = new Map();
 const tabsBySession = new Map();
@@ -72,7 +72,7 @@ function openClient() {
   if (!opening) {
     opening = openResolved().catch((error) => {
       opening = undefined;
-      guarded = false;
+      discovered = false;
       throw error;
     });
   }
@@ -82,12 +82,12 @@ function openClient() {
 async function openResolved() {
   const explicit = process.env.SLICC_CDP_URL;
   if (typeof explicit === 'string' && explicit.trim().length > 0) {
-    guarded = false;
+    discovered = false;
     endpoint = explicit.trim();
     return connect();
   }
   const { url } = await resolveCdpEndpoint();
-  guarded = true;
+  discovered = true;
   endpoint = url;
   return connect({ url });
 }
@@ -104,18 +104,113 @@ async function liveInfo(tab) {
 }
 
 async function urlOf(tab) {
+  return (await liveInfo(tab))?.url ?? '';
+}
+
+async function readRoot(targetId) {
+  const cached = sessions.get(targetId);
+  const client = await openClient();
+  const sessionId = cached ?? (await client.attach(targetId).catch(() => undefined));
+  if (!sessionId) return { originRead: 'failed' };
+  try {
+    const result = await client.send('Page.getFrameTree', {}, sessionId);
+    const root = result?.frameTree?.frame;
+    return root ? frameFacts(root) : { originRead: 'ok' };
+  } catch {
+    return { originRead: 'failed' };
+  } finally {
+    if (!cached) await client.send('Target.detachFromTarget', { sessionId }).catch(() => undefined);
+  }
+}
+
+function decisionForEvidence(info, root) {
+  const reported = documentDecision(
+    { ...root, url: info.url, type: info.type, contextOrigin: info.securityOrigin },
+    discovered
+  );
+  if (reported.denied) return reported;
+  const observed = documentDecision(root, discovered, true);
+  if (observed.denied) return observed;
+  return reported.contentDenied
+    ? reported
+    : observed.contentDenied
+      ? observed
+      : (root.seal ?? reported);
+}
+
+function replacedRoot(known, read) {
+  return (
+    known?.frameId &&
+    read.frameId &&
+    (known.frameId !== read.frameId || (read.loaderId && known.loaderId !== read.loaderId))
+  );
+}
+
+function rootEvidence(known, read, info) {
+  if (!known || replacedRoot(known, read)) return { url: info.url, ...read };
+  return {
+    ...known,
+    ...read,
+    loaderId: read.loaderId || known.loaderId,
+    securityOrigin: read.securityOrigin ?? known.securityOrigin,
+  };
+}
+
+async function inspectedDecision(info) {
+  const { targetId } = info;
+  const gen = documentGens.get(targetId);
+  const prior = documents.get(targetId);
+  const read = await readRoot(targetId);
+  const known = documents.get(targetId);
+  if (gen !== documentGens.get(targetId)) return decisionForEvidence(info, known ?? info);
+  const root = rootEvidence(
+    prior ?? (read.originRead === 'failed' ? undefined : known),
+    read,
+    info
+  );
+  const reported = known && known !== prior ? (known.reported ?? known) : info;
+  return applyDocumentUrl(targetId, root, reported);
+}
+
+async function tabDecision(info, { listed = false, inspect = false } = {}) {
+  if (!info) return { denied: refusal('session.invalid') };
+  if (discovered && info.type !== 'page') return { denied: refusal('session.pageOnly') };
+  const { targetId } = info;
+  if (documentRefusal(info, discovered) || listed) {
+    const decision = await inspectedDecision(info);
+    if (decision.denied || decision.contentDenied || listed) return decision;
+  }
+  if (inspect && !sessions.has(targetId)) await sessionFor(targetId, info);
+  return documents.get(targetId) ?? {};
+}
+
+function visibleTab(info, origin) {
+  return {
+    targetId: info.targetId,
+    url: origin ?? info.url,
+    title: origin !== undefined ? '' : info.title,
+  };
+}
+
+async function checkTab(tab, inspect = true, forwarding = false) {
   const info = await liveInfo(tab);
-  if (info?.type !== 'page') return '';
-  return typeof info.url === 'string' ? info.url : '';
+  const targetId = info?.targetId;
+  if (inspect && sessions.has(targetId) && needsOriginRetry(targetId, forwarding)) {
+    await readSessionTree(await openClient(), targetId, sessions.get(targetId));
+  }
+  const decision = await tabDecision(info, { inspect });
+  const denied =
+    decision.denied ?? decision.contentDenied ?? (forwarding && forwardingRefusal(targetId));
+  if (denied) throw new Error(denied);
 }
 
 async function withGuardedTab(tab, work) {
-  await openClient();
-  if (!guarded) return targeting(tab, work);
-  refuseProtected(await urlOf(tab));
-  const result = await targeting(tab, work);
-  refuseProtected(await urlOf(tab));
-  return result;
+  return targeting(tab, async () => {
+    await checkTab(tab);
+    const result = await work();
+    await checkTab(tab, false);
+    return result;
+  });
 }
 
 async function targeting(tab, work) {
@@ -151,7 +246,7 @@ function closeIdle() {
   if (active > 0 || subscribers.size > 0 || !opening) return;
   const closing = opening;
   opening = undefined;
-  guarded = false;
+  discovered = false;
   sessions.clear();
   tabsBySession.clear();
   sockets.clear();
@@ -178,7 +273,7 @@ function ignoreMethod(prefix) {
   };
 }
 
-async function sessionFor(targetId) {
+async function sessionFor(targetId, info) {
   const client = await openClient();
   const cached = sessions.get(targetId);
   if (cached) {
@@ -188,7 +283,9 @@ async function sessionFor(targetId) {
   listen(client);
   const sessionId = await client.attach(targetId);
   tabsBySession.set(sessionId, targetId);
-  if (guarded) forgetDocument(targetId);
+  const previous = documents.get(targetId);
+  forgetDocument(targetId);
+  if (previous?.originRead) documents.set(targetId, previous);
   await client.send('Page.enable', {}, sessionId).catch(ignoreMethod('Page.enable:'));
   await client.send('Runtime.enable', {}, sessionId).catch(ignoreMethod('Runtime.enable:'));
   await client.send('Network.enable', {}, sessionId).catch((error) => {
@@ -196,8 +293,9 @@ async function sessionFor(targetId) {
     networkless.set(sessionId, error.message);
   });
   sessions.set(targetId, sessionId);
-  if (guarded) await seedDocumentClass(client, targetId, sessionId);
-  if (guarded) await seedFrameTree(client, targetId, sessionId);
+  await seedDocumentClass(client, targetId, sessionId);
+  if (info && !documents.has(targetId)) applyDocumentUrl(targetId, info);
+  await readSessionTree(client, targetId, sessionId);
   await hold(endpoint, targetId);
   return { client, sessionId };
 }
@@ -208,11 +306,12 @@ function listen(client) {
   client.on('Network.webSocketCreated', (message) => {
     const { requestId, url } = message?.params ?? {};
     if (typeof requestId !== 'string' || typeof url !== 'string') return;
-    if (guarded) {
-      const targetId = tabsBySession.get(message.sessionId);
-      if (targetId === undefined || !tabOrdinary(targetId)) return;
-    }
-    sockets.set(socketKey(message.sessionId, requestId), url);
+    const targetId = tabsBySession.get(message.sessionId);
+    if (targetId === undefined) return;
+    sockets.set(
+      socketKey(message.sessionId, requestId),
+      documents.get(targetId)?.denied || documents.get(targetId)?.contentDenied ? null : url
+    );
   });
   client.on('Network.webSocketClosed', (message) => {
     const key = socketKey(message?.sessionId, message?.params?.requestId);
@@ -221,20 +320,19 @@ function listen(client) {
   });
   client.on('Network.webSocketFrameReceived', (message) => dispatchFrame(message));
   client.on('Network.webSocketFrameSent', (message) => void learnUrl(client, message));
-  if (guarded) {
-    client.on('Page.frameNavigated', (message) => onFrameNavigated(message));
-    client.on('Page.frameAttached', (message) => onFrameAttached(message));
-    client.on('Page.frameDetached', (message) => onFrameDetached(message));
-    client.on('Page.navigatedWithinDocument', (message) => onNavigatedWithinDocument(message));
-    client.on('Target.targetInfoChanged', (message) => onTargetInfo(message?.params?.targetInfo));
-    client.on('Target.targetCreated', (message) => onTargetInfo(message?.params?.targetInfo));
-    client.on('Target.detachedFromTarget', (message) => onSessionEnded(message));
-    client.on('Target.targetDestroyed', (message) => onTargetGone(message?.params?.targetId));
-    client.on('Target.targetCrashed', (message) => onTargetGone(message?.params?.targetId));
-    client.on('Inspector.targetCrashed', (message) => onSessionEnded(message));
-    client.on('Inspector.detached', (message) => onSessionEnded(message));
+  client.on('Page.frameNavigated', (message) => onFrameNavigated(message));
+  client.on('Page.frameAttached', (message) => onFrameAttached(message));
+  client.on('Page.frameDetached', (message) => onFrameDetached(message));
+  client.on('Page.navigatedWithinDocument', (message) => onNavigatedWithinDocument(message));
+  client.on('Target.targetInfoChanged', (message) => onTargetInfo(message?.params?.targetInfo));
+  client.on('Target.targetCreated', (message) => onTargetInfo(message?.params?.targetInfo));
+  client.on('Target.detachedFromTarget', (message) => onSessionEnded(message));
+  client.on('Target.targetDestroyed', (message) => onTargetGone(message?.params?.targetId));
+  client.on('Target.targetCrashed', (message) => onTargetGone(message?.params?.targetId));
+  client.on('Inspector.targetCrashed', (message) => onSessionEnded(message));
+  client.on('Inspector.detached', (message) => onSessionEnded(message));
+  if (discovered)
     void client.send('Target.setDiscoverTargets', { discover: true }).catch(() => undefined);
-  }
 }
 
 function socketKey(sessionId, requestId) {
@@ -249,11 +347,16 @@ function dispatchFrame(message) {
   if (targetId === undefined) return;
   const key = socketKey(message.sessionId, params.requestId);
   const url = sockets.get(key);
+  if (forwardingRefusal(targetId)) return;
+  if (url === null) {
+    if (discovered) noteUnknownDrop(targetId);
+    return;
+  }
   if (typeof url === 'string') {
     route(targetId, url, response.payloadData, () => true);
     return;
   }
-  if (guarded) {
+  if (discovered) {
     noteUnknownDrop(targetId);
     return;
   }
@@ -272,8 +375,8 @@ function noteUnknownDrop(targetId) {
 }
 
 function route(targetId, url, raw, which) {
-  if (guarded && (typeof url !== 'string' || isProtectedUrl(url))) return;
-  if (guarded && !tabOrdinary(targetId)) return;
+  if (typeof url === 'string' && isProtectedUrl(url, discovered)) return;
+  if (forwardingRefusal(targetId)) return;
   for (const sub of subscribers.values()) {
     if (sub.targetId !== targetId || !which(sub) || !urlMatches(sub, url)) continue;
     const body = parseFrame(raw, sub.filter?.parseAs);
@@ -295,24 +398,37 @@ function clearTabSockets(targetId) {
   }
   const current = sessions.get(targetId);
   if (typeof current === 'string') sessionIds.add(current);
-  for (const key of [...sockets.keys()]) {
+  for (const key of new Set([...sockets.keys(), ...held.keys()])) {
     const at = key.indexOf(' ');
     const sessionId = at === -1 ? key : key.slice(0, at);
     if (!sessionIds.has(sessionId)) continue;
-    sockets.delete(key);
+    sockets.set(key, null);
     held.delete(key);
   }
 }
 
-function setDocumentClass(targetId, protectedDocument) {
-  if (!guarded) return;
-  const next = protectedDocument ? 'protected' : 'ordinary';
-  documents.set(targetId, next);
-  if (next !== 'protected') return;
-  queueMicrotask(() => {
+function classifiedFacts(facts, decision) {
+  const seal =
+    facts.seal ?? (decision.contentDenied && facts.originRead !== 'failed' ? decision : undefined);
+  const { denied, contentDenied, origin } =
+    decision.denied || decision.contentDenied ? decision : (seal ?? decision);
+  return { ...facts, denied, contentDenied, origin, seal };
+}
+
+function applyDocumentUrl(targetId, facts, reported) {
+  const decision = decisionForEvidence(reported ?? facts, facts);
+  const notice = reported && {
+    url: reported.url,
+    type: reported.type,
+    securityOrigin: reported.securityOrigin,
+  };
+  const current = classifiedFacts({ ...facts, reported: notice }, decision);
+  documents.set(targetId, current);
+  if (current.denied || current.contentDenied) {
     clearTabSockets(targetId);
     dropSubscribers(targetId);
-  });
+  }
+  return current;
 }
 
 function bumpDocumentGen(targetId) {
@@ -327,35 +443,41 @@ function forgetDocument(targetId) {
   bumpDocumentGen(targetId);
 }
 
-function tabOrdinary(targetId) {
-  if (documents.get(targetId) !== 'ordinary') return false;
-  const kids = childFrames.get(targetId);
-  if (!kids) return true;
-  for (const cls of kids.values()) {
-    if (cls !== 'ordinary') return false;
+function needsOriginRetry(targetId, forwarding) {
+  const needsRead = (frame) =>
+    frame?.originRead === 'failed' && (frame.denied || frame.contentDenied);
+  return (
+    needsRead(documents.get(targetId)) ||
+    (forwarding && [...(childFrames.get(targetId)?.values() ?? [])].some(needsRead))
+  );
+}
+
+function forwardingRefusal(targetId) {
+  const doc = documents.get(targetId);
+  const main = doc?.denied ?? doc?.contentDenied;
+  if (main) return main;
+  for (const frame of childFrames.get(targetId)?.values() ?? []) {
+    const denied = frame?.denied ?? frame?.contentDenied;
+    if (denied) return denied;
   }
-  return true;
+  return undefined;
 }
 
-function clearChildFrames(targetId) {
-  childFrames.delete(targetId);
-}
-
-function setChildFrameClass(targetId, frameId, next) {
-  if (!guarded || typeof frameId !== 'string') return;
+function setChildFrame(targetId, frameId, facts) {
   let kids = childFrames.get(targetId);
   if (!kids) {
     kids = new Map();
     childFrames.set(targetId, kids);
   }
-  kids.set(frameId, next);
-  if (next !== 'protected') return;
-  clearTabSockets(targetId);
-  dropSubscribers(targetId);
+  if (!facts && kids.has(frameId)) return;
+  const known = kids.get(frameId);
+  if (known?.loaderId && facts?.loaderId === known.loaderId)
+    facts = rootEvidence(known, facts, facts);
+  const child = facts && { ...facts, type: 'iframe' };
+  kids.set(frameId, child && classifiedFacts(child, documentDecision(child, discovered, true)));
 }
 
 function scheduleFrameTreeRead(targetId) {
-  if (!guarded) return;
   let state = frameTreeReads.get(targetId);
   if (!state) {
     state = { dirty: false, running: false };
@@ -373,19 +495,13 @@ async function runFrameTreeReads(targetId) {
   const state = frameTreeReads.get(targetId);
   if (!state) return;
   try {
-    while (guarded && state.dirty) {
+    while (state.dirty) {
       state.dirty = false;
       const sessionId = sessions.get(targetId);
       if (typeof sessionId !== 'string') break;
-      const gen = documentGens.get(targetId) ?? 0;
-      const client = await openClient().catch(() => undefined);
-      if (!client || !guarded || sessions.get(targetId) !== sessionId) break;
-      const result = await client.send('Page.getFrameTree', {}, sessionId);
-      if (!guarded || sessions.get(targetId) !== sessionId) break;
-      if ((documentGens.get(targetId) ?? 0) !== gen) continue;
-      const tree = result?.frameTree;
-      if (!tree || typeof tree !== 'object') continue;
-      applyFrameTree(targetId, tree, { onlyUnknown: true });
+      const client = await openClient();
+      if (sessions.get(targetId) !== sessionId) break;
+      await readSessionTree(client, targetId, sessionId, true);
     }
   } catch {
     undefined;
@@ -394,67 +510,51 @@ async function runFrameTreeReads(targetId) {
   }
 }
 
+function frameFacts(frame) {
+  return {
+    url: frameUrl(frame),
+    frameId: frame.id,
+    loaderId: frame.loaderId,
+    originRead: 'ok',
+    documentURL: typeof frame.url === 'string' ? frame.url : undefined,
+    securityOrigin: frame.securityOrigin,
+    unreachableURL: frame.unreachableUrl,
+  };
+}
+
 function applyFrameTree(targetId, tree, { onlyUnknown = false } = {}) {
   const root = tree.frame;
-  if (root && typeof root.id === 'string' && !mainFrames.has(targetId)) {
+  if (
+    root &&
+    typeof root.id === 'string' &&
+    (!onlyUnknown || documents.get(targetId)?.originRead === 'failed')
+  ) {
     mainFrames.set(targetId, root.id);
+    const facts = frameFacts(root);
+    const known = documents.get(targetId);
+    if (
+      !known?.denied ||
+      replacedRoot(known, facts) ||
+      known.url === facts.url ||
+      known.url === facts.unreachableURL
+    )
+      applyDocumentUrl(targetId, rootEvidence(known, facts, known ?? facts));
   }
-  walkFrameTree(targetId, tree.childFrames, root?.id, onlyUnknown);
+  walkFrameTree(targetId, tree.childFrames, onlyUnknown);
 }
 
-function resolveTreeFrame(targetId, frame, parentId, onlyUnknown) {
-  const current = childFrames.get(targetId)?.get(frame.id);
-  if (onlyUnknown && current !== 'unknown') return;
-  if (!onlyUnknown && current !== undefined && current !== 'unknown') return;
-  const url = typeof frame.url === 'string' ? frame.url : '';
-  if (url.length === 0) {
-    if (current === undefined) setChildFrameClass(targetId, frame.id, 'unknown');
-    return;
+function walkFrameTree(targetId, nodes, onlyUnknown) {
+  if (!Array.isArray(nodes)) return;
+  for (const node of nodes) {
+    const frame = node?.frame;
+    if (typeof frame?.id !== 'string') continue;
+    const kids = childFrames.get(targetId);
+    const recover = kids?.get(frame.id)?.originRead === 'failed';
+    if (recover || (!kids?.get(frame.id) && (!onlyUnknown || kids?.has(frame.id)))) {
+      setChildFrame(targetId, frame.id, frameFacts(frame));
+    }
+    walkFrameTree(targetId, node.childFrames, onlyUnknown);
   }
-  const pid = typeof frame.parentId === 'string' ? frame.parentId : parentId;
-  setChildFrameClass(
-    targetId,
-    frame.id,
-    classifyChildFrame(targetId, pid, frameUrl(frame), {
-      documentURL: frame.url,
-      unreachableURL: frame.unreachableUrl,
-    })
-  );
-}
-
-function walkFrameTree(targetId, list, parentId, onlyUnknown) {
-  if (!Array.isArray(list)) return;
-  for (const node of list) {
-    if (!node || typeof node !== 'object') continue;
-    const frame = node.frame;
-    if (!frame || typeof frame.id !== 'string') continue;
-    resolveTreeFrame(targetId, frame, parentId, onlyUnknown);
-    walkFrameTree(targetId, node.childFrames, frame.id, onlyUnknown);
-  }
-}
-
-function parentFrameClass(targetId, parentId) {
-  const main = mainFrames.get(targetId);
-  if (parentId === undefined || parentId === main || parentId === targetId) {
-    return documents.get(targetId);
-  }
-  return childFrames.get(targetId)?.get(parentId);
-}
-
-function childUrlProtected(url, extra = {}) {
-  if (typeof url !== 'string' || url.length === 0) return false;
-  if (url.startsWith('chrome-error:')) return true;
-  if (url.startsWith('data:') || inheritingDocumentUrl(url)) return false;
-  return isProtectedDocument({ url, previous: false, ...extra });
-}
-
-function classifyChildFrame(targetId, parentId, url, extra = {}) {
-  if (childUrlProtected(url, extra)) return 'protected';
-  const parentCls = parentFrameClass(targetId, parentId);
-  if (parentCls === undefined || parentCls === 'unknown') return 'unknown';
-  if (typeof url === 'string' && url.startsWith('data:')) return parentCls;
-  const previous = parentCls === 'protected';
-  return isProtectedDocument({ url, previous, ...extra }) ? 'protected' : 'ordinary';
 }
 
 function dropSubscribers(targetId) {
@@ -465,22 +565,6 @@ function dropSubscribers(targetId) {
     removed = true;
   }
   if (removed) release();
-}
-
-function applyDocumentUrl(targetId, fields) {
-  if (!guarded) return;
-  const url = fields.url;
-  if (typeof url !== 'string' || url.length === 0) return;
-  if (!documents.has(targetId) && inheritingDocumentUrl(url)) return;
-  const previous = documents.get(targetId) === 'protected';
-  setDocumentClass(
-    targetId,
-    isProtectedDocument({
-      ...fields,
-      url,
-      previous,
-    })
-  );
 }
 
 function endTabSession(targetId, sessionId) {
@@ -497,7 +581,6 @@ function endTabSession(targetId, sessionId) {
 }
 
 function onSessionEnded(message) {
-  if (!guarded) return;
   const sessionId = message?.params?.sessionId ?? message?.sessionId;
   if (typeof sessionId !== 'string') return;
   const targetId = tabsBySession.get(sessionId);
@@ -506,25 +589,17 @@ function onSessionEnded(message) {
 }
 
 function onTargetGone(targetId) {
-  if (!guarded || typeof targetId !== 'string') return;
+  if (typeof targetId !== 'string') return;
   const sessionId = sessions.get(targetId);
   endTabSession(targetId, sessionId);
 }
 
 async function seedDocumentClass(client, targetId, sessionId) {
-  if (!guarded || documents.has(targetId)) return;
-  const result = await client.send('Target.getTargets').catch(() => undefined);
-  if (!guarded || documents.has(targetId)) return;
-  if (sessions.get(targetId) !== sessionId) return;
-  const infos = Array.isArray(result?.targetInfos) ? result.targetInfos : [];
-  const info = infos.find(
-    (entry) => entry && typeof entry.targetId === 'string' && entry.targetId === targetId
-  );
-  if (!info || typeof info.url !== 'string' || info.url.length === 0) return;
-  if (inheritingDocumentUrl(info.url)) return;
   if (documents.has(targetId)) return;
-  if (sessions.get(targetId) !== sessionId) return;
-  applyDocumentUrl(targetId, { url: info.url, type: info.type });
+  const result = await client.send('Target.getTargets').catch(() => undefined);
+  if (documents.has(targetId) || sessions.get(targetId) !== sessionId) return;
+  const info = result?.targetInfos?.find((entry) => entry?.targetId === targetId);
+  if (info) applyDocumentUrl(targetId, { url: info.url, type: info.type });
 }
 
 function onFrameNavigated(message) {
@@ -533,31 +608,25 @@ function onFrameNavigated(message) {
   const targetId = tabsBySession.get(message.sessionId);
   if (targetId === undefined) return;
   if (frame.parentId === undefined) {
+    const known = documents.get(targetId);
+    const facts = frameFacts(frame);
+    if (
+      known?.loaderId &&
+      known.frameId === facts.frameId &&
+      (!facts.loaderId || known.loaderId === facts.loaderId)
+    ) {
+      applyDocumentUrl(targetId, rootEvidence(known, facts, facts));
+      return;
+    }
     bumpDocumentGen(targetId);
-    clearChildFrames(targetId);
-    clearTabSockets(targetId);
+    childFrames.delete(targetId);
+    if (discovered) clearTabSockets(targetId);
     if (typeof frame.id === 'string') mainFrames.set(targetId, frame.id);
-    applyDocumentUrl(targetId, {
-      url: frameUrl(frame),
-      documentURL: typeof frame.url === 'string' ? frame.url : undefined,
-      unreachableURL: frame.unreachableUrl,
-    });
+    applyDocumentUrl(targetId, facts);
     return;
   }
   if (typeof frame.id !== 'string') return;
-  if (typeof frame.url !== 'string' || frame.url.length === 0) {
-    scheduleFrameTreeRead(targetId);
-    return;
-  }
-  const parentId = typeof frame.parentId === 'string' ? frame.parentId : undefined;
-  setChildFrameClass(
-    targetId,
-    frame.id,
-    classifyChildFrame(targetId, parentId, frameUrl(frame), {
-      documentURL: frame.url,
-      unreachableURL: frame.unreachableUrl,
-    })
-  );
+  setChildFrame(targetId, frame.id, frameFacts(frame));
   scheduleFrameTreeRead(targetId);
 }
 
@@ -567,7 +636,7 @@ function onFrameAttached(message) {
   if (targetId === undefined) return;
   const frameId = typeof params.frameId === 'string' ? params.frameId : undefined;
   if (frameId === undefined) return;
-  setChildFrameClass(targetId, frameId, 'unknown');
+  setChildFrame(targetId, frameId, null);
   scheduleFrameTreeRead(targetId);
 }
 
@@ -590,59 +659,75 @@ function onNavigatedWithinDocument(message) {
   if (targetId === undefined) return;
   const frameId = typeof params.frameId === 'string' ? params.frameId : undefined;
   const main = mainFrames.get(targetId);
-  if (frameId !== undefined && frameId !== main && frameId !== targetId) {
-    if (typeof params.url !== 'string' || params.url.length === 0) {
-      scheduleFrameTreeRead(targetId);
-      return;
-    }
-    const url = params.url;
-    const current = childFrames.get(targetId)?.get(frameId);
-    if (current === undefined || current === 'unknown') {
-      if (childUrlProtected(url)) {
-        setChildFrameClass(targetId, frameId, 'protected');
-      } else if (current === undefined) {
-        setChildFrameClass(targetId, frameId, 'unknown');
-      }
-      scheduleFrameTreeRead(targetId);
-      return;
-    }
-    if (url.startsWith('chrome-error:')) {
-      setChildFrameClass(targetId, frameId, 'protected');
-      scheduleFrameTreeRead(targetId);
-      return;
-    }
-    if (url.startsWith('data:')) {
-      setChildFrameClass(targetId, frameId, current);
-      return;
-    }
-    const previous = current === 'protected';
-    setChildFrameClass(
-      targetId,
-      frameId,
-      isProtectedDocument({ url, previous }) ? 'protected' : 'ordinary'
-    );
+  if (typeof params.url !== 'string') {
     scheduleFrameTreeRead(targetId);
     return;
   }
-  if (typeof params.url !== 'string') return;
-  applyDocumentUrl(targetId, { url: params.url });
+  if (frameId !== undefined && frameId !== main && frameId !== targetId) {
+    const known = childFrames.get(targetId)?.get(frameId);
+    if (!known?.denied && !known?.contentDenied)
+      setChildFrame(targetId, frameId, { ...known, url: params.url });
+    scheduleFrameTreeRead(targetId);
+    return;
+  }
+  onTargetInfo({ targetId, type: 'page', url: params.url });
 }
 
-async function seedFrameTree(client, targetId, sessionId) {
-  if (!guarded) return;
-  const gen = documentGens.get(targetId) ?? 0;
-  const result = await client.send('Page.getFrameTree', {}, sessionId).catch(() => undefined);
-  if (!guarded || sessions.get(targetId) !== sessionId) return;
-  if ((documentGens.get(targetId) ?? 0) !== gen) return;
-  const tree = result?.frameTree;
-  if (!tree || typeof tree !== 'object') return;
-  applyFrameTree(targetId, tree, { onlyUnknown: false });
+async function readSessionTree(client, targetId, sessionId, onlyUnknown = false) {
+  const gen = documentGens.get(targetId);
+  const prior = documents.get(targetId);
+  const candidates = new Map(childFrames.get(targetId));
+  const apply = (result) => {
+    if (sessions.get(targetId) === sessionId && documentGens.get(targetId) === gen)
+      applySessionTree(targetId, prior, candidates, result, onlyUnknown);
+  };
+  let received = false;
+  let replyError;
+  try {
+    await client.send('Page.getFrameTree', {}, sessionId, undefined, (error, result) => {
+      received = true;
+      replyError = error;
+      apply(error ? undefined : result);
+    });
+  } catch (error) {
+    if (!received) apply(undefined);
+    else if (error !== replyError) throw error;
+  }
+}
+
+function applySessionTree(targetId, prior, candidates, result, onlyUnknown) {
+  if (result === undefined) {
+    const known = documents.get(targetId);
+    applyDocumentUrl(
+      targetId,
+      { url: '', ...prior, originRead: 'failed' },
+      known?.reported ?? known
+    );
+    for (const [id, facts] of candidates) {
+      if (childFrames.get(targetId)?.get(id) === facts)
+        setChildFrame(targetId, id, { url: '', ...facts, originRead: 'failed' });
+    }
+    return;
+  }
+  if (result?.frameTree) applyFrameTree(targetId, result.frameTree, { onlyUnknown });
+  const known = documents.get(targetId);
+  if (known?.originRead === 'failed')
+    applyDocumentUrl(targetId, { ...known, originRead: 'ok' }, known.reported);
+  for (const [id, facts] of candidates) {
+    if (facts?.originRead === 'failed' && childFrames.get(targetId)?.get(id) === facts)
+      setChildFrame(targetId, id, { ...facts, originRead: 'ok' });
+  }
 }
 
 function onTargetInfo(info) {
   if (!info || typeof info.targetId !== 'string' || typeof info.url !== 'string') return;
-  if (info.url.length === 0) return;
-  applyDocumentUrl(info.targetId, { url: info.url, type: info.type });
+  const known = documents.get(info.targetId);
+  const reported = { url: info.url, type: info.type, securityOrigin: info.securityOrigin };
+  if (known?.frameId || known?.originRead) {
+    applyDocumentUrl(info.targetId, known, reported);
+  } else {
+    applyDocumentUrl(info.targetId, reported);
+  }
 }
 
 function holdFrame(sessionId, targetId, key, raw) {
@@ -669,13 +754,15 @@ function record(sessionId) {
 }
 
 async function learnUrl(client, message) {
-  if (guarded) return;
+  if (discovered) return;
   const sessionId = message?.sessionId;
   const { requestId, response } = message?.params ?? {};
   const key = socketKey(sessionId, requestId);
   if (sockets.has(key) || !recorders.has(sessionId)) return;
   if (response?.opcode !== 1 || typeof response.payloadData !== 'string') return;
   await recorders.get(sessionId);
+  const targetId = tabsBySession.get(sessionId);
+  if (!targetId || forwardingRefusal(targetId)) return;
   const found = await client
     .send(
       'Runtime.evaluate',
@@ -691,8 +778,7 @@ async function learnUrl(client, message) {
   sockets.set(key, url);
   const frames = held.get(key) ?? [];
   held.delete(key);
-  if (guarded && isProtectedUrl(url)) return;
-  const targetId = tabsBySession.get(sessionId);
+  if (isProtectedUrl(url, discovered)) return;
   for (const raw of frames) route(targetId, url, raw, (sub) => sub.urlMatch !== undefined);
 }
 
@@ -785,6 +871,7 @@ async function listTabs() {
     .filter((info) => info && info.type === 'page' && typeof info.targetId === 'string')
     .map((info) => ({
       targetId: info.targetId,
+      type: info.type,
       url: typeof info.url === 'string' ? info.url : '',
       title: typeof info.title === 'string' ? info.title : '',
     }));
@@ -794,27 +881,28 @@ export async function findTab(query) {
   return using(() => findTabNow(query));
 }
 
+async function matchingTab(matches) {
+  const tabs = await listTabs();
+  for (const info of tabs) {
+    const decision = await tabDecision(info, { listed: true });
+    if (decision.denied) continue;
+    const tab = visibleTab(info, decision.origin);
+    if (matches(tab.url)) return tab;
+  }
+  return null;
+}
+
 async function findTabNow(query = {}) {
-  const domain = typeof query.domain === 'string' ? query.domain : undefined;
+  const domain = typeof query.domain === 'string' ? query.domain.toLowerCase() : undefined;
   const urlMatch = patternOf(query.urlMatch);
   if (domain === undefined && urlMatch === undefined) {
     throw new Error('browser.findTab: query requires `domain` or `urlMatch`');
   }
-  await openClient();
-  if (guarded && domain !== undefined && isProtectedHost(domain)) throw new Error(REFUSAL);
-  const tabs = await listTabs();
-  const wanted = domain?.toLowerCase();
   const re = urlMatch === undefined ? undefined : compilePattern(urlMatch, 'browser.findTab');
-  const matches = tabs.filter(
-    (tab) =>
-      (wanted === undefined || hostnameOf(tab.url)?.toLowerCase() === wanted) &&
-      (re === undefined || re.test(tab.url))
+  return matchingTab(
+    (url) =>
+      (domain === undefined || hostnameOf(url)?.toLowerCase() === domain) && (!re || re.test(url))
   );
-  if (!guarded) return matches[0] ?? null;
-  const allowed = matches.find((tab) => !isProtectedUrl(tab.url));
-  if (allowed) return allowed;
-  if (matches.length > 0) throw new Error(REFUSAL);
-  return null;
 }
 
 export async function ensureTab(url, options) {
@@ -826,22 +914,14 @@ async function ensureTabNow(url, options = {}) {
     throw new TypeError('browser.ensureTab: url must be a string');
   }
   await openClient();
-  if (guarded) refuseProtected(url);
-  const tabs = await listTabs();
+  refuseProtected(url, discovered);
   const matchUrl = patternOf(options.matchUrl);
-  if (matchUrl !== undefined) {
-    const re = compilePattern(matchUrl, 'browser.ensureTab');
-    const hit = tabs.find((tab) => re.test(tab.url) && (!guarded || !isProtectedUrl(tab.url)));
-    if (hit) return hit;
-  } else {
-    const wanted = originOf(url);
-    if (wanted) {
-      const hit = tabs.find(
-        (tab) => originOf(tab.url) === wanted && (!guarded || !isProtectedUrl(tab.url))
-      );
-      if (hit) return hit;
-    }
-  }
+  const re = matchUrl === undefined ? undefined : compilePattern(matchUrl, 'browser.ensureTab');
+  const wanted = originOf(url);
+  const match = await matchingTab((visible) =>
+    re ? re.test(visible) : wanted && originOf(visible) === wanted
+  );
+  if (match) return match;
   const client = await openClient();
   const created = await client.send('Target.createTarget', {
     url: 'about:blank',
@@ -856,12 +936,11 @@ async function ensureTabNow(url, options = {}) {
     if (url === 'about:blank') await waitForLoad(client, sessionId);
     else await navigateAndWait(client, sessionId, url);
     const live = (await listTabs()).find((tab) => tab.targetId === targetId);
-    if (guarded) refuseProtected(live?.url ?? '');
-    return live ?? { targetId, url, title: '' };
+    const { denied, origin } = await tabDecision(live, { listed: true });
+    if (denied) throw new Error(denied);
+    return visibleTab(live, origin);
   } catch (error) {
-    if (guarded) {
-      await client.send('Target.closeTarget', { targetId }).catch(() => undefined);
-    }
+    await client.send('Target.closeTarget', { targetId }).catch(() => undefined);
     throw error;
   }
 }
@@ -908,10 +987,10 @@ export async function cookie(tab, name) {
 async function cookieNow(tab, name) {
   return withGuardedTab(tab, async () => {
     const { client, sessionId } = await sessionFor(targetIdOf(tab));
-    const params = guarded ? { urls: [await urlOf(tab)] } : {};
+    const params = discovered ? { urls: [await urlOf(tab)] } : {};
     const result = await client.send('Network.getCookies', params, sessionId);
     const cookies = Array.isArray(result?.cookies) ? result.cookies : [];
-    const visible = guarded ? dropProtectedCookies(cookies) : cookies;
+    const visible = dropProtectedCookies(cookies, discovered);
     const hit = visible.find((item) => item && item.name === name);
     return hit && typeof hit.value === 'string' ? hit.value : null;
   });
@@ -933,9 +1012,7 @@ function resolveFetchUrl(url, base) {
   try {
     return new URL(url, base).href;
   } catch {
-    throw new TypeError(
-      `browser.fetch: could not resolve ${JSON.stringify(url)} against ${JSON.stringify(base)}`
-    );
+    throw new TypeError(refusal('url.invalid'));
   }
 }
 
@@ -974,15 +1051,14 @@ export async function fetch(tab, url, opts = {}) {
   if (typeof url !== 'string') throw new TypeError('browser.fetch: url must be a string');
   return using(async () => {
     await openClient();
-    if (!guarded) {
-      const script = await buildBrowserFetchScript(url, opts);
-      return targeting(tab, () => evaluateFetchScript(tab, script));
-    }
     return withGuardedTab(tab, async () => {
-      const baseURI = await baseUriOf(tab);
-      refuseProtected(baseURI);
-      const absolute = resolveFetchUrl(url, baseURI);
-      refuseProtected(absolute);
+      let absolute = url;
+      if (discovered || !URL.canParse(url)) {
+        const baseURI = await baseUriOf(tab);
+        refuseProtected(baseURI, discovered);
+        absolute = resolveFetchUrl(url, baseURI);
+      }
+      refuseProtected(absolute, discovered);
       const script = await buildBrowserFetchScript(absolute, opts);
       return evaluateFetchScript(tab, script);
     });
@@ -1250,15 +1326,16 @@ export const websocket = {
     };
     async function subscribe(sink) {
       await openClient();
-      if (guarded) refuseProtected(await urlOf(tab));
+      await checkTab(tab, true, true);
       const urlMatchRe =
         urlMatch === undefined ? undefined : compilePattern(urlMatch, 'browser.websocket');
       const { sessionId } = await sessionFor(targetId);
-      if (guarded && !tabOrdinary(targetId)) throw new Error(REFUSAL);
+      const denied = forwardingRefusal(targetId);
+      if (denied) throw new Error(denied);
       if (networkless.has(sessionId)) {
         throw new Error(`browser.websocket: ${networkless.get(sessionId)}`);
       }
-      if (urlMatch !== undefined && !guarded) await record(sessionId);
+      if (urlMatch !== undefined && !discovered) await record(sessionId);
       const id = `wssub-${seq++}-${Date.now().toString(36)}`;
       const sub = {
         id,

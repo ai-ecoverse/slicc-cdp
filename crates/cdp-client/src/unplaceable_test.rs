@@ -227,7 +227,7 @@ fn g2r6_origin_probe_preserves_ordinary_events() {
 #[test]
 fn g2r5_queued_pause_checks_blocked_before_release() {
     let (mut cdp, session) = crest(Vec::new());
-    cdp.paused.push_back(super::Paused { session_id:session.clone(), ..Default::default() });
+    cdp.paused.push_back(cdp.stamp_pause(super::Paused { session_id:session.clone(), ..Default::default() }));
     cdp.blocked.insert(session.clone());
     assert!(cdp.next_paused(Some(&session), std::time::Duration::ZERO).is_err());
 }

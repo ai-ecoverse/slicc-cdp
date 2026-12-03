@@ -125,6 +125,7 @@ fn a_close_during_an_error_page_refresh_is_passed_through() {
     let (mut cdp, _) = closing_client(|_| false);
     guarded_error_page(&mut cdp);
     assert_eq!(cdp.refresh("T", Duration::from_secs(10)), Ok(true));
+    assert_eq!(cdp.documents["T"].frame_id, "T");
 }
 
 #[test]

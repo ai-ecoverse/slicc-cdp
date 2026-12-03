@@ -3,6 +3,7 @@ struct Dialog {
     url: String,
     frame: String,
     epoch: u64,
+    failed_document: Option<DocumentStamp>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -136,6 +137,14 @@ impl Cdp {
         Ok(())
     }
 
+    fn failed_read_dismissal(&self, session: &str, params: &Value) -> bool {
+        if params != &json!({"accept":false}) || self.blocked.contains(session) || self.guard_sessions.contains(session) || !self.failed_read_session(session) { return false }
+        let Some(dialog) = self.dialogs.get(session) else { return false };
+        let Some(stamp) = self.document_stamp(session) else { return false };
+        dialog.failed_document.as_ref() == Some(&stamp) && !self.protected_targets.contains(&stamp.target)
+            && (stamp.root.as_ref().is_some_and(|(id, _)| id == &dialog.frame) || stamp.root.is_none() && stamp.target == dialog.frame)
+    }
+
     fn admit_dialog(&mut self, session: &str) -> Result<(), String> {
         self.check_dialog(session)?;
         self.dialogs.remove(session);
@@ -160,6 +169,7 @@ impl Cdp {
                     url: event.pointer("/params/url").and_then(Value::as_str).unwrap_or("").to_string(),
                     frame: event.pointer("/params/frameId").and_then(Value::as_str).unwrap_or("").to_string(),
                     epoch: self.dialog_epoch,
+                    failed_document: self.failed_read_session(session).then(|| self.document_stamp(session)).flatten(),
                 });
             }
             "Page.frameNavigated" => {

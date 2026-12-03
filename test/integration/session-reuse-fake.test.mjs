@@ -122,24 +122,129 @@ for (const attachEvents of [false, true]) {
 }
 
 for (const reported of [VAULT, ERROR]) {
-  test(`unproven ${reported} history and live vault documents stay refused`, async (t) => {
+  test(`sealed ${reported} allows attach and navigation, not content or live vault attach`, async (t) => {
     const { fake, client } = await fixture(t, [
       errorTab(reported, VAULT),
       { targetId: 'LIVE', url: VAULT },
     ]);
-    for (const targetId of ['1790572252', 'LIVE']) {
-      await assert.rejects(
-        client.send('Target.attachToTarget', { targetId, flatten: true }),
-        /slicc: refused/
-      );
-    }
-    assert.equal(
-      fake.calls.filter((call) => touching.has(call.method) || call.method === 'Page.navigate')
-        .length,
-      0
+    const { sessionId } = await client.send('Target.attachToTarget', {
+      targetId: '1790572252',
+      flatten: true,
+    });
+    await assert.rejects(
+      client.send('Runtime.evaluate', { expression: '1' }, sessionId),
+      /slicc: refused/
     );
+    await assert.rejects(
+      client.send('Target.attachToTarget', { targetId: 'LIVE', flatten: true }),
+      /slicc: refused/
+    );
+    assert.equal(fake.calls.filter((call) => touching.has(call.method)).length, 0);
+    await client.send('Page.navigate', { url: AFTER }, sessionId);
+    assert.equal(fake.targets[0].url, AFTER);
   });
 }
+
+test('a fresh sealed subscription delivers the recovery request and ordinary event burst', async (t) => {
+  const tab = errorTab(ERROR);
+  const events = [
+    [
+      'Runtime.executionContextCreated',
+      {
+        context: {
+          id: 8,
+          uniqueId: 'ctx8',
+          origin: new URL(AFTER).origin,
+          name: '',
+          auxData: { frameId: 'FRAME', isDefault: true },
+        },
+      },
+    ],
+    ['Log.entryAdded', { entry: { text: 'fixture-log' } }],
+    ['DOM.documentUpdated', {}],
+    [
+      'CSS.styleSheetAdded',
+      { header: { styleSheetId: 'sheet', frameId: 'FRAME', origin: 'regular', sourceURL: '' } },
+    ],
+    ['Audits.issueAdded', { issue: { code: 'ContentSecurityPolicyIssue' } }],
+  ];
+  const { client, emit } = await fixture(t, [tab], {
+    intercept({ method, sessionId, params }, send) {
+      if (method === 'Page.navigate')
+        send({
+          method: 'Network.requestWillBeSent',
+          sessionId,
+          params: {
+            requestId: 'recovery',
+            loaderId: 'NEXT',
+            frameId: 'FRAME',
+            type: 'Document',
+            documentURL: params.url,
+            request: {
+              method: 'GET',
+              url: params.url,
+              headers: { 'X-Fixture': 'not-for-delivery' },
+            },
+            initiator: { type: 'other' },
+          },
+        });
+      return false;
+    },
+  });
+  const { sessionId } = await client.send('Target.attachToTarget', {
+    targetId: tab.targetId,
+    flatten: true,
+  });
+  for (const domain of ['Page', 'Runtime', 'Log', 'Network', 'DOM', 'CSS', 'Audits'])
+    await client.send(domain + '.enable', {}, sessionId);
+  const start = client.events.length;
+  for (const [method, params] of events) emit({ method, params, sessionId });
+  await client.send('Page.getFrameTree', {}, sessionId);
+  assert.ok(
+    !client.events
+      .slice(start)
+      .some((e) => e.sessionId === sessionId && events.some(([m]) => m === e.method))
+  );
+  const mark = client.events.length;
+  await client.send('Page.navigate', { url: AFTER }, sessionId);
+  for (const [method, params] of events) emit({ method, params, sessionId });
+  await client.send('Page.getFrameTree', {}, sessionId);
+  const delivered = client.events.slice(mark).filter((e) => e.sessionId === sessionId);
+  for (const method of [
+    ...events.map(([m]) => m),
+    'Page.frameNavigated',
+    'Network.requestWillBeSent',
+  ])
+    assert.ok(
+      delivered.some((e) => e.method === method),
+      method
+    );
+  assert.ok(
+    delivered.some(
+      (e) => e.method === 'Network.requestWillBeSent' && e.params.requestId === 'recovery'
+    )
+  );
+  assert.ok(!JSON.stringify(delivered).includes('not-for-delivery'));
+  const sheet = delivered.find((e) => e.method === 'CSS.styleSheetAdded');
+  assert.equal(sheet.params.header.origin, 'regular');
+  for (const fields of [
+    { origin: 'not-a-css-origin' },
+    { sourceURL: VAULT },
+    { sourceMapURL: VAULT },
+    { nested: { origin: VAULT } },
+  ]) {
+    const from = client.events.length;
+    emit({
+      method: sheet.method,
+      sessionId,
+      params: { header: { ...sheet.params.header, ...fields } },
+    });
+    await client.send('Page.getFrameTree', {}, sessionId);
+    assert.ok(
+      !client.events.slice(from).some((e) => e.method === sheet.method && e.sessionId === sessionId)
+    );
+  }
+});
 
 for (const detachEvent of [false, true]) {
   test(`detaching a different session preserves published event cursors, event ${detachEvent}`, async (t) => {
@@ -298,6 +403,153 @@ function run(args, home) {
     });
   });
 }
+
+test('CLI goes back from a sealed document without a runtime evaluation', async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), 'slicc-sealed-history-'));
+  const fake = await fakeCdp({ tabSessions: true });
+  t.after(async () => {
+    await fake.close();
+    await rm(home, { recursive: true, force: true });
+  });
+  const tab = errorTab(ERROR, AFTER);
+  fake.targets.push(tab);
+  const route = await run(['--cdp', fake.url, 'route', AFTER, '--status=204'], home);
+  assert.equal(route.code, 0, route.stderr);
+  const from = fake.calls.length;
+  const back = await run(['--cdp', fake.url, 'go-back', '--tab', tab.targetId], home);
+  assert.equal(back.code, 0, back.stderr);
+  const calls = fake.calls.slice(from);
+  const navigation = calls.find((call) => call.method === 'Page.navigateToHistoryEntry');
+  for (const method of ['Runtime.enable', 'Network.enable'])
+    assert.ok(
+      calls
+        .slice(0, calls.indexOf(navigation))
+        .some((c) => c.method === method && c.sessionId === navigation.sessionId),
+      method
+    );
+  const armed = calls.findIndex(
+    (call) =>
+      call.method === 'Fetch.enable' && call.params.patterns?.some((p) => p.urlPattern === AFTER)
+  );
+  assert.ok(
+    armed >= 0 && armed < calls.findIndex((call) => call.method === 'Page.navigateToHistoryEntry')
+  );
+  assert.ok(
+    fake.calls.some(
+      (call) => call.method === 'Page.navigateToHistoryEntry' && call.params.entryId === 17
+    )
+  );
+  assert.ok(!fake.calls.some((call) => touching.has(call.method)));
+});
+
+test('CLI restores the offline setting on an ordinary history destination, not the sealed source', async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), 'slicc-recovery-offline-'));
+  const tab = errorTab(ERROR, AFTER);
+  const watching = new Set();
+  const fake = await fakeCdp({
+    tabSessions: true,
+    intercept({ method, sessionId, params }, send) {
+      if (method === 'Page.enable') watching.add(sessionId);
+      if (method === 'Target.detachFromTarget') watching.delete(params.sessionId);
+      if (method === 'Page.navigateToHistoryEntry') {
+        tab.url = AFTER;
+        tab.frame = {
+          id: 'FRAME',
+          loaderId: 'ORDINARY',
+          url: AFTER,
+          securityOrigin: new URL(AFTER).origin,
+        };
+        for (const peer of watching)
+          send({ method: 'Page.frameNavigated', sessionId: peer, params: { frame: tab.frame } });
+        send({ method: 'Page.loadEventFired', sessionId, params: { timestamp: 1 } });
+      }
+      return false;
+    },
+  });
+  t.after(async () => {
+    await fake.close();
+    await rm(home, { recursive: true, force: true });
+  });
+  fake.targets.push(tab);
+  const pw = (...args) => run(['--cdp', fake.url, ...args], home);
+  const setting = await pw('network-state-set', 'offline');
+  assert.equal(setting.code, 0, setting.stderr);
+  const back = await pw('go-back', '--tab', tab.targetId);
+  assert.equal(back.code, 0, back.stderr);
+  const navigate = fake.calls.findIndex((call) => call.method === 'Page.navigateToHistoryEntry');
+  const apply = fake.calls.findIndex(
+    (call) => call.method === 'Network.emulateNetworkConditions' && call.params.offline
+  );
+  assert.ok(navigate >= 0 && apply > navigate);
+});
+
+for (const source of ['about:blank', 'about:srcdoc', ''])
+  test(`CLI goto from failed-read ${source || 'empty'} arms routes but continues sealed pauses and defers offline`, async (t) => {
+    const home = await mkdtemp(path.join(tmpdir(), 'slicc-failed-read-goto-'));
+    const tab = { targetId: 'TAB', url: source };
+    const pattern = 'https://example.test/*';
+    const routed = new Set();
+    const offline = [];
+    let failedReads = 0;
+    const fake = await fakeCdp({
+      tabSessions: true,
+      pauseNavigation: true,
+      intercept({ id, method, params, sessionId }, send) {
+        if (method === 'Page.getFrameTree' && tab.url === source) {
+          failedReads += 1;
+          send({ id, sessionId, error: { code: -32000, message: 'fixture origin read failed' } });
+          return true;
+        }
+        if (method === 'Fetch.enable' && params.patterns?.some((p) => p.urlPattern === pattern))
+          routed.add(sessionId);
+        const pause = (requestId, url, networkId) =>
+          send({
+            method: 'Fetch.requestPaused',
+            sessionId,
+            params: {
+              requestId,
+              networkId,
+              frameId: tab.targetId,
+              resourceType: 'Fetch',
+              request: { method: 'GET', url, headers: {} },
+            },
+          });
+        if (method === 'Page.navigate' && routed.has(sessionId))
+          pause('SOURCE', 'https://example.test/source');
+        if (method === 'Network.emulateNetworkConditions' && params.offline) {
+          offline.push(tab.url);
+          if (routed.has(sessionId)) {
+            pause('LATE-NAV', AFTER, `NET-${sessionId}`);
+            pause('LOADED', 'https://example.test/loaded', 'NEW-NET');
+          }
+        }
+        return false;
+      },
+    });
+    t.after(async () => {
+      await fake.close();
+      await rm(home, { recursive: true, force: true });
+    });
+    fake.targets.push(tab);
+    const pw = (...args) => run(['--cdp', fake.url, ...args], home);
+    const route = await pw('route', pattern, '--status=200');
+    assert.equal(route.code, 0, route.stderr);
+    const setting = await pw('network-state-set', 'offline');
+    assert.equal(setting.code, 0, setting.stderr);
+    const goto = await pw('goto', AFTER, '--tab', tab.targetId);
+    assert.equal(goto.code, 0, goto.stderr);
+    assert.ok(failedReads > 0);
+    assert.equal(tab.url, AFTER);
+    assert.deepEqual(offline, [AFTER]);
+    const navigation = fake.calls.find((c) => c.method === 'Page.navigate');
+    assert.ok(routed.has(navigation.sessionId));
+    const action = (id) =>
+      fake.calls.filter((c) => c.params?.requestId === id).map((c) => c.method);
+    assert.deepEqual(action('SOURCE'), ['Fetch.continueRequest']);
+    assert.deepEqual(action(`NAV-${navigation.sessionId}`), ['Fetch.continueRequest']);
+    assert.deepEqual(action('LATE-NAV'), ['Fetch.continueRequest']);
+    assert.deepEqual(action('LOADED'), ['Fetch.fulfillRequest']);
+  });
 
 for (const reported of [ERROR, new URL(VAULT).origin]) {
   test(`CLI fresh connection recovers blocked-hop shape ${reported}`, async (t) => {

@@ -676,27 +676,13 @@ fn blank_then_timeout_content_read_refuses_without_latching_and_retry_can_prove(
         json!({ "targetId": "T", "flatten": true }),
         None,
     );
-    assert!(
-        first.as_ref().is_err_and(|message| message.contains("could not finish checking this target")),
-        "S1 blank-then-timeout must no-proof refuse: {first:?}"
-    );
-    assert!(
-        first.as_ref().is_err(),
-        "m1/m3: no-proof must not admit a sessionId: {first:?}"
-    );
-    assert!(
-        !cdp.is_protected_target("T"),
-        "m2: no-proof timeout must not latch protected"
-    );
-    for event in &cdp.events()[mark..] {
-        if event["method"] == method("Target", "attachedToTarget") {
-            let session = event["params"]["sessionId"].as_str().unwrap_or("");
-            assert!(
-                cdp.guard_sessions.contains(session),
-                "m3: no-proof must not leave client-visible attachedToTarget: {event}"
-            );
-        }
-    }
+    let first = first.unwrap();
+    let session = first["sessionId"].as_str().unwrap();
+    assert!(cdp.content_blocked(session));
+    assert!(!cdp.is_protected_target("T"));
+    assert!(cdp.call("Runtime.evaluate", json!({"expression":"document.title"}), Some(session)).is_err());
+    let announced = cdp.events()[mark..].iter().filter(|event| event["method"] == method("Target", "attachedToTarget")).collect::<Vec<_>>();
+    assert!(announced.iter().all(|event| event["params"]["sessionId"] == session && event["params"]["targetInfo"]["url"] == "about:blank"));
     {
         let mut state = state.borrow_mut();
         state.tree_mode = LagTreeMode::AlwaysLive;
@@ -716,7 +702,7 @@ fn blank_then_timeout_content_read_refuses_without_latching_and_retry_can_prove(
             json!({ "targetId": "T", "flatten": true }),
             None,
         )
-        .expect("retry after no-proof refuse must admit a healthy ordinary tree");
+        .expect("retry must admit a healthy ordinary tree");
     assert!(!cdp.is_protected_target("T"));
     assert!(!cdp.session_blocked(second["sessionId"].as_str().unwrap()));
 }
@@ -730,14 +716,10 @@ fn pending_no_proof_never_admits_seven_document() {
         json!({ "targetId": "T", "flatten": true }),
         None,
     );
-    assert!(
-        first.as_ref().is_err_and(|message| message.starts_with("slicc: refused:")),
-        "m1: pending no-proof must not admit seven: {first:?}"
-    );
-    assert!(
-        first.as_ref().is_err(),
-        "m1: no sessionId on seven no-proof path: {first:?}"
-    );
+    let first = first.unwrap();
+    let session = first["sessionId"].as_str().unwrap();
+    assert!(cdp.content_blocked(session));
+    assert!(cdp.call("DOM.getDocument", json!({}), Some(session)).is_err());
     assert!(
         !cdp.is_protected_target("T"),
         "m2: no-proof refusal must not latch protected"
@@ -848,7 +830,7 @@ fn positive_proof_requirement_refuses_absence_of_protected_shapes() {
         json!({ "targetId": "T", "flatten": true }),
         None,
     );
-    assert!(timeout_reply.is_err(), "{timeout_reply:?}");
+    assert!(timeout.content_blocked(timeout_reply.unwrap()["sessionId"].as_str().unwrap()));
     assert!(!timeout.is_protected_target("T"));
     assert!(!timeout.attach_document_proven("T"));
     assert!(!timeout.attach_content_ok.contains("T"));

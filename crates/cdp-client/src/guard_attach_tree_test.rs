@@ -79,7 +79,7 @@ fn a_subframe_attached_while_the_guard_reads_the_tree_keeps_the_main_document() 
         let (mut cdp, session, browser) = attach_during(during_read.clone());
         assert_eq!(cdp.document_evidence("T"), format!("url={ATTACH_LANDING} unreachable= navigating=false previous=false probed=false"), "{during_read:?}");
         blocked_seven_navigation(&mut cdp, &browser);
-        assert_eq!(ready(&mut cdp, &session).unwrap()["result"]["value"], "complete", "{during_read:?}");
+        assert!(ready(&mut cdp, &session).is_err(), "{during_read:?}");
         assert!(!cdp.session_blocked(&session), "{during_read:?}");
         assert!(!cdp.target_protected("T", false).unwrap(), "{during_read:?}");
         assert!(cdp.call("Runtime.evaluate", json!({ "expression": "document.cookie" }), Some(&session)).is_err());

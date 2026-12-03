@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { launchBrowser, rawSocket } from './browser.mjs';
 import { chromeTest as test } from './chrome-policy.mjs';
+import { evalFrameWire } from './eval-frame-wire.mjs';
 import { evalCommand as command, evalHolder as holder } from './eval-support.mjs';
 import './watchdog.mjs';
 
@@ -35,6 +36,7 @@ for (const world of ['main', 'isolated']) {
     let browser;
     let raw;
     let held;
+    let wire;
     try {
       browser = await launchBrowser([
         '--site-per-process',
@@ -59,8 +61,9 @@ for (const world of ['main', 'isolated']) {
         'globalThis.frameCall = () => { send({called: true}); return location.href; }; send({href: location.href, headRan: !!globalThis.headRan});'
       );
       await writeFile(path.join(home, 'call.js'), '() => globalThis.frameCall()');
+      wire = await evalFrameWire(browser.wsUrl);
       held = holder(
-        browser.wsUrl,
+        wire.url,
         [
           'eval-attach',
           'shim.js',
@@ -198,8 +201,11 @@ for (const world of ['main', 'isolated']) {
       assert.equal(held.events().filter((event) => event.event === 'ready').length, 1);
       held.child.stdin.end();
       assert.equal((await held.ended).code, 0);
+    } catch (error) {
+      throw wire ? wire.failure(error) : error;
     } finally {
       held?.child.kill('SIGKILL');
+      await wire?.close();
       raw?.close();
       await browser?.close();
       await new Promise((resolve) => server.close(resolve));

@@ -18,12 +18,20 @@ test('sliccy:browser combines domain and URL filters', async () => {
     }
 
     send(raw) {
-      const { id, method } = JSON.parse(raw);
-      assert.equal(method, 'Target.getTargets');
+      const { id, method, params, sessionId } = JSON.parse(raw);
+      const result = {
+        'Target.getTargets': { targetInfos: targets },
+        'Target.attachToTarget': { sessionId: params?.targetId },
+        'Page.getFrameTree': {
+          frameTree: { frame: targets.find((t) => t.targetId === sessionId) },
+        },
+        'Target.detachFromTarget': {},
+      }[method];
+      assert.ok(result, method);
       queueMicrotask(() =>
         this.dispatchEvent(
           new MessageEvent('message', {
-            data: JSON.stringify({ id, result: { targetInfos: targets } }),
+            data: JSON.stringify({ id, result }),
           })
         )
       );

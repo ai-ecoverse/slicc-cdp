@@ -188,6 +188,11 @@ pub(crate) fn create_target_tracking(
     Ok(OpenedTab { id: target_id, trace_missing })
 }
 
+pub fn watch_content(cdp: &mut Cdp, state: &Session, target: &str) -> Result<String, String> {
+    cdp.require_content_target(target)?;
+    watch_attach(cdp, state, target)
+}
+
 pub fn watch_attach(cdp: &mut Cdp, state: &Session, target_id: &str) -> Result<String, String> {
     let session = cdp::attach(cdp, target_id)?;
     if state.owned.iter().any(|owned| owned == target_id) {
@@ -201,12 +206,16 @@ pub fn watch_attach(cdp: &mut Cdp, state: &Session, target_id: &str) -> Result<S
         cdp::detach(cdp, &session);
         return Err(message);
     }
-    if let Err(message) = crate::page_tools::arm_network(cdp, &session, state) {
+    if let Err(message) = arm_network_when_ordinary(cdp, &session, state) {
         route::disarm(cdp, &session);
         cdp::detach(cdp, &session);
         return Err(message);
     }
     Ok(session)
+}
+
+pub(crate) fn arm_network_when_ordinary(cdp: &mut Cdp, session: &str, state: &Session) -> Result<(), String> {
+    if cdp.content_blocked(session) { Ok(()) } else { crate::page_tools::arm_network(cdp, session, state) }
 }
 
 pub fn watch_detach(
@@ -278,12 +287,14 @@ pub fn navigate(
         cdp.call("Page.enable", json!({}), Some(&session))?;
         trace::enable(cdp, &session)?;
         route::arm(cdp, target_id, &session, &state.routes)?;
-        crate::page_tools::arm_network(cdp, &session, state)?;
+        let deferred = cdp.content_blocked(&session);
+        arm_network_when_ordinary(cdp, &session, state)?;
         let result = cdp.call("Page.navigate", json!({ "url": url }), Some(&session))?;
         if let Some(error) = result.get("errorText").and_then(|v| v.as_str()) {
             return Err(format!("navigate: {error}\n"));
         }
         cdp.wait_load(&session)?;
+        if deferred { arm_network_when_ordinary(cdp, &session, state)?; }
         Ok(())
     })();
     let traced = trace::absorb(cdp, &session);

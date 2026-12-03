@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-const BIOS_REFUSAL: &str = "slicc: refused: seven’s own pages and the vault are out of reach of browser automation";
+pub(super) const BIOS_REFUSAL: &str = "slicc: refused: seven’s own pages and the vault are out of reach of browser automation";
 
 #[derive(Default)]
 pub(super) struct Away {

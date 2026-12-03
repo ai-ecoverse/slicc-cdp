@@ -1,4 +1,4 @@
-use super::Cdp;
+use super::{Cdp, QueuedPause};
 use crate::fetch::Paused;
 use crate::net::base64_decode;
 use crate::protected::Protected;
@@ -19,7 +19,7 @@ pub(super) struct Issued {
     auth: BTreeSet<(String, String)>,
     responses: BTreeMap<(String, String), (u64, Vec<String>)>,
     arming: BTreeSet<String>,
-    deferred: BTreeMap<String, Vec<Paused>>,
+    deferred: BTreeMap<String, Vec<QueuedPause>>,
 }
 
 impl Issued {
@@ -202,7 +202,7 @@ impl Cdp {
         result.map(|_| ())
     }
 
-    pub(super) fn defer_issued(&mut self, paused: &Paused) -> bool {
+    pub(super) fn defer_issued(&mut self, paused: &QueuedPause) -> bool {
         if !self.issued.arming.contains(&paused.session_id) { return false }
         self.issued.deferred.entry(paused.session_id.clone()).or_default().push(paused.clone());
         true
