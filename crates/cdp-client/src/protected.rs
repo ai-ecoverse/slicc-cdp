@@ -204,9 +204,10 @@ impl Protected {
     }
 
     pub(crate) fn sealed_event(&self, method: &str) -> bool {
-        self.engine.is_none() || self.rules.sealed_events.iter().flatten().any(|rule| {
-            rule == method || rule.strip_suffix('*').is_some_and(|prefix| method.starts_with(prefix))
-        })
+        self.engine.is_none() || matches!(method, "Profiler.consoleProfileStarted" | "Profiler.consoleProfileFinished")
+            || self.rules.sealed_events.iter().flatten().any(|rule| {
+                rule == method || rule.strip_suffix('*').is_some_and(|prefix| method.starts_with(prefix))
+            })
     }
 
     pub fn target_type(&self, kind: &str) -> bool {
