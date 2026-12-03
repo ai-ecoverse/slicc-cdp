@@ -29,7 +29,7 @@ impl Transport for CoverageWire {
             }
             "Debugger.getScriptSource" => json!({"scriptSource":"ordinary source"}),
             "CSS.getStyleSheetText" => json!({"text":"ordinary sheet"}),
-            "Profiler.takePreciseCoverage" => {
+            "Profiler.takePreciseCoverage" | "Profiler.getBestEffortCoverage" => {
                 self.inbox.push_back(subscription_script(s, "unseen", COVERAGE_URL).to_string());
                 json!({"timestamp":123,"result":ids.map(|id| json!({"scriptId":id,"url":COVERAGE_URL,"functions":[{"functionName":id,"ranges":[{"startOffset":0,"endOffset":8,"count":2}],"isBlockCoverage":true}]}))})
             }
@@ -101,6 +101,46 @@ fn coverage_ordinary_stock_commands_read_only_published_sources_and_ranges() {
     {
         cdp.notify(method, json!({}), Some(&s)).unwrap();
     }
+}
+
+#[test]
+fn coverage_script_metadata_controls_publication_source_reads_and_both_projections() {
+    let ordinary = "https://example.test/metadata";
+    let symbols = |url| json!([{"type":"EmbeddedDWARF"},{"type":"ExternalDWARF","externalURL":url}]);
+    let mut mismatches = Vec::new();
+    for (embedder, debug_symbols, protect_later, publish, read) in [
+        (json!(ordinary), symbols(ordinary), None, true, true),
+        (json!(POPUP_SEVEN), symbols(ordinary), None, false, false),
+        (json!(ordinary), symbols(POPUP_SEVEN), None, false, false),
+        (Value::Null, symbols(ordinary), None, false, false),
+        (json!(ordinary), json!({}), None, false, false),
+        (json!(ordinary), json!([{"externalURL":17}]), None, false, false),
+        (json!(ordinary), symbols(COVERAGE_URL), Some(ordinary), true, false),
+        (json!(COVERAGE_URL), symbols(ordinary), Some(ordinary), true, false),
+    ] {
+        let (mut cdp, _, s) = coverage_seed();
+        cdp.call("Debugger.enable", json!({}), Some(&s)).unwrap();
+        let mut script = subscription_script(&s, "current", COVERAGE_URL);
+        script["params"]["embedderName"] = embedder;
+        script["params"]["debugSymbols"] = debug_symbols;
+        cdp.absorb(script.clone());
+        let published = cdp.events.iter().any(|e| e["method"] == script["method"] && e["params"]["scriptId"] == "current");
+        if let Some(url) = protect_later {
+            cdp.protect_resource(&s, url);
+        }
+        let source = cdp.call("Debugger.getScriptSource", json!({"scriptId":"current"}), Some(&s));
+        let sampled = ["Profiler.takePreciseCoverage", "Profiler.getBestEffortCoverage"].map(|method| {
+            let result = cdp.call(method, json!({}), Some(&s)).unwrap();
+            let rows = result["result"].as_array().unwrap();
+            assert!(rows.iter().any(|r| r["scriptId"] == "replay"));
+            rows.iter().any(|r| r["scriptId"] == "current")
+        });
+        let observed = (published, source.is_ok(), sampled);
+        if observed != (publish, read, [read; 2]) {
+            mismatches.push((script, protect_later, observed));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
 }
 
 #[test]

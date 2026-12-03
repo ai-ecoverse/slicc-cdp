@@ -13,6 +13,8 @@ struct Owner {
     world: Option<String>,
     url: String,
     map: Option<String>,
+    embedder: Option<String>,
+    symbol_urls: Vec<String>,
 }
 
 #[derive(Default)]
@@ -56,8 +58,20 @@ pub(super) fn source(method: &str, params: &Value) -> Option<(Kind, String)> {
 
 impl Cdp {
     fn coverage_owner(&self, kind: Kind, session: &str, params: &Value) -> Option<Owner> {
+        let mut embedder = None;
+        let mut symbol_urls = Vec::new();
         let (frame, world, url, map) = match kind {
             Kind::Script => {
+                if let Some(name) = params.get("embedderName") {
+                    embedder = Some(name.as_str()?.to_owned());
+                }
+                if let Some(symbols) = params.get("debugSymbols") {
+                    for entry in symbols.as_array()? {
+                        if let Some(url) = entry.as_object()?.get("externalURL") {
+                            symbol_urls.push(url.as_str()?.to_owned());
+                        }
+                    }
+                }
                 let unique = self.subscription_context(session, params)?;
                 let proof = self.context_proofs.get(&(session.into(), unique.clone()))?;
                 (&proof.frame[..], Some(unique), &params["url"], params.get("sourceMapURL"))
@@ -76,6 +90,8 @@ impl Cdp {
             frame: frame.into(),
             loader,
             world,
+            embedder,
+            symbol_urls,
             url: url.as_str()?.into(),
             map: match map {
                 Some(m) => Some(m.as_str()?.into()),
@@ -125,7 +141,19 @@ impl Cdp {
         }
     }
 
-    pub(super) fn coverage_placed(&self, session: &str, key: &(Kind, String), state: &DocumentState) -> bool {
+    fn ordinary_source_urls(&self, session: &str, owner: &Owner, frame_url: &str) -> bool {
+        if std::iter::once(&owner.url).chain(&owner.embedder).chain(&owner.symbol_urls)
+            .any(|url| !url.is_empty() && self.resource_protected(session, url))
+        {
+            return false;
+        }
+        let Some(map) = owner.map.as_deref().filter(|m| !m.is_empty()) else { return true };
+        url::Url::parse(map)
+            .or_else(|_| url::Url::parse(if owner.url.is_empty() { frame_url } else { &owner.url })?.join(map))
+            .is_ok_and(|url| !self.resource_protected(session, url.as_str()))
+    }
+
+    fn coverage_placed(&self, session: &str, key: &(Kind, String), state: &DocumentState) -> bool {
         let Some(owner) =
             self.subscriptions.get(session).and_then(|s| s.sources.ids.get(key)).and_then(|r| r.owner.as_ref())
         else {
@@ -136,7 +164,7 @@ impl Cdp {
             && !self.frame_protected(&owner.frame)
             && !self.guard.extension_frame(&frame[1])
             && owner.world.as_ref().is_none_or(|u| self.subscription_world(session, u, state).is_some())
-            && self.ordinary_source_urls(session, &owner.url, owner.map.as_deref(), &frame[1])
+            && self.ordinary_source_urls(session, owner, &frame[1])
     }
 
     pub(super) fn coverage_event_placed(

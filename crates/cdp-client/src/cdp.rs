@@ -1530,7 +1530,7 @@ impl Cdp {
         }
         #[cfg(test)]
         self.runtime_stage(method, "reply-admission");
-        let setup_ack = locked_setup || self.locked_setup(method, session_id);
+        let setup_ack = method == "Debugger.disable" || locked_setup || self.locked_setup(method, session_id);
         if let Some(at) = coverage { self.coverage_reply(method, &params, session_id.unwrap_or(""), &checks, at, &mut result)?; }
         let result = self.after(method, &params, session_id, if setup_ack { json!({}) } else { result })?;
         self.bind_streams(method, session_id, &result, &checks);
@@ -1716,7 +1716,7 @@ impl Cdp {
         if matches!(method, "Target.createTarget" | "Target.attachToTarget") {
             return Err(format!("{method} must be a call, not a notify\n"));
         }
-        if content_command(method, &params) == Some(true) || method == "CSS.disable" {
+        if subscriptions::command(method) || content_command(method, &params) == Some(true) || method == "CSS.disable" {
             self.call(method, params, session_id)?;
             return Ok(());
         }
@@ -1780,6 +1780,10 @@ impl Cdp {
 
     fn admit_for(&mut self, method: &str, params: &Value, session_id: Option<&str>, holder_debugger: bool, refresh_left: Duration) -> Result<(), String> {
         if let Some(error) = self.guard.configuration_error() { return Err(format!("{error}\n")) }
+        if !holder_debugger && subscriptions::command(method) {
+            self.release_stale_subscription_pauses();
+            if session_id.is_some_and(|s| self.subscription_dialog_open(s)) { return Err(self.refusal()) }
+        }
         if debugger_domain(method) && !subscriptions::command(method) && (!holder_debugger || !matches!(debugger_lifetime(method), Some(DebuggerLifetime::Persistent | DebuggerLifetime::Cleanup | DebuggerLifetime::Control))) { return Err(PERSISTENT.into()); }
         if self.renderer_crashed(session_id, params.get("targetId").and_then(Value::as_str)) { return Err(RENDERER_CRASHED.to_string()) }
         if method == "Page.handleJavaScriptDialog" {
@@ -1852,7 +1856,7 @@ impl Cdp {
                 return Err(reason.into());
             }
         }
-        if debugger_domain(method) {
+        if debugger_domain(method) && !(method == "Debugger.disable" && self.locked_setup(method, session_id)) {
             self.verify_page_scope(session_id)?;
         }
         if params["targetId"].as_str().is_some_and(|target| self.abandoned.contains(target)
@@ -6595,7 +6599,12 @@ impl Cdp {
         self.har_forget(session);
     }
 
-    fn absorb(&mut self, mut value: Value) {
+    fn absorb(&mut self, value: Value) {
+        self.absorb_message(value);
+        self.release_stale_subscription_pauses();
+    }
+
+    fn absorb_message(&mut self, mut value: Value) {
         if let Some(id) = value.get("id").and_then(|item| item.as_i64()) {
             if self.private_timeouts.remove(&id) {
                 if let Some(session) = value.pointer("/result/sessionId").and_then(Value::as_str) {
@@ -7002,7 +7011,7 @@ fn debugger_domain(method: &str) -> bool {
 }
 
 fn content_command(method: &str, params: &Value) -> Option<bool> {
-    if debugger_domain(method) && !coverage::command(method) {
+    if debugger_domain(method) && method != "Debugger.disable" && !coverage::command(method) {
         return debugger_lifetime(method).filter(|class| *class != DebuggerLifetime::Document).map(|_| true);
     }
     if method == "Runtime.evaluate"
