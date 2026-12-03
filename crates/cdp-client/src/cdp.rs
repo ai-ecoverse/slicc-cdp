@@ -225,6 +225,7 @@ struct RootObservation {
 pub struct Cdp {
     ws: Box<dyn Transport>,
     next_id: i64,
+    last_evaluation: i64,
     detaching: BTreeMap<i64, String>,
     detach_attempts: BTreeMap<String, u8>,
     unresolved_cuts: BTreeSet<String>,
@@ -306,7 +307,7 @@ pub struct Cdp {
     document_epochs: BTreeMap<String, u64>,
     seal_epochs: BTreeMap<String, u64>,
     unchecked_documents: BTreeMap<(String, String, String), document_order::ObservedDocument>,
-    removed_frames: BTreeMap<(String, String), (String, String)>,
+    removed_frames: BTreeMap<(String, String), document_order::FrameRemoval>,
     document_versions: BTreeMap<(String, String), String>,
     created_blanks: BTreeMap<String, (String, String, i64)>,
     navigated_blanks: BTreeMap<String, (String, String, String)>,
@@ -325,6 +326,7 @@ pub struct Cdp {
     frame_parents: BTreeMap<String, String>,
     frame_decisions: BTreeMap<String, bool>,
     frame_sessions: BTreeMap<String, BTreeSet<String>>,
+    peer_roots: BTreeMap<String, (String, String)>,
     frame_epoch: u64,
     frame_versions: BTreeMap<String, u64>,
     frame_loaders: BTreeMap<String, String>,
@@ -477,6 +479,7 @@ impl Cdp {
         Self {
             ws,
             next_id: 0,
+            last_evaluation: 0,
             detaching: BTreeMap::new(),
             detach_attempts: BTreeMap::new(),
             unresolved_cuts: BTreeSet::new(),
@@ -577,6 +580,7 @@ impl Cdp {
             frame_parents: BTreeMap::new(),
             frame_decisions: BTreeMap::new(),
             frame_sessions: BTreeMap::new(),
+            peer_roots: BTreeMap::new(),
             frame_epoch: 0,
             frame_versions: BTreeMap::new(),
             frame_loaders: BTreeMap::new(),
@@ -5328,6 +5332,7 @@ impl Cdp {
                     .to_string();
                 let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
                 if !target.is_empty() {
+                    if method == "Target.targetCreated" && info["type"] == "iframe" { self.removed_frames.retain(|_, marker| !matches!(marker, document_order::FrameRemoval::IframeGone { target: old, .. } if old == &target)); }
                     self.targets.insert(target.clone(), info.clone());
                     self.latch_kept_target_url(&target, url);
                 }
@@ -5423,7 +5428,11 @@ impl Cdp {
                         self.abandoned.remove(target);
                         self.cached_documents.remove(target);
                         self.crashed_targets.remove(target);
+                        let page = self.page_scope_owner(target).filter(|_| self.seal_epochs.contains_key(target) || self.failed_origin_reads.contains(target));
                         for frame in self.own_frame_ids(target).map(str::to_string).collect::<Vec<_>>() {
+                            if let (Some(owner), Some(loader)) = (page.as_ref().filter(|owner| owner.as_str() != target), self.document_versions.get(&(target.to_string(), frame.clone()))) {
+                                self.removed_frames.insert((owner.clone(), frame.clone()), document_order::FrameRemoval::IframeGone { target:target.into(), loader:loader.clone() });
+                            }
                             self.frames.remove(&frame);
                             self.frame_loaders.remove(&frame);
                             self.frame_decisions.remove(&frame);
@@ -5452,6 +5461,7 @@ impl Cdp {
                     self.unchecked_documents.retain(|(owner, _, _), _| owner != target);
                     self.removed_frames.retain(|(owner, _), _| owner != target);
                     self.unobserved.remove(target);
+                    self.peer_roots.retain(|s, _| self.session_targets.get(s).is_some_and(|owner| owner != target));
                     self.session_targets.retain(|_, owner| owner != target);
                 }
             }
@@ -6215,6 +6225,13 @@ impl Cdp {
             if !stable_page && !self.tree_current(&result, frame_epoch) {
                 return Err(self.refusal());
             }
+            if self.frame_epoch == frame_epoch {
+                if let Some(session) = session_id.filter(|s| self.session_target(s).is_some()) {
+                    if let Some(root) = document_order::root_loader(&result["frameTree"]["frame"]) {
+                        self.peer_roots.entry(session.into()).or_insert(root);
+                    }
+                }
+            }
             self.record_frames(&result, session_id.unwrap_or(""));
             if self.frame_epoch == frame_epoch {
                 if let Some(target) = session_id.and_then(|s| self.session_target(s).filter(|target| self.guards.get(target).map(String::as_str) == Some(s) && self.probed_roots.contains_key(target))) {
@@ -6239,6 +6256,7 @@ impl Cdp {
         let answer = self.exchange_reply(method, params, session_id, timeout, pinned).and_then(|result| {
             if method == "Page.getFrameTree" {
                 if !self.tree_identities_current(&result, epoch) { return Err(self.refusal()) }
+                if let Some(session) = session_id.filter(|_| self.frame_epoch == epoch) { self.confirm_child_retirements(session, &result); }
                 if let Some(session) = session_id.filter(|s| self.guard_sessions.contains(*s)) {
                     if self.frame_epoch == epoch { self.refresh_ordinary_error_order(session, &result["frameTree"]["frame"]); }
                     self.verify_document_order(&result, Some(session))?;
@@ -6343,6 +6361,7 @@ impl Cdp {
                 }
             }
         }
+        if method == "Runtime.evaluate" { self.last_evaluation = id; }
         self.ws.send_text(&message.to_string()).map_err(|error| self.closing(error))?;
         if method == "Target.detachFromTarget" {
             if let Some(session) = message.pointer("/params/sessionId").and_then(Value::as_str) {
@@ -6509,6 +6528,7 @@ impl Cdp {
         }
         self.runtime_sessions.retain(|_, owner| owner != session);
         self.frame_sessions.remove(session);
+        self.peer_roots.remove(session);
         self.context_frames.retain(|(owner, _), _| owner != session);
         self.context_proofs.retain(|(owner, _), _| owner != session);
         self.created_contexts.retain(|(owner, _)| owner != session);

@@ -246,7 +246,7 @@ fn round6_retired_notice_tree_leaves_document_order_observations_pending() {
     cdp.absorb(json!({"method":"Target.attachedToTarget","params":{"sessionId":"private-X","targetInfo":info}}));
     assert_eq!(cdp.session_target("private-X").as_deref(), Some("X"));
     let key = ("X".into(), "peer".into(), "X".into());
-    cdp.unchecked_documents.insert(key.clone(), super::document_order::ObservedDocument { frame, epoch:cdp.frame_epoch, root:None });
+    cdp.unchecked_documents.insert(key.clone(), super::document_order::ObservedDocument { frame, epoch:cdp.frame_epoch, root:None, retirement:None });
     assert!(cdp.read_probe_root(&info).is_none());
     assert!(cdp.notice_sessions.is_empty());
     assert!(cdp.unchecked_documents.contains_key(&key), "retired tree settled a document-order observation");

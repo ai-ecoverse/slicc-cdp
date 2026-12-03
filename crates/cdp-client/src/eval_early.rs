@@ -116,7 +116,7 @@ impl Cdp {
                     if arm.contexts.len() < 4096 {
                         arm.contexts.insert(id, context.clone());
                         if arm.armed && arm.pending.len() < 4096 {
-                            if let Some(unique) = context["uniqueId"].as_str() { arm.pending.insert(unique.to_string(), Instant::now() + Duration::from_secs(1)); }
+                            if let Some(unique) = context["uniqueId"].as_str() { arm.pending.entry(unique.to_string()).or_insert_with(|| Instant::now() + Duration::from_secs(1)); }
                         }
                     }
                 }

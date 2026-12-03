@@ -67,6 +67,7 @@ impl Cdp {
         self.runtime_prepare_probe("inventory-read", json!({}));
         let left = saved_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now())).unwrap_or(DOCUMENT_CHECK);
         if left.is_zero() { return Err(self.refusal()) }
+        let inventory_epoch = (self.frame_epoch, self.page_scope_unknown, self.page_scope_epochs.get(&target).copied());
         let listed = self.raw_call("Target.getTargets", json!({"filter":[{}]}), None, left).map_err(|_| self.unverified())?;
         #[cfg(test)]
         self.runtime_prepare_probe("inventory-selected-presence", json!({"inventory_valid":listed.get("targetInfos").is_some_and(Value::is_array),"selected_present":listed.get("targetInfos").and_then(Value::as_array).is_some_and(|infos| infos.iter().any(|info| info.get("targetId").and_then(Value::as_str) == Some(&target)))}));
@@ -82,6 +83,9 @@ impl Cdp {
         self.runtime_prepare_probe("inventory-selected-type", json!({"page":selected.get("type").and_then(Value::as_str) == Some("page"),"iframe":selected.get("type").and_then(Value::as_str) == Some("iframe")}));
         if !matches!(selected.get("type").and_then(Value::as_str), Some("page" | "iframe")) { return Err(self.refusal()) }
         if self.info_protected(selected) || self.protected_targets.contains(&target) { return Err(self.refusal()) }
+        if selected["type"] == "page" && inventory_epoch == (self.frame_epoch, self.page_scope_unknown, self.page_scope_epochs.get(&target).copied()) {
+            self.note_unlisted_iframes(&target, infos);
+        }
         let context = selected.get("browserContextId").cloned();
         let candidates: Vec<Value> = infos.iter().filter(|info| info.get("browserContextId") == context.as_ref()
             && matches!(info.get("type").and_then(Value::as_str), Some("page" | "iframe"))).cloned().collect();
