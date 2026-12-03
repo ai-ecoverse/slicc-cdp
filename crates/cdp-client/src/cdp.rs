@@ -259,7 +259,7 @@ pub struct Cdp {
     guards: BTreeMap<String, String>,
     page_scope_sessions: BTreeMap<String, String>,
     checking_page_events: bool,
-    settling_attach: std::cell::Cell<bool>,
+    settling_attach: std::rc::Rc<std::cell::Cell<bool>>,
     settling_retired: BTreeSet<String>,
     pending_events: VecDeque<PendingEvent>,
     announcing_creation: Option<u64>,
@@ -369,13 +369,11 @@ impl Drop for Cdp {
     }
 }
 
-struct SettlingAttachClear(*const std::cell::Cell<bool>);
+struct SettlingAttachClear(std::rc::Rc<std::cell::Cell<bool>>);
 
 impl Drop for SettlingAttachClear {
     fn drop(&mut self) {
-        unsafe {
-            (*self.0).set(false);
-        }
+        self.0.set(false);
     }
 }
 
@@ -513,7 +511,7 @@ impl Cdp {
             guards: BTreeMap::new(),
             page_scope_sessions: BTreeMap::new(),
             checking_page_events: false,
-            settling_attach: std::cell::Cell::new(false),
+            settling_attach: std::rc::Rc::new(std::cell::Cell::new(false)),
             settling_retired: BTreeSet::new(),
             pending_events: VecDeque::new(),
             announcing_creation: None,
@@ -898,7 +896,7 @@ impl Cdp {
         let mark = self.events.len();
         self.settling_retired.clear();
         self.settling_attach.set(true);
-        let _clear = SettlingAttachClear(std::ptr::from_ref(&self.settling_attach));
+        let _clear = SettlingAttachClear(std::rc::Rc::clone(&self.settling_attach));
         let result = attach(self);
         self.settle_attach_events(mark, target, &result);
         result
