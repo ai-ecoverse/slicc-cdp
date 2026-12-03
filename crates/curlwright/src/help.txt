@@ -35,7 +35,9 @@ Tab selection:
                              tab is still open, else the one open tab on the
                              URL's origin. Any other case exits 2 and lists --tab
       --frame <frameId>      Run in a child frame of that tab
-      --full-urls            Print URLs without redacting query strings (may expose login tokens)
+      --full-urls            Also print URL credentials (user:password@) and CDP
+                             endpoint tokens; page URLs show their query and
+                             fragment either way
       --intent <text>        What the request is for, shown in SLICC's recent
                              actions (env: SLICC_INTENT)
 

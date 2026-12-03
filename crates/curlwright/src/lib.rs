@@ -91,11 +91,11 @@ fn reaches_protected(url: &str) -> bool {
     cdp_client::protected::Protected::default().url(&destination(url))
 }
 
-fn redact_url(url: &str, full: bool) -> String {
+fn shown_url(url: &str, full: bool) -> String {
     if full {
         url.to_string()
     } else {
-        cdp_client::sanitize::redact_url(url)
+        cdp_client::sanitize::redact_credentials(url)
     }
 }
 
@@ -268,7 +268,7 @@ fn content_type_of(headers: &[(String, String)]) -> String {
 
 fn completed_write_out(request: &PreparedRequest, result: &FetchResult, elapsed: f64, exit_code: i32, full_urls: bool, effective_base: &str) -> WriteOut {
     WriteOut {
-        url_effective: redact_url(if result.url.is_empty() { &request.url } else { &result.url }, full_urls),
+        url_effective: shown_url(if result.url.is_empty() { &request.url } else { &result.url }, full_urls),
         http_code: i64::from(result.status),
         content_type: content_type_of(&result.headers),
         size_download: result.body.len(),
@@ -287,7 +287,7 @@ fn completed_write_out(request: &PreparedRequest, result: &FetchResult, elapsed:
 
 fn failed_write_out(request: &PreparedRequest, elapsed: f64, exit_code: i32, error_msg: &str, full_urls: bool, effective_base: &str) -> WriteOut {
     WriteOut {
-        url_effective: redact_url(&request.url, full_urls),
+        url_effective: shown_url(&request.url, full_urls),
         http_code: 0,
         content_type: String::new(),
         size_download: 0,

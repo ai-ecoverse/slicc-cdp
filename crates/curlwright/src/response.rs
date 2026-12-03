@@ -80,33 +80,33 @@ mod tests {
     }
 
     #[test]
-    fn header_block_redacts_location_by_default() {
+    fn header_block_shows_location_query_by_default() {
         let headers = vec![
-            ("location".into(), "https://example.com/cb?code=SECRET".into()),
+            ("location".into(), "http://localhost:8080/callback?code=abc123&session_state=s1".into()),
             ("content-type".into(), "text/html".into()),
         ];
         let block = format_header_block(302, "Found", &headers, false, Some("https://example.com/login"));
-        assert!(!block.contains("SECRET"), "{block}");
-        assert!(block.contains("code="), "{block}");
+        assert!(block.contains("location: http://localhost:8080/callback?code=abc123&session_state=s1"), "{block}");
         assert!(block.contains("content-type: text/html"), "{block}");
     }
 
     #[test]
-    fn header_block_shows_full_with_flag() {
+    fn header_block_hides_location_credentials_unless_full_urls() {
         let headers = vec![
-            ("location".into(), "https://example.com/cb?code=SECRET".into()),
+            ("location".into(), "https://u:PW@example.com/cb?code=abc".into()),
         ];
+        let block = format_header_block(302, "Found", &headers, false, None);
+        assert!(block.contains("location: https://\u{2026}:\u{2026}@example.com/cb?code=abc"), "{block}");
         let block = format_header_block(302, "Found", &headers, true, None);
-        assert!(block.contains("SECRET"), "{block}");
+        assert!(block.contains("u:PW@"), "{block}");
     }
 
     #[test]
-    fn header_block_redacts_relative_location() {
+    fn header_block_shows_relative_location_query() {
         let headers = vec![
-            ("location".into(), "/callback?code=SECRET".into()),
+            ("location".into(), "/callback?code=abc#done".into()),
         ];
         let block = format_header_block(302, "Found", &headers, false, Some("https://example.com/login"));
-        assert!(!block.contains("SECRET"), "{block}");
-        assert!(block.contains("/callback?"), "{block}");
+        assert!(block.contains("location: /callback?code=abc#done"), "{block}");
     }
 }

@@ -1218,8 +1218,8 @@ mod tests {
         assert!(listed.contains("Total messages: 2 (Errors: 1, Warnings: 0)"));
         assert!(listed.contains("Returning 1 messages for level \"info\""));
         assert!(listed.contains("[ERROR] slicc-console-marker"));
-        assert!(!listed.contains("SECRET"));
-        assert!(listed.contains("token="));
+        assert!(listed.contains("127.0.0.1/page?token=SECRET#frag"), "{listed}");
+        assert!(!listed.contains("user:pw"), "{listed}");
         assert!(!listed.contains("hidden-debug"));
         assert!(!listed.contains("elsewhere"));
         assert!(!listed.contains("internal"));
@@ -1254,7 +1254,7 @@ mod tests {
         let all = render_requests(&items, true, None).unwrap();
         assert!(all.contains("1. [GET]"));
         assert!(all.contains("/page?"));
-        assert!(!all.contains("token=SECRET"));
+        assert!(all.contains("/page?token=SECRET#frag"), "{all}");
         assert!(render_requests(&[], false, None)
             .unwrap_err()
             .contains("No network requests"));

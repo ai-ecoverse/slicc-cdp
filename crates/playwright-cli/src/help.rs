@@ -166,7 +166,7 @@ pub fn global_help() -> String {
     ));
     lines.push(row(
         "--full-urls",
-        "print URLs without redacting query strings (may expose login tokens)",
+        "also print URL credentials (user:password@) and CDP endpoint tokens; page URLs show their query and fragment either way",
     ));
     lines.push(row(
         "--intent <text>",

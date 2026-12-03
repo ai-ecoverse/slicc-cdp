@@ -81,10 +81,8 @@ mod tests {
     }
 
     #[test]
-    fn browser_message_redacts_query() {
-        let input = "net::ERR_FAILED https://host.com/cb?token=SECRET";
-        let result = browser_message(input, false);
-        assert!(!result.contains("SECRET"), "{result}");
-        assert!(result.contains("token="), "{result}");
+    fn browser_message_shows_query_and_fragment() {
+        let input = "net::ERR_FAILED http://localhost:8080/callback?code=abc123&session_state=s1#done";
+        assert_eq!(browser_message(input, false), input);
     }
 }

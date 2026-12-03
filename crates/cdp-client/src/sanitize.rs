@@ -3,7 +3,7 @@ pub fn redact_urls_in_text(text: &str) -> String {
     let mut rest = text;
     while let Some((before, url, after)) = find_next_url(rest) {
         result.push_str(before);
-        result.push_str(&redact_url(url));
+        result.push_str(&redact_credentials(url));
         rest = after;
     }
     result.push_str(rest);
@@ -59,36 +59,39 @@ fn is_url_delimiter(c: char) -> bool {
         || c.is_control()
 }
 
+pub fn redact_credentials(raw: &str) -> String {
+    redact(raw, false)
+}
+
 pub fn redact_url(raw: &str) -> String {
+    redact(raw, true)
+}
+
+fn redact(raw: &str, endpoint: bool) -> String {
     if raw.is_empty() {
         return String::new();
     }
     if raw.starts_with("data:") {
         return raw.to_string();
     }
-    if raw.starts_with("blob:") {
-        if let Some(inner) = raw.strip_prefix("blob:") {
-            let redacted_inner = redact_url(inner);
-            return format!("blob:{redacted_inner}");
-        }
-        return raw.to_string();
+    if let Some(inner) = raw.strip_prefix("blob:") {
+        return format!("blob:{}", redact(inner, endpoint));
     }
     let Ok(mut parsed) = url::Url::parse(raw) else {
         return raw.to_string();
     };
     let has_userinfo = parsed.username() != "" || parsed.password().is_some();
+    let has_query = endpoint && parsed.query().is_some_and(|q| !q.is_empty());
+    let has_fragment = endpoint && parsed.fragment().is_some_and(|f| !f.is_empty());
+    if !has_query && !has_fragment && !has_userinfo {
+        return raw.to_string();
+    }
     if has_userinfo {
         let _ = parsed.set_username("\u{2026}");
         let _ = parsed.set_password(Some("\u{2026}"));
     }
-    let has_query = parsed.query().is_some_and(|q| !q.is_empty());
-    let has_fragment = parsed.fragment().is_some_and(|f| !f.is_empty());
-    if !has_query && !has_fragment && !has_userinfo {
-        return raw.to_string();
-    }
     if has_query {
-        let raw_query = parsed.query().unwrap_or("");
-        let redacted_query = redact_query_string(raw_query);
+        let redacted_query = redact_query_string(parsed.query().unwrap_or(""));
         parsed.set_query(Some(&redacted_query));
     }
     if has_fragment {
@@ -97,7 +100,7 @@ pub fn redact_url(raw: &str) -> String {
     parsed.to_string().replace("%E2%80%A6", "\u{2026}")
 }
 
-pub fn redact_query_string(query: &str) -> String {
+fn redact_query_string(query: &str) -> String {
     query
         .split('&')
         .map(|component| {
@@ -124,7 +127,7 @@ pub fn redact_json_urls(value: &serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::String(s) => {
             if url::Url::parse(s).is_ok() && !s.starts_with("data:") {
-                serde_json::Value::String(redact_url(s))
+                serde_json::Value::String(redact_credentials(s))
             } else {
                 value.clone()
             }
@@ -210,7 +213,7 @@ fn redact_single_header_url(raw: &str, base: Option<&str>) -> String {
         return raw.to_string();
     }
     if let Ok(parsed) = url::Url::parse(raw) {
-        return redact_url(&parsed.to_string());
+        return redact_credentials(&parsed.to_string());
     }
     let Some(base_url) = base.and_then(|b| url::Url::parse(b).ok()) else {
         return raw.to_string();
@@ -218,7 +221,7 @@ fn redact_single_header_url(raw: &str, base: Option<&str>) -> String {
     let Ok(resolved) = base_url.join(raw) else {
         return raw.to_string();
     };
-    let redacted = redact_url(&resolved.to_string());
+    let redacted = redact_credentials(&resolved.to_string());
     let Ok(redacted_parsed) = url::Url::parse(&redacted) else {
         return raw.to_string();
     };
@@ -242,52 +245,69 @@ mod tests {
     #[test]
     fn no_query_unchanged() {
         assert_eq!(
-            redact_url("https://example.com/path"),
+            redact_credentials("https://example.com/path"),
             "https://example.com/path"
         );
     }
 
     #[test]
-    fn query_values_redacted() {
+    fn query_values_shown() {
         assert_eq!(
-            redact_url("http://127.0.0.1:1455/success?id_token=eyJ...&state=x"),
-            "http://127.0.0.1:1455/success?id_token=…&state=…"
+            redact_credentials("http://localhost:8080/callback?code=abc123&session_state=s1"),
+            "http://localhost:8080/callback?code=abc123&session_state=s1"
+        );
+        assert_eq!(
+            redact_credentials("https://login.example/auth?audience=a1&client_id=c1"),
+            "https://login.example/auth?audience=a1&client_id=c1"
         );
     }
 
     #[test]
-    fn fragment_redacted() {
+    fn fragment_shown() {
         assert_eq!(
-            redact_url("http://example.com/page#access_token=SECRET"),
-            "http://example.com/page#…"
+            redact_credentials("http://example.com/app#/inbox?filter=unread"),
+            "http://example.com/app#/inbox?filter=unread"
         );
     }
 
     #[test]
-    fn query_and_fragment() {
+    fn query_and_fragment_shown_with_credentials_hidden() {
         assert_eq!(
-            redact_url("http://127.0.0.1/success?id_token=SECRET#access_token=SECRET2"),
-            "http://127.0.0.1/success?id_token=…#…"
+            redact_credentials("http://u:PW@127.0.0.1/success?id_token=T1#access_token=T2"),
+            "http://…:…@127.0.0.1/success?id_token=T1#access_token=T2"
         );
+    }
+
+    #[test]
+    fn endpoint_query_values_and_fragment_redacted() {
+        assert_eq!(
+            redact_url("http://127.0.0.1:1455/json/version?token=SECRET&state=x#frag=SECRET2"),
+            "http://127.0.0.1:1455/json/version?token=…&state=…#…"
+        );
+        assert_eq!(
+            redact_url("wss://u:PW@cdp.example/devtools/browser/x?SECRET"),
+            "wss://…:…@cdp.example/devtools/browser/x?…"
+        );
+        assert_eq!(redact_url("ws://127.0.0.1:9222/devtools/browser/b"), "ws://127.0.0.1:9222/devtools/browser/b");
     }
 
     #[test]
     fn userinfo_redacted() {
         assert_eq!(
-            redact_url("http://user:pass@example.com/path"),
+            redact_credentials("http://user:pass@example.com/path"),
             "http://…:…@example.com/path"
         );
     }
 
     #[test]
     fn empty_string() {
-        assert_eq!(redact_url(""), "");
+        assert_eq!(redact_credentials(""), "");
     }
 
     #[test]
     fn data_url_unchanged() {
         assert_eq!(
-            redact_url("data:text/html,<h1>hi</h1>"),
+            redact_credentials("data:text/html,<h1>hi</h1>"),
             "data:text/html,<h1>hi</h1>"
         );
     }
@@ -295,21 +315,22 @@ mod tests {
     #[test]
     fn blob_url_without_query_unchanged() {
         assert_eq!(
-            redact_url("blob:https://example.com/abc-123"),
+            redact_credentials("blob:https://example.com/abc-123"),
             "blob:https://example.com/abc-123"
         );
     }
 
     #[test]
-    fn blob_url_with_fragment_redacted() {
-        let result = redact_url("blob:https://example.com/id#access_token=SECRET");
-        assert!(!result.contains("SECRET"), "{result}");
-        assert!(result.starts_with("blob:"), "{result}");
+    fn blob_url_with_fragment_shown() {
+        assert_eq!(
+            redact_credentials("blob:https://example.com/id#page=2"),
+            "blob:https://example.com/id#page=2"
+        );
     }
 
     #[test]
     fn blob_url_userinfo_redacted() {
-        let result = redact_url("blob:http://user:pass@example.com/path");
+        let result = redact_credentials("blob:http://user:pass@example.com/path");
         assert!(!result.contains("user"), "{result}");
         assert!(!result.contains("pass"), "{result}");
         assert!(result.starts_with("blob:"), "{result}");
@@ -318,20 +339,20 @@ mod tests {
     #[test]
     fn blob_opaque_origin_unchanged() {
         assert_eq!(
-            redact_url("blob:null/abc-123"),
+            redact_credentials("blob:null/abc-123"),
             "blob:null/abc-123"
         );
     }
 
     #[test]
     fn invalid_url_returned_as_is() {
-        assert_eq!(redact_url("not a url"), "not a url");
+        assert_eq!(redact_credentials("not a url"), "not a url");
     }
 
     #[test]
     fn empty_query_not_touched() {
         assert_eq!(
-            redact_url("http://example.com/path?"),
+            redact_credentials("http://example.com/path?"),
             "http://example.com/path?"
         );
     }
@@ -339,24 +360,19 @@ mod tests {
     #[test]
     fn empty_fragment_not_touched() {
         assert_eq!(
-            redact_url("http://example.com/path#"),
+            redact_credentials("http://example.com/path#"),
             "http://example.com/path#"
         );
     }
 
     #[test]
-    fn preserves_scheme_host_port_path() {
-        let redacted = redact_url("https://127.0.0.1:9333/callback?code=abc&state=xyz#tok=1");
-        assert!(redacted.starts_with("https://127.0.0.1:9333/callback?"));
-        assert!(redacted.contains("code="));
-        assert!(redacted.contains("state="));
-        assert!(!redacted.contains("abc"));
-        assert!(!redacted.contains("xyz"));
-        assert!(!redacted.contains("tok=1"));
+    fn preserves_scheme_host_port_path_query_and_fragment() {
+        let raw = "https://127.0.0.1:9333/callback?code=abc&state=xyz#tok=1";
+        assert_eq!(redact_credentials(raw), raw);
     }
 
     #[test]
-    fn bridge_token_redacted() {
+    fn bridge_token_redacted_in_endpoints() {
         let redacted = redact_url("http://127.0.0.1:9222/?bridgeToken=secret123");
         assert!(!redacted.contains("secret123"));
         assert!(redacted.contains("bridgeToken="));
@@ -364,31 +380,31 @@ mod tests {
 
     #[test]
     fn username_only_redacted() {
-        let redacted = redact_url("http://admin@example.com/path");
+        let redacted = redact_credentials("http://admin@example.com/path");
         assert!(!redacted.contains("admin"));
         assert!(redacted.contains("…"));
     }
 
     #[test]
-    fn about_blank_with_query_redacted() {
-        let result = redact_url("ABOUT:blank?q=SECRET");
-        assert!(!result.contains("SECRET"), "{result}");
+    fn about_blank_with_query_shown() {
+        let result = redact_credentials("ABOUT:blank?q=1");
+        assert!(result.contains("q=1"), "{result}");
     }
 
     #[test]
     fn non_url_paths_returned_as_is() {
-        assert_eq!(redact_url("example.com/path"), "example.com/path");
+        assert_eq!(redact_credentials("example.com/path"), "example.com/path");
     }
 
     #[test]
     fn javascript_url_no_query() {
-        let result = redact_url("javascript:void('x')");
+        let result = redact_credentials("javascript:void('x')");
         assert_eq!(result, "javascript:void('x')");
     }
 
     #[test]
     fn about_srcdoc_no_query() {
-        let result = redact_url("about:srcdoc,content");
+        let result = redact_credentials("about:srcdoc,content");
         assert!(result.contains("srcdoc"), "{result}");
     }
 
@@ -399,19 +415,17 @@ mod tests {
             "name": "test",
             "nested": { "url": "https://example.com/x?key=val" },
             "list": ["https://example.com/?a=1", "plain"],
+            "auth": "https://u:PW@example.com/",
             "count": 42
         });
         let redacted = redact_json_urls(&input);
-        let href = redacted["href"].as_str().unwrap();
-        assert!(!href.contains("SECRET"), "{href}");
-        assert!(href.contains("token="), "{href}");
-        let nested_url = redacted["nested"]["url"].as_str().unwrap();
-        assert!(!nested_url.contains("val"), "{nested_url}");
-        let list_first = redacted["list"][0].as_str().unwrap();
-        assert!(!list_first.contains("=1") || list_first.contains("…"), "{list_first}");
+        assert_eq!(redacted["href"], "https://example.com/api?token=SECRET");
+        assert_eq!(redacted["nested"]["url"], "https://example.com/x?key=val");
+        assert_eq!(redacted["list"][0], "https://example.com/?a=1");
         assert_eq!(redacted["list"][1], "plain");
         assert_eq!(redacted["name"], "test");
         assert_eq!(redacted["count"], 42);
+        assert_eq!(redacted["auth"], "https://…:…@example.com/");
     }
 
     #[test]
@@ -423,30 +437,26 @@ mod tests {
 
     #[test]
     fn redact_header_url_absolute() {
-        let result = redact_header_url("https://example.com/cb?code=SECRET", None);
-        assert!(!result.contains("SECRET"), "{result}");
-        assert!(result.contains("code="), "{result}");
+        assert_eq!(redact_header_url("https://example.com/cb?code=abc", None), "https://example.com/cb?code=abc");
+        assert_eq!(redact_header_url("https://u:PW@example.com/cb?code=abc", None), "https://…:…@example.com/cb?code=abc");
     }
 
     #[test]
     fn redact_header_url_relative_location() {
         let result = redact_header_url(
-            "/callback?code=SECRET",
+            "/callback?code=abc#done",
             Some("https://example.com/login"),
         );
-        assert!(!result.contains("SECRET"), "{result}");
-        assert!(result.starts_with("/callback?"), "{result}");
-        assert!(result.contains("code="), "{result}");
+        assert_eq!(result, "/callback?code=abc#done");
     }
 
     #[test]
     fn redact_header_url_refresh() {
         let result = redact_header_url(
-            "0; url=/callback?code=SECRET",
+            "0; url=/callback?code=abc",
             Some("https://example.com/login"),
         );
-        assert!(!result.contains("SECRET"), "{result}");
-        assert!(result.starts_with("0; url="), "{result}");
+        assert_eq!(result, "0; url=/callback?code=abc");
     }
 
     #[test]
@@ -458,12 +468,10 @@ mod tests {
     #[test]
     fn redact_header_url_link() {
         let result = redact_header_url(
-            "<https://example.com/next?token=SECRET>; rel=next",
+            "<https://example.com/next?page=2>; rel=next",
             None,
         );
-        assert!(!result.contains("SECRET"), "{result}");
-        assert!(result.contains("; rel=next"), "{result}");
-        assert!(result.contains("token="), "{result}");
+        assert_eq!(result, "<https://example.com/next?page=2>; rel=next");
     }
 
     #[test]
@@ -480,15 +488,12 @@ mod tests {
     }
 
     #[test]
-    fn bare_query_key_redacted() {
-        let result = redact_url("https://example.com/continue?eyJhbGciOi");
-        assert!(!result.contains("eyJhbGciOi"), "{result}");
-        assert!(result.contains("…"), "{result}");
-        assert!(!result.contains('='), "{result}");
+    fn bare_query_key_shown() {
+        assert_eq!(redact_credentials("https://example.com/continue?eyJhbGciOi"), "https://example.com/continue?eyJhbGciOi");
     }
 
     #[test]
-    fn bare_key_mixed_with_pairs() {
+    fn bare_key_redacted_in_endpoints() {
         let result = redact_url("https://example.com/?SECRET_TOKEN&state=x");
         assert!(!result.contains("SECRET_TOKEN"), "{result}");
         assert!(result.contains("state="), "{result}");
@@ -518,11 +523,9 @@ mod tests {
     }
 
     #[test]
-    fn redact_urls_in_text_query_redacted() {
-        let input = "Failed: https://host.com/cb?token=SECRET end";
-        let result = redact_urls_in_text(input);
-        assert!(!result.contains("SECRET"), "{result}");
-        assert!(result.contains("token="), "{result}");
+    fn redact_urls_in_text_query_shown() {
+        let input = "Failed: https://host.com/cb?code=abc123&session_state=s1 end";
+        assert_eq!(redact_urls_in_text(input), input);
     }
 
     #[test]
@@ -566,11 +569,9 @@ mod tests {
     #[test]
     fn redact_urls_in_text_survives_multibyte_text_before_a_url() {
         for prefix in ["é1234", "日本語", "日本語 ", "tést—", "🎉", "“"] {
-            let input = format!("{prefix}https://u:PW@host.com/x?token=SECRET");
+            let input = format!("{prefix}https://u:PW@host.com/x?token=T");
             let result = redact_urls_in_text(&input);
-            assert!(result.starts_with(prefix), "{result}");
-            assert!(!result.contains("PW"), "{result}");
-            assert!(!result.contains("SECRET"), "{result}");
+            assert_eq!(result, format!("{prefix}https://…:…@host.com/x?token=T"));
         }
     }
 

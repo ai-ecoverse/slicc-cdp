@@ -2255,12 +2255,12 @@ fn entry_json(entry: &ReportEntry) -> String {
 fn endpoint_json(endpoint: &EndpointDraft) -> String {
     let mut out = String::from("{");
     let mut first = true;
-    field(&mut out, &mut first, "cdp", &json_string(&if crate::sanitize::full_urls_enabled() { endpoint.cdp.clone() } else { crate::sanitize::url(&endpoint.cdp) }));
+    field(&mut out, &mut first, "cdp", &json_string(&if crate::sanitize::full_urls_enabled() { endpoint.cdp.clone() } else { cdp_client::sanitize::redact_url(&endpoint.cdp) }));
     field(
         &mut out,
         &mut first,
         "webSocketDebuggerUrl",
-        &json_string(&if crate::sanitize::full_urls_enabled() { endpoint.websocket.clone().unwrap_or_default() } else { crate::sanitize::url(endpoint.websocket.as_deref().unwrap_or("")) }),
+        &json_string(&if crate::sanitize::full_urls_enabled() { endpoint.websocket.clone().unwrap_or_default() } else { cdp_client::sanitize::redact_url(endpoint.websocket.as_deref().unwrap_or("")) }),
     );
     field(&mut out, &mut first, "name", &json_string(&endpoint.name));
     if let Some(version) = &endpoint.version {

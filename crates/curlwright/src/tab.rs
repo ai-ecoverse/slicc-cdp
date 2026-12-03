@@ -83,7 +83,7 @@ fn split_authority(authority: &str, default_port: u16) -> Option<(String, u16)> 
 
 fn format_candidates(pages: &[&Page], full_urls: bool) -> String {
     pages.iter().map(|page| {
-        let url = if full_urls { page.url.clone() } else { cdp_client::sanitize::redact_url(&page.url) };
+        let url = if full_urls { page.url.clone() } else { cdp_client::sanitize::redact_credentials(&page.url) };
         format!("  --tab={}  {}", page.target_id, url)
     }).collect::<Vec<_>>().join("\n")
 }

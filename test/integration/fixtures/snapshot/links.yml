@@ -9,10 +9,10 @@
         - /url: http://vault.sliccy.ai
     - listitem [ref=e8]:
       - link "Private" [ref=e9] [cursor=pointer]:
-        - /url: https://…:…@example.org/private?id_token=…#…
+        - /url: https://…:…@example.org/private?id_token=SECRET9#access_token=SECRET10
     - listitem [ref=e10]:
       - link "Next" [ref=e11] [cursor=pointer]:
-        - /url: /next?page=…
+        - /url: /next?page=3
     - listitem [ref=e12]:
       - link "Plain" [ref=e13] [cursor=pointer]:
         - /url: https://example.org/plain
