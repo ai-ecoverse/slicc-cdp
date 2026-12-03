@@ -370,8 +370,12 @@ test('C5 diagnostics hash values but preserve commands, error classes and physic
     assert(trace.record.wire.some((entry) => entry.message.method === 'Target.attachToTarget'));
     assert(trace.record.wire.some((entry) => entry.message.method === 'Fetch.enable'));
     assert(trace.record.wire.some((entry) => entry.message.method === 'Target.detachFromTarget'));
-    assert(trace.record.wire.some((entry) => entry.message.method === 'Target.detachedFromTarget'));
-    assert(trace.record.events.some((entry) => entry.event.method === 'Target.detachedFromTarget'));
+    const detached = (message) =>
+      message.method === 'Target.detachedFromTarget' &&
+      message.params.sessionId.sha256 === diagnosticValue(sessionId).sha256;
+    const wire = trace.record.wire.find((entry) => detached(entry.message));
+    const delivered = trace.record.events.find((entry) => detached(entry.event));
+    assert(wire.order < delivered.order);
     assert.equal(trace.record.calls[0].id, 1);
     const failed = {
       send: async () => {

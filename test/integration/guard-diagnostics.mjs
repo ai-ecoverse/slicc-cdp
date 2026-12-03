@@ -104,13 +104,15 @@ export function observeErrorFrameSnapshot(send, mismatch) {
 
 export async function guardDiagnostics(wsUrl, metadata) {
   const record = { ...metadata, calls: [], events: [], wire: [], bridge: [], snapshots: [] };
+  let order = 0;
+  const stamp = () => ({ at: Date.now(), order: ++order });
   const methods = new Map();
   const proxy = await cdpProxy(wsUrl, {
     observe: (direction, message) => {
       if (direction === 'client' && message.id !== undefined)
         methods.set(message.id, message.method);
       record.wire.push({
-        at: Date.now(),
+        ...stamp(),
         direction,
         ...(direction === 'browser' && message.id !== undefined
           ? { responseTo: methods.get(message.id) }
@@ -128,23 +130,24 @@ export async function guardDiagnostics(wsUrl, metadata) {
     onMessage: (message) => {
       if (message.event)
         record.events.push({
-          at: Date.now(),
+          ...stamp(),
           event: { ...diagnosticValue(message.event), method: message.event.method },
         });
       if (message.diagnostic)
-        record.bridge.push({ at: Date.now(), ...diagnosticValue(message.diagnostic) });
+        record.bridge.push({ ...diagnosticValue(message.diagnostic), ...stamp() });
     },
     wrap: (client) => {
+      const calls = record.calls;
       const send = client.send;
       client.send = async (method, params = {}, sessionId) => {
         const call = {
-          id: record.calls.length + 1,
-          at: Date.now(),
+          id: calls.length + 1,
+          ...stamp(),
           method,
           params: diagnosticValue(params),
           sessionId: diagnosticValue(sessionId),
         };
-        record.calls.push(call);
+        calls.push(call);
         try {
           const result = await send(method, params, sessionId);
           call.result = diagnosticValue(result);
@@ -154,10 +157,11 @@ export async function guardDiagnostics(wsUrl, metadata) {
           throw error;
         } finally {
           call.finished = Date.now();
+          call.finishedOrder = ++order;
         }
       };
     },
-    snapshot: (details) => record.snapshots.push({ at: Date.now(), ...diagnosticValue(details) }),
+    snapshot: (details) => record.snapshots.push({ ...diagnosticValue(details), ...stamp() }),
     close: proxy.close,
   };
 }
