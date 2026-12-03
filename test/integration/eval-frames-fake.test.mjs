@@ -366,13 +366,13 @@ async function recoverRoot(
       },
     });
   notice();
-  await held.event('refused', (e) => e.frameId === 'CHILD' && e.reason === 'guard');
+  await held.event('refused', (e) => e.tab === 'TAB' && e.reason === 'guard');
   if (midVisit) {
     let tree = false;
     await new Promise((resolve) => {
       barrier = (message, send) => {
         if (message.method === 'Page.getFrameTree' && message.sessionId === client) tree = true;
-        if (!tree || message.method !== 'Target.getTargets' || message.params?.filter) return false;
+        if (!tree || message.method !== 'Target.getTargets') return false;
         barrier = undefined;
         releaseListing = () =>
           send({ id: message.id, result: { targetInfos: [{ ...root, type: 'page' }] } });
@@ -628,12 +628,8 @@ for (const origin of [
       home
     );
     try {
-      await held.event('refused', (event) => event.frameId === 'BLOCKED');
-      if (origin.startsWith('https:')) {
-        const refusal = await held.event('refused', (event) => event.frameId === 'DESCENDANT');
-        assert.equal(refusal.reason, 'guard');
-        assert.equal(refusal.origin, null);
-      }
+      await held.event('refused', (event) => event.tab === 'TAB' && event.reason === 'guard');
+      assert.doesNotMatch(JSON.stringify(held.events()), /BLOCKED|DESCENDANT/);
       held.child.stdin.end();
       assert.equal((await held.ended).code, 0);
       assert.ok(

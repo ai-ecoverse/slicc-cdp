@@ -82,10 +82,23 @@ impl Cdp {
         Ok(Some(from))
     }
 
+    pub fn eval_attach_tree(&mut self, session: &str) -> Result<Value, String> {
+        let tree = self.call("Page.getFrameTree", json!({}), Some(session));
+        if !self.document_locked(session) && !self.content_blocked(session) { return tree }
+        let target = self.session_target(session).ok_or_else(|| self.refusal())?;
+        let loader = self.documents.get(&target).map(|doc| doc.loader_id.clone()).ok_or_else(|| self.refusal())?;
+        if self.eval_attach_committed_root(session, &loader).is_some() && self.targets.get(&target).is_some_and(|info| info["type"] == "page") {
+            self.admit("Page.getFrameTree", &json!({}), Some(session))?;
+            self.raw_exchange("Page.getFrameTree", json!({}), Some(session), super::DOCUMENT_CHECK, false)?;
+            self.eval_attach_recovered_root(session, &loader);
+        }
+        Err(self.refusal())
+    }
+
     pub fn eval_attach_document(&mut self, session: &str, frame: &str) -> Result<Value, String> {
         let epoch = self.frame_epoch;
         let tree = self.call("Page.getFrameTree", json!({}), Some(session))?;
-        if epoch != self.frame_epoch || !self.document_tree_verified(&tree, Some(frame)) || self.content_blocked(session) {
+        if epoch != self.frame_epoch || self.document_locked(session) || !self.document_tree_verified(&tree, Some(frame)) || self.content_blocked(session) {
             return Err(self.refusal());
         }
         Self::document_frame(&tree["frameTree"], frame).cloned().ok_or_else(|| self.refusal())

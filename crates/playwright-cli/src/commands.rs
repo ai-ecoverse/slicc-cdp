@@ -632,12 +632,14 @@ fn cmd_snapshot(
 type Built = (Vec<String>, String, BTreeMap<String, RefRec>);
 
 fn build_snapshot(cdp: &mut Cdp, session: &str, invocation: &Invocation) -> Result<Built, String> {
+    if cdp.document_locked(session) { return Err(format!("{}\n", cdp.guard().refusal())) }
     let (url, title) = browser::page_location(cdp, session)?;
     let mut header = vec!["### Page".to_string(), format!("- Page URL: {}", sanitize::display_url(&url))];
     if !title.is_empty() {
         header.push(format!("- Page Title: {}", sanitize::browser_message(&title)));
     }
     let frames = browser::page_frames(cdp, session)?;
+    if cdp.document_locked(session) { return Err(format!("{}\n", cdp.guard().refusal())) }
     let chosen = invocation.flags.get("frame");
     let root = match chosen {
         Some(frame_id) => frames.iter().find(|frame| frame.frame_id == *frame_id).ok_or_else(|| {

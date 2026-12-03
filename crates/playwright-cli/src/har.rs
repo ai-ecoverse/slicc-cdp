@@ -393,7 +393,7 @@ impl Holder {
         let tree = cdp.call("Page.getFrameTree", json!({}), Some(session)).ok()?;
         let frame = tree.pointer("/frameTree/frame")?;
         let id = text(frame, "id").to_string();
-        let known = ordinary(cdp.guard(), text(frame, "url")) && ordinary(cdp.guard(), text(frame, "securityOrigin"))
+        let known = !cdp.document_locked(session) && !cdp.content_blocked(session) && ordinary(cdp.guard(), text(frame, "url")) && ordinary(cdp.guard(), text(frame, "securityOrigin"))
             && !id.is_empty() && !text(frame, "loaderId").is_empty() && text(frame, "unreachableUrl").is_empty();
         if !known { self.main_frame = id; return None }
         Some(VerifiedPage { frame: id, loader: text(frame, "loaderId").to_string() })

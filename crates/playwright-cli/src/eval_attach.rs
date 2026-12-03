@@ -125,7 +125,7 @@ struct Holder<'a> {
 
 impl Holder<'_> {
     fn refuse(&mut self, target: &str, document: &str, reason: &str) -> Result<(), String> {
-        if self.refused.get(target).is_some_and(|known| known == document || document == "blocked") { return Ok(()) }
+        if self.refused.get(target).is_some_and(|known| known == document) { return Ok(()) }
         self.refused.insert(target.to_string(), document.to_string());
         emit(json!({"event":"refused","attachmentId":self.id,"tab":target,"frameId":target,"reason":reason}))
     }
@@ -205,7 +205,7 @@ impl Holder<'_> {
 
     fn tick(&mut self, cdp: &mut Cdp, target: &str, tab: &mut Tab) -> Result<(), String> {
         absorb(cdp, tab);
-        let tree = match cdp.call("Page.getFrameTree", json!({}), Some(&tab.session)) {
+        let tree = match cdp.eval_attach_tree(&tab.session) {
             Ok(tree) => tree,
             Err(_) => { tab.installed = None; return self.refuse(target, "blocked", "guard") }
         };
@@ -331,6 +331,7 @@ impl Holder<'_> {
     }
 
     fn refuse_document(&mut self, target: &str, frame: &Value, chain: &[crate::eval_frames::Document], document: &str, reason: &str) -> Result<(), String> {
+        if reason == "guard" { return self.refuse(target, "blocked", reason) }
         self.refuse_site(target, frame, chain, document, reason, None, None, None)
     }
 

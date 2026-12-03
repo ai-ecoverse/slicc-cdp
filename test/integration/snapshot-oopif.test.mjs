@@ -315,18 +315,22 @@ for (const [label, start] of [
                 call.method === 'Page.createIsolatedWorld' && call.params.frameId === 'INNER'
             )
             .map((call) => call.target),
-          ['INNER']
+          []
         );
         const chosen = await attempt(['snapshot', '--frame=SEVEN']);
         assert.notEqual(chosen.code, 0);
         const evaluated = await attempt(['eval', '--frame=SEVEN', 'document.body.innerText']);
         assert.notEqual(evaluated.code, 0);
-        for (const output of [snapshot, frames, scoped, chosen, evaluated]) {
+        for (const output of [snapshot, scoped, chosen, evaluated]) {
           assert.doesNotMatch(
-            (output.stdout + output.stderr).replace('parentFrameId=SEVEN - ', ''),
+            output.stdout + output.stderr,
             /\bSEVEN\b|SECRET|SEVEN_CONTENT|\/os\/|inbox|\bS\d+\b/
           );
         }
+        assert.doesNotMatch(
+          (frames.stdout + frames.stderr).replace('parentFrameId=SEVEN - ', ''),
+          /\bSEVEN\b|SECRET|SEVEN_CONTENT|\/os\/|inbox|\bS\d+\b/
+        );
         assert.deepEqual(bound(fake, seven.targetId), []);
         assert.deepEqual(
           fake.calls.filter(

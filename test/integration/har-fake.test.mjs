@@ -68,8 +68,14 @@ export async function harFixture(body, options = {}) {
     send('Network.loadingFinished', { requestId: id, timestamp: 1.2 });
   };
   const checkpoint = async (count) => {
+    const origin = new URL(tab.url).origin;
     send('Page.frameNavigated', {
-      frame: { id: 'TAB', loaderId: 'L', url: tab.url, securityOrigin: new URL(tab.url).origin },
+      frame: {
+        id: 'TAB',
+        loaderId: tab.loaderId,
+        url: tab.url,
+        securityOrigin: origin === 'null' ? '://' : origin,
+      },
     });
     await held.event('checkpoint', (event) => count === undefined || event.entries === count);
     return JSON.parse(await readFile(file, 'utf8'));
@@ -513,9 +519,38 @@ test('a paused holder answers the old connection guard while it reattaches on a 
   );
 });
 
+test('a projected tree on a locked ordinary page does not resume HAR capture', async () => {
+  await harFixture(async ({ backend, tab, start, request, response, checkpoint }) => {
+    tab.childFrames = [
+      {
+        frame: {
+          id: 'PRIVATE-FRAME',
+          parentId: 'TAB',
+          loaderId: 'CHILD',
+          url: 'https://vault.sliccy.ai/private',
+          securityOrigin: 'https://vault.sliccy.ai',
+        },
+      },
+    ];
+    const held = await start(['--content=embed']);
+    await held.event('paused');
+    request('SKIPPED', 'https://example.test/while-paused');
+    response('SKIPPED', 'https://example.test/while-paused');
+    const har = await checkpoint(0);
+    held.child.stdin.end();
+    const ended = await held.ended;
+    assert.equal(ended.code, 0, ended.stderr);
+    assert.deepEqual(har.log.entries, []);
+    assert.doesNotMatch(ended.stdout + ended.stderr, /PRIVATE-FRAME|while-paused|vault/);
+    assert.ok(!held.events().some((event) => event.event === 'resumed'));
+    assert.ok(!backend.calls.some((call) => call.method === 'Network.getResponseBody'));
+  });
+});
+
 test('HAR admits only the ordinary main document ending a pause and omits unverified candidates', async () => {
   await harFixture(async ({ home, backend, tab, start, send, request, response, checkpoint }) => {
     tab.url = 'about:blank';
+    tab.loaderId = 'BLANK';
     const held = await start(['--content=embed']);
     await held.event('paused');
     request('PAUSED_FETCH', 'https://example.test/not-recorded');
@@ -547,8 +582,14 @@ test('HAR admits only the ordinary main document ending a pause and omits unveri
       { type: 'Document', frameId: 'TAB', documentURL: 'https://example.test/page', loaderId: 'L' }
     );
     tab.url = 'https://example.test/page';
+    tab.loaderId = 'L';
     send('Page.frameNavigated', {
-      frame: { id: 'TAB', loaderId: 'L', url: tab.url, securityOrigin: 'https://example.test' },
+      frame: {
+        id: 'TAB',
+        loaderId: tab.loaderId,
+        url: tab.url,
+        securityOrigin: 'https://example.test',
+      },
     });
     await held.event('resumed');
     response('DOCUMENT', 'https://example.test/page');

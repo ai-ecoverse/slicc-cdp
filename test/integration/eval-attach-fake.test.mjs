@@ -43,6 +43,11 @@ for (const world of ['main', 'isolated']) {
           assert.equal(ready.loaderId, 'NEXT');
           assert.deepEqual((await held.event('message')).payload, { arbitrary: 'early source' });
         }
+        if (mode === 'scriptless') {
+          backend.navigate(tab, 'https://vault.sliccy.ai/private', 'PROTECTED');
+          await held.event('refused', (event) => event.reason === 'guard');
+          assert.doesNotMatch(JSON.stringify(held.events()), /vault|private|PROTECTED/);
+        }
         held.child.stdin.end();
         assert.equal((await held.ended).code, 0);
         const installs = backend.calls.filter((call) =>

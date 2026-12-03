@@ -292,6 +292,7 @@ impl Holder {
 
     fn install(&mut self, cdp: &mut Cdp) -> Result<(i64, String), String> {
         let tree = cdp.call("Page.getFrameTree", json!({}), Some(&self.session))?;
+        if cdp.document_locked(&self.session) || cdp.content_blocked(&self.session) { return Err(format!("{}\n", cdp.guard().refusal())) }
         let frame = tree.pointer("/frameTree/frame").cloned().unwrap_or(Value::Null);
         let (Some(frame_id), Some(loader)) = (frame["id"].as_str(), frame["loaderId"].as_str()) else {
             return Err(format!("{}\n", cdp.guard().refusal()));
