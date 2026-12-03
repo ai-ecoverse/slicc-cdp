@@ -5,11 +5,13 @@ import { guarded } from './guard-client.mjs';
 
 for (const protectedFrame of [false, true]) {
   test(`page scope content events ${protectedFrame ? 'protected' : 'ordinary'}`, async () => {
+    let armed = false;
     const childFrames = [];
     const fake = await fakeCdp({
       childFrames,
       onCommand(message, event) {
-        if (message.method !== 'Runtime.evaluate' || message.params.expression !== '0') return;
+        if (!armed || message.method !== 'Page.enable') return;
+        armed = false;
         const origin = protectedFrame ? 'https://vault.sliccy.ai' : 'https://example.test';
         childFrames.push({
           frame: {
@@ -37,10 +39,11 @@ for (const protectedFrame of [false, true]) {
       });
       const { sessionId } = await client.send('Target.attachToTarget', { targetId, flatten: true });
       const from = client.events.length;
-      await client.send('Runtime.evaluate', { expression: '0' }, sessionId);
+      armed = true;
+      await client.send('Page.enable', {}, sessionId);
       assert.equal(
         client.events.slice(from).filter((event) => event.method === 'DOM.documentUpdated').length,
-        1
+        protectedFrame ? 0 : 1
       );
       assert.equal(
         client.events.slice(from).filter((event) => event.method === 'DOM.setChildNodes').length,

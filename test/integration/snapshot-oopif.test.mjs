@@ -183,7 +183,9 @@ test('native frames list a same-process Seven child by bare origin, not a withhe
   withheld.tree.frame.id = 'UNLISTED-FRAME';
   await drive(nativeRunner, ['SEVEN'], [withheld], async (run, fake) => {
     fake.targets.find((target) => target.targetId === 'TAB1').childFrames = [seven.tree];
+    const mark = fake.calls.length;
     const frames = await run(['frames']);
+    assert.ok(!fake.calls.slice(mark).some((call) => call.method === 'Runtime.evaluate'));
     assert.match(
       frames.stdout,
       /^.*\[child\] frameId=SEVEN parentFrameId=TAB1 - https:\/\/seven\.sliccy\.ai$/m

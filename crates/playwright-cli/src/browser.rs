@@ -139,7 +139,11 @@ pub(crate) fn create_target_tracking(
     let mut navigation = None;
     let mark = cdp.events().len();
     let loaded = if blank {
-        cdp.wait_load(&session)
+        if cdp.document_locked(&session) && !cdp.session_blocked(&session) {
+            Ok(())
+        } else {
+            cdp.wait_load(&session)
+        }
     } else {
         match cdp.call("Page.navigate", json!({ "url": url }), Some(&session)) {
             Ok(result) => {
@@ -289,11 +293,18 @@ pub fn navigate(
         route::arm(cdp, target_id, &session, &state.routes)?;
         let deferred = cdp.content_blocked(&session);
         arm_network_when_ordinary(cdp, &session, state)?;
+        let mark = cdp.events().len();
         let result = cdp.call("Page.navigate", json!({ "url": url }), Some(&session))?;
         if let Some(error) = result.get("errorText").and_then(|v| v.as_str()) {
             return Err(format!("navigate: {error}\n"));
         }
-        cdp.wait_load(&session)?;
+        let locked = |cdp: &Cdp| cdp.document_locked(&session) && !cdp.session_blocked(&session);
+        let wait_for_event = locked(cdp) || match cdp.wait_load(&session) {
+            Ok(()) => false,
+            Err(err) if locked(cdp) && err.trim_end() == cdp.guard().refusal() => true,
+            Err(err) => return Err(err),
+        };
+        if wait_for_event && navigation_commits(&result) { cdp.wait_load_since(&session, mark)?; }
         if deferred { arm_network_when_ordinary(cdp, &session, state)?; }
         Ok(())
     })();

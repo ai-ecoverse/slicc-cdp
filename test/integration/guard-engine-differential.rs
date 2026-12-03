@@ -7,11 +7,12 @@ use slicc_browsers::{protected::vectors, GUARD_VECTORS};
 use std::collections::BTreeMap;
 use url::Url;
 
-struct Pair(before::Protected, Protected);
+struct Pair(before::Protected, Protected, slicc_browsers::engine::Engine);
 
 impl Pair {
     fn new(extra: &[&str]) -> Self {
-        Self(before::Protected::new(extra), Protected::new(extra))
+        let engine = slicc_browsers::engine::Engine::embedded().unwrap().try_with_extra_origins(&extra.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        Self(before::Protected::new(extra), Protected::new(extra), engine)
     }
 
     fn socket_url(text: &str) -> Option<String> {
@@ -48,7 +49,9 @@ impl Pair {
             let fallback = self.socket_origin(first) || self.1.unparseable(first) || parts.filter_map(|part| part.strip_prefix('0')).any(|site| {
                 self.1.unparseable(site) || Self::socket_url(site).is_some_and(|url| self.0.storage_key(&format!("https://ordinary.example/^0{url}")))
             });
-            assert!(self.1.storage_key(key) && fallback, "only websocket or protective parser fallback may tighten a storage read: {key}");
+            let class = self.2.storage_key_class(key);
+            let strict = matches!(class.role, slicc_browsers::engine::Role::Unparseable | slicc_browsers::engine::Role::Extra);
+            assert!(self.1.storage_key(key) && (strict || fallback), "unlisted storage key change: {key} {class:?}");
         }
     }
 }
@@ -58,7 +61,7 @@ fn protected_corpus() {
     let rows = vectors();
     let extra = rows.origins.iter().map(String::as_str).collect::<Vec<_>>();
     compare_protected_corpus(Pair::new(&extra));
-    compare_protected_corpus(Pair(before::Protected::new(&[]), Protected::default()));
+    compare_protected_corpus(Pair::new(&[]));
 }
 
 #[allow(deprecated)]

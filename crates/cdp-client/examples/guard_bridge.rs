@@ -128,10 +128,15 @@ fn emit(value: Value) {
 }
 
 fn answer(id: Value, result: Result<Value, String>) {
+    answer_code(id, result.map_err(|message| (None, message)));
+}
+
+fn answer_code(id: Value, result: Result<Value, (Option<i64>, String)>) {
     emit(json!({"audit":{"id":id,"stage":"complete"}}));
     match result {
         Ok(value) => emit(json!({"id":id,"result":value})),
-        Err(message) => emit(json!({"id":id,"error":{"message":message}})),
+        Err((Some(code), message)) => emit(json!({"id":id,"error":{"code":code,"message":message}})),
+        Err((None, message)) => emit(json!({"id":id,"error":{"message":message}})),
     }
 }
 
@@ -321,12 +326,13 @@ fn main() {
                         }
                     }
                 } else {
-                    let result = cdp.call(method, params, session);
+                    let result = if method.ends_with(".enable") { cdp.call_enable(method, params, session) }
+                        else { cdp.call(method, params, session).map_err(|e| (None, e)) };
                     for event in &cdp.events()[seen..] {
                         emit(json!({"event":event}));
                     }
                     seen = cdp.events().len();
-                    answer(message["id"].clone(), result);
+                    answer_code(message["id"].clone(), result);
                 }
                 command.set(None);
                 dispatcher.borrow_mut().busy = false;

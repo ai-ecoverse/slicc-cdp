@@ -494,7 +494,7 @@ fn frame_carrier_get_frame_tree_protected_origin_ordinary_url_child_scrubs_in_pl
         listed
             .pointer("/frameTree/frame/name")
             .and_then(Value::as_str),
-        Some("main")
+        Some("")
     );
     assert_eq!(
         listed
@@ -876,7 +876,8 @@ fn frame_carrier_a_frame_whose_loader_matched_default_context_reports_a_protecte
     let listed = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
     let text = listed.to_string();
     assert!(!text.contains("SRCDOC_SECRET_NAME"), "{text}");
-    assert!(text.contains("\"main\"") && text.contains("\"OLD\"") && text.contains("\"NONE\""), "{text}");
+    assert_eq!(listed["frameTree"]["frame"]["name"], "");
+    assert!(text.contains("\"OLD\"") && text.contains("\"NONE\""), "{text}");
     assert!(text.contains("old-name") && text.contains("none-name"), "{text}");
     assert!(!cdp.is_protected_target("T"));
 

@@ -103,6 +103,22 @@ impl Cdp {
         self.removed_frames.insert((target.to_string(), id.to_string()), FrameRemoval::Remove { root: (root, loader), epoch: self.frame_epoch });
     }
 
+    pub(super) fn note_destroyed_iframe(&mut self, target: &str) {
+        if !self.seal_epochs.contains_key(target) && !self.failed_origin_reads.contains(target) { return }
+        let Some(page) = self.page_scope_owner(target).filter(|owner| owner != target) else { return };
+        let parent = self.targets[target]["parentFrameId"].as_str();
+        let aliases = self.unchecked_documents.iter().filter_map(|((owner, _, frame), observed)| {
+            (owner == target && parent.is_some() && observed.frame["parentId"].as_str() == parent && self.sealed_children.contains_key(frame)
+                && self.document_versions.get(&(owner.clone(), frame.clone())).is_some_and(|loader| observed.frame["loaderId"] == *loader)).then_some(frame.as_str())
+        });
+        let frames: BTreeSet<String> = self.own_frame_ids(target).chain(aliases).map(str::to_owned).collect();
+        for frame in frames {
+            if let Some(loader) = self.document_versions.get(&(target.to_string(), frame.clone())) {
+                self.removed_frames.insert((page.clone(), frame), FrameRemoval::IframeGone { target:target.into(), loader:loader.clone() });
+            }
+        }
+    }
+
     pub(super) fn note_unlisted_iframes(&mut self, page: &str, infos: &[Value]) {
         if !self.unchecked_documents.keys().any(|(owner, _, _)| owner == page) { return }
         let Some(live) = infos.iter().map(|info| info["targetId"].as_str()).collect::<Option<BTreeSet<_>>>() else { return };

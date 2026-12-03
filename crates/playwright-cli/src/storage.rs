@@ -159,7 +159,7 @@ fn refusal(guard: &Protected, origin: &str) -> String {
 fn web_origin(guard: &Protected, text: &str) -> Option<String> {
     let url = url::Url::parse(text).ok().filter(|url| matches!(url.scheme(), "http" | "https"))?;
     let origin = url.origin().ascii_serialization();
-    (origin != "null" && !guard.url(text) && !guard.url(&origin) && !guard.storage_key(&origin)).then_some(origin)
+    (origin != "null" && !guard.url(text) && !guard.url(&origin)).then_some(origin)
 }
 
 fn items(result: &Value) -> Vec<(String, String)> {

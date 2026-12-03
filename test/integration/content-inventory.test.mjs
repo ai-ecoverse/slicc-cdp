@@ -159,6 +159,22 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     assert.ok(!classified.has(event), event);
   }
   const scripted = {
+    'zone_rows_test.rs': {
+      sent: [
+        'DOMStorage.getDOMStorageItems',
+        'IndexedDB.requestDatabaseNames',
+        'CacheStorage.requestEntries',
+        'Storage.clearDataForStorageKey',
+        'FileSystem.getDirectory',
+      ],
+      events: [
+        'DOMStorage.domStorageItemAdded',
+        'DOMStorage.domStorageItemUpdated',
+        'Storage.cacheStorageContentUpdated',
+        'Storage.indexedDBContentUpdated',
+        'Storage.storageBucketCreatedOrUpdated',
+      ],
+    },
     'document_verification_test.rs': {
       sent: ['Target.getTargets', 'Page.getFrameTree', 'Runtime.disable', 'Runtime.enable'],
       events: [
@@ -295,6 +311,14 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'DOM.enable',
         'Page.enable',
         'Emulation.setDeviceMetricsOverride',
+        'Debugger.enable',
+        'Page.getFrameTree',
+        'Emulation.setFocusEmulationEnabled',
+        'Emulation.setEmulatedMedia',
+        'Fetch.enable',
+        'DOM.getDocument',
+        'Runtime.evaluate',
+        'Runtime.addBinding',
         'Emulation.setTouchEmulationEnabled',
         'Target.setAutoAttach',
         'Page.handleJavaScriptDialog',
@@ -306,6 +330,8 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'DOM.describeNode',
       ],
       events: [
+        'Page.frameNavigated',
+        'Page.frameDetached',
         'Accessibility.nodesUpdated',
         'Performance.metrics',
         'Target.attachedToTarget',

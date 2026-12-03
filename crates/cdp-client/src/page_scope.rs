@@ -67,6 +67,12 @@ impl Cdp {
         self.runtime_prepare_probe("inventory-read", json!({}));
         let left = saved_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now())).unwrap_or(DOCUMENT_CHECK);
         if left.is_zero() { return Err(self.refusal()) }
+        let membership: Vec<_> = if self.targets.get(&target).is_some_and(|info| info["type"] == "page") && session.is_some_and(|s| self.document_locked(s)) {
+            self.remote_lock_members(&target).into_iter().map(|(id, owner)| {
+                let absent = self.targets.check_absence(&id, &owner, &target);
+                (id, owner, absent)
+            }).collect()
+        } else { Vec::new() };
         let inventory_epoch = (self.frame_epoch, self.page_scope_unknown, self.page_scope_epochs.get(&target).copied());
         let listed = self.raw_call("Target.getTargets", json!({"filter":[{}]}), None, left).map_err(|_| self.unverified())?;
         #[cfg(test)]
@@ -240,6 +246,15 @@ impl Cdp {
                     && if frame[4].is_empty() { self.documents.get(&page).is_some_and(|doc| !doc.previous) } else { self.ordinary_child_error(id, &frame[0], &frame[3], &ordinary_error_roots) };
                 !ordinary_error && (self.guard.url(&frame[1]) || self.guard.url(&frame[2]))
             }) { return Err(self.refusal()) }
+        if !membership.is_empty() && !isolated && page == target && held.is_empty() && !frames.values().any(|frame| self.unproven_child(frame))
+            && guard.is_some() && guard.as_ref() == self.guards.get(&page) && !self.unchecked_document(&page)
+            && inventory_epoch == (self.frame_epoch, self.page_scope_unknown, self.page_scope_epochs.get(&page).copied()) {
+            if let Some(live) = listed["targetInfos"].as_array().and_then(|infos| infos.iter().map(|info| info["targetId"].as_str().filter(|id| frame_text_known(id))).collect::<Option<BTreeSet<_>>>()) {
+                for (id, owner, absent) in membership {
+                    absent.set(!nodes.contains_key(&id) && !nodes.contains_key(&owner) && !live.contains(id.as_str()) && !live.contains(owner.as_str()));
+                }
+            }
+        }
         if !isolated {
             for (id, owner_page) in next_owners { self.page_scope_owners.insert(id, owner_page); }
         }

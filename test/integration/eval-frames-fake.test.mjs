@@ -605,7 +605,9 @@ for (const origin of [
     try {
       await held.event('refused', (event) => event.frameId === 'BLOCKED');
       if (origin.startsWith('https:')) {
-        await held.event('refused', (event) => event.frameId === 'DESCENDANT');
+        const refusal = await held.event('refused', (event) => event.frameId === 'DESCENDANT');
+        assert.equal(refusal.reason, 'guard');
+        assert.equal(refusal.origin, null);
       }
       held.child.stdin.end();
       assert.equal((await held.ended).code, 0);

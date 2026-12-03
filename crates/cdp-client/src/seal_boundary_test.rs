@@ -71,7 +71,7 @@ fn boundary_mixed_events_follow_their_frame() {
     }
     let count = cdp.events().len();
     cdp.absorb(json!({"method":"Runtime.executionContextsCleared","sessionId":"S","params":{}}));
-    assert_eq!(cdp.events().len(), count + 1);
+    assert_eq!(cdp.events().len(), count);
 }
 
 #[test]
@@ -323,7 +323,7 @@ fn boundary_changed_probe_listing_needs_fresh_root() {
 }
 
 #[test]
-fn boundary_mixed_page_preserves_attributable_control_notifications() {
+fn boundary_mixed_page_withholds_catalog_events_even_from_ordinary_frames() {
     let mut cdp = error_page_client();
     let mut child = own_error_frame("C1", POPUP_SEVEN);
     child["id"] = json!("C");
@@ -331,10 +331,10 @@ fn boundary_mixed_page_preserves_attributable_control_notifications() {
     cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":child}}));
     let count = cdp.events().len();
     cdp.absorb(json!({"method":"DOM.documentUpdated","sessionId":"S","params":{}}));
-    assert_eq!(cdp.events().len(), count + 1);
-    for (frame, visible) in [("F",true),("C",false)] {
+    assert_eq!(cdp.events().len(), count);
+    for frame in ["F", "C"] {
         let count = cdp.events().len();
         cdp.absorb(json!({"method":"Runtime.executionContextCreated","sessionId":"S","params":{"context":{"id":1,"origin":"https://example.test","name":"","auxData":{"frameId":frame,"isDefault":true}}}}));
-        assert_eq!(cdp.events().len(), count + usize::from(visible));
+        assert_eq!(cdp.events().len(), count);
     }
 }

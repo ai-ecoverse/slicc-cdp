@@ -59,7 +59,9 @@ for (const locked of [false, true]) {
         .sessionId;
       await client.send('Runtime.enable', {}, session);
       const from = client.events.length;
-      await client.send('Page.getLayoutMetrics', {}, session);
+      const metrics = client.send('Page.getLayoutMetrics', {}, session);
+      if (locked) await assert.rejects(metrics, /slicc: refused:/);
+      else await metrics;
       const console = client.events
         .slice(from)
         .filter((event) => event.method === 'Runtime.consoleAPICalled');

@@ -106,9 +106,16 @@ fn tolerate(cdp: &mut Cdp, method: &str, session: &str) -> Result<(), String> {
 }
 
 pub fn absorb(cdp: &mut Cdp, session: &str) -> Result<(Vec<ConsoleEntry>, Vec<NetRequest>), String> {
-    if cdp.content_blocked(session) { return Ok((Vec::new(), Vec::new())); }
+    if cdp.content_blocked(session) || cdp.document_locked(session) { return Ok((Vec::new(), Vec::new())); }
+    let trace = collect(cdp, session);
+    if cdp.document_locked(session) && !cdp.session_blocked(session)
+        && trace.as_ref().err().is_none_or(|err| err.trim_end() == cdp.guard().refusal()) { return Ok((Vec::new(), Vec::new())); }
+    trace
+}
+
+fn collect(cdp: &mut Cdp, session: &str) -> Result<(Vec<ConsoleEntry>, Vec<NetRequest>), String> {
     flush(cdp, session)?;
-    if cdp.content_blocked(session) { return Err(format!("{}\n", cdp.guard().refusal())); }
+    if cdp.content_blocked(session) || cdp.document_locked(session) { return Err(format!("{}\n", cdp.guard().refusal())); }
     let jar = cdp.call("Network.getAllCookies", json!({}), Some(session))?;
     let events = cdp.events().to_vec();
     let (mut console, mut raws) = from_events(&events, session);

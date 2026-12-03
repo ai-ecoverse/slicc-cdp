@@ -92,6 +92,52 @@ for (const layout of ['local', 'remote', 'nested']) {
   }
 }
 
+test('only a stable inventory and renderer tree retire an absent protected iframe', async () => {
+  let restore;
+  let locked;
+  const { fake, client, page, sessionId } = await fixture('remote', protectedOrigin, {
+    intercept(message, send) {
+      if (!restore || message.method !== 'Target.getTargets' || !message.params.filter)
+        return false;
+      restore = false;
+      const targetInfos = fake.targets.map(({ targetId, type, url, parentFrameId }) => ({
+        targetId,
+        type,
+        url,
+        parentFrameId,
+      }));
+      fake.targets.push(locked);
+      send({ method: 'Target.targetInfoChanged', params: { targetInfo: locked } });
+      send({ id: message.id, result: { targetInfos } });
+      return true;
+    },
+  });
+  const method = 'Runtime.getHeapUsage';
+  const read = () => client.send(method, {}, sessionId);
+  const refuse = async () => {
+    const mark = fake.calls.length;
+    await assert.rejects(read(), /slicc: refused:/);
+    assert.ok(!fake.calls.slice(mark).some((call) => call.method === method));
+  };
+  try {
+    await refuse();
+    locked = fake.targets.pop();
+    page.childFrames.push({ frame: frame('M', protectedOrigin, 'P') });
+    await refuse();
+    page.childFrames.pop();
+    restore = true;
+    await refuse();
+    assert.equal(restore, false);
+    fake.targets.pop();
+    await read();
+    fake.targets.push(locked);
+    await refuse();
+  } finally {
+    await client.close();
+    await fake.close();
+  }
+});
+
 for (const reply of ['value', 'exception', 'error']) {
   test(`Runtime page scope verifies an executed ${reply} reply`, async () => {
     let page;
@@ -164,9 +210,15 @@ test('Runtime page scope filters content events after placement', async () => {
   try {
     await client.send('Runtime.enable', {}, sessionId);
     const from = client.events.length;
-    await client.send('Page.getLayoutMetrics', {}, sessionId);
+    await assert.rejects(client.send('Page.getLayoutMetrics', {}, sessionId), /slicc: refused:/);
+    const mark = fake.calls.length;
+    assert.deepEqual(await client.send('Runtime.enable', {}, sessionId), {});
+    await assert.rejects(client.send('Runtime.getHeapUsage', {}, sessionId), /slicc: refused:/);
+    const sent = fake.calls.slice(mark).filter((call) => call.sessionId === sessionId);
+    assert.ok(sent.some((call) => call.method === 'Runtime.enable'));
+    assert.ok(!sent.some((call) => call.method === 'Runtime.getHeapUsage'));
     assert.equal(
-      client.events.slice(from).some((event) => event.method === 'Runtime.consoleAPICalled'),
+      client.events.slice(from).some((event) => event.method.startsWith('Runtime.')),
       false
     );
   } finally {

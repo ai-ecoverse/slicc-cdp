@@ -62,10 +62,17 @@ export function differential() {
     compare('cookieDomain', row.domain, old.cookieDomain(row.domain), after);
   }
   for (const row of vectors.storageKeys) {
-    const after = current.storageKey(row.key).protected;
+    const { protected: after, role } = current.storageKeyClass(row.key);
+    if (row.role) assert.equal(role, row.role, row.key);
     assert.equal(after, row.protected, row.key);
     const reasons = row.key.split('^').map((part, i) => urlReason(i ? part.slice(1) : part, after));
-    compare('storageKey', row.key, old.storageKey(row.key), after, reasons.find(Boolean));
+    const reason =
+      role === 'unparseable'
+        ? 'Malformed Chromium StorageKey'
+        : role === 'extra'
+          ? 'Same-scheme top-level site contains an extra origin'
+          : reasons.find(Boolean);
+    compare('storageKey', row.key, old.storageKey(row.key), after, reason);
   }
   for (const row of vectors.zoneHosts) {
     const after = current.zoneHost(row.host);

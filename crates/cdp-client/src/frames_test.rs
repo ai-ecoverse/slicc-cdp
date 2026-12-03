@@ -216,9 +216,9 @@ fn a_refused_lookup_of_a_frame_id_that_is_not_the_sessions_tab_defers_to_the_fra
         for (method, mut params) in reads.clone() {
             params["frameId"] = json!(frame);
             let (mut cdp, sent, _) = over_extension(MAIN_FRAME);
-            let whole_page = method.starts_with("DOM.") || method.starts_with("Accessibility.");
-            assert_eq!(cdp.call(method, params, Some("S")).is_err(), whole_page, "{method} {frame}");
-            assert_eq!(sent_with_frame(&sent, frame), if whole_page { Vec::new() } else { vec![method.to_string()] }, "{method} {frame}");
+            let content = method != "Page.createIsolatedWorld";
+            assert_eq!(cdp.call(method, params, Some("S")).is_err(), content, "{method} {frame}");
+            assert_eq!(sent_with_frame(&sent, frame), if content { Vec::new() } else { vec![method.to_string()] }, "{method} {frame}");
             assert!(!cdp.is_protected_target(frame), "{method} {frame}");
         }
     }

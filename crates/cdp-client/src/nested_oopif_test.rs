@@ -1258,7 +1258,7 @@ fn a_protected_middle_frame_never_leaks_through_its_ordinary_top_or_grandchild()
                 ("grandchild pixels withheld while the middle is in the page", true),
                 ("top page protected before middle events", false),
                 ("grandchild frame event on top session", true),
-                ("grandchild context on top session", true),
+                ("grandchild context on top session", false),
                 ("middle origin in top session events", false),
                 ("top page latched after in-process middle events", false),
                 ("grandchild session content refused after middle events", true),
