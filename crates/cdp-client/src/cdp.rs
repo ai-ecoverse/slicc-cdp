@@ -4422,7 +4422,6 @@ impl Cdp {
         {
             return None;
         }
-        let epoch = self.frame_epoch;
         let root = self.root_identity(&target);
         self.origin_probing = true;
         self.probing.insert(target.clone());
@@ -4449,6 +4448,7 @@ impl Cdp {
         if let Some(session) = &private {
             let kept = self.notice_sessions.get(&target) == Some(session);
             self.guard_sessions.insert(session.clone());
+            let epoch = self.frame_epoch;
             let tree = self.exchange_reply("Page.getFrameTree", json!({}), Some(session), step(), false);
             let detached = self.pending_events.iter().any(|p| p.session_event("Target.detachedFromTarget", session));
             if detached { self.finish_detach(session); }
