@@ -638,9 +638,9 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "slicc-browsers"
-version = "1.56.0"
+version = "1.57.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae304c0c255551a96d28272c879322f0b491fb1e2a4a0bcfb1f39230d180df80"
+checksum = "9060b5aad42cb90a38ed51814097fa9f71b90fad9dddae49b9212bb73374073d"
 dependencies = [
  "percent-encoding",
  "serde",

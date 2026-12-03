@@ -199,6 +199,10 @@ impl Protected {
         self.engine.is_some() && self.rules.sealed_allowed.iter().flatten().any(|allowed| method == allowed)
     }
 
+    pub(crate) fn lock_setup(&self, method: &str) -> bool {
+        (method.ends_with(".enable") || method.starts_with("Emulation.") || method == "Target.setAutoAttach") && self.sealed_allowed(method)
+    }
+
     pub(crate) fn sealed_event(&self, method: &str) -> bool {
         self.engine.is_none() || self.rules.sealed_events.iter().flatten().any(|rule| {
             rule == method || rule.strip_suffix('*').is_some_and(|prefix| method.starts_with(prefix))
