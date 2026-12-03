@@ -267,6 +267,102 @@ test('eval frames fake: protected children and ancestors never install and root 
   }
 });
 
+test('eval frames fake: root context arrives before guard commit and sealed OOPIF removal', async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), 'slicc-eval-frame-recovery-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  let wire;
+  const backend = await evalBackend({
+    intercept(_message, send) {
+      wire = send;
+      return false;
+    },
+  });
+  t.after(() => backend.close());
+  const root = { targetId: 'TAB', url: 'https://example.test/top', loaderId: 'TOP' };
+  const foreign = 'https://foreign.test';
+  const child = {
+    targetId: 'CHILD',
+    type: 'iframe',
+    parentFrameId: 'TAB',
+    url: `${foreign}/next`,
+    loaderId: 'NEXT',
+  };
+  child.frame = { ...frame('CHILD', 'TAB', foreign, 'NEXT'), url: child.url };
+  backend.targets.push(root, child);
+  await writeFile(path.join(home, 'shim.js'), 'send(location.href);');
+  const held = holder(
+    backend.url,
+    ['eval-attach', 'shim.js', '--tab', 'TAB', '--frames', foreign],
+    home
+  );
+  t.after(() => held.child.kill('SIGKILL'));
+  await held.event('document-ready', (e) => e.tab === 'TAB' && e.url === child.url);
+  const sessions = (target) =>
+    backend.calls
+      .filter((c) => c.target === target && c.method === 'Page.enable')
+      .map((c) => c.sessionId);
+  const install = (c) => c.params?.expression?.startsWith('(() => { const queue = [];');
+  const client = backend.calls.find((c) => c.target === 'TAB' && install(c)).sessionId;
+  const guard = sessions('TAB').find((id) => id !== client);
+  assert.ok(guard);
+  const event = (sessionId, method, params) => wire({ sessionId, method, params });
+  child.url = 'https://vault.sliccy.ai/protected';
+  child.frame = {
+    id: 'CHILD',
+    parentId: 'TAB',
+    loaderId: 'SEALED',
+    url: 'chrome-error://chromewebdata/',
+    securityOrigin: '://',
+    unreachableUrl: child.url,
+  };
+  for (const id of sessions('CHILD')) event(id, 'Page.frameNavigated', { frame: child.frame });
+  wire({
+    method: 'Target.targetInfoChanged',
+    params: {
+      targetInfo: { type: 'iframe', targetId: 'CHILD', parentFrameId: 'TAB', url: child.url },
+    },
+  });
+  await held.event('refused', (e) => e.frameId === 'CHILD' && e.reason === 'guard');
+  root.url = 'https://example.test/recovered';
+  root.loaderId = 'RECOVERY';
+  root.frame = {
+    id: 'TAB',
+    url: root.url,
+    securityOrigin: 'https://example.test',
+    loaderId: root.loaderId,
+  };
+  event(guard, 'Page.frameStartedNavigating', {
+    frameId: 'TAB',
+    url: root.url,
+    loaderId: root.loaderId,
+    navigationType: 'differentDocument',
+  });
+  for (const id of [client, guard]) {
+    event(id, 'Runtime.executionContextsCleared', {});
+    event(id, 'Page.frameNavigated', { frame: root.frame });
+    event(id, 'Runtime.executionContextCreated', {
+      context: {
+        id: 1,
+        uniqueId: 'default:TAB:RECOVERY',
+        origin: root.frame.securityOrigin,
+        name: '',
+        auxData: { frameId: 'TAB', isDefault: true },
+      },
+    });
+  }
+  backend.targets.pop();
+  wire({ method: 'Target.targetDestroyed', params: { targetId: 'CHILD' } });
+  event(client, 'Page.loadEventFired', { timestamp: 1 });
+  await held.event('document-ready', (e) => e.frameId === 'TAB' && e.loaderId === 'RECOVERY');
+  assert.equal((await held.event('message', (e) => e.loaderId === 'RECOVERY')).payload, root.url);
+  held.child.stdin.end();
+  assert.equal((await held.ended).code, 0);
+  assert.deepEqual(
+    backend.calls.filter(install).map((c) => c.params.uniqueContextId),
+    ['default:TAB:TOP', 'default:CHILD:NEXT', 'default:TAB:RECOVERY']
+  );
+});
+
 test('eval frames precheck: rejects invalid origins before connecting', async () => {
   const home = await mkdtemp(path.join(tmpdir(), 'slicc-eval-frame-precheck-'));
   try {

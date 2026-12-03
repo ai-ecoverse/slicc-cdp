@@ -53,6 +53,16 @@ impl Cdp {
         }
     }
 
+    pub fn eval_attach_replay_contexts(&mut self, session: &str, loader: &str) -> Result<Option<usize>, String> {
+        let root = self.session_target(session).and_then(|target| self.documents.get(&target));
+        if !root.is_some_and(|doc| !doc.navigating && !doc.previous && !doc.probed && doc.loader_id == loader)
+            || self.content_blocked(session) || self.sealed_event_session(session) { return Ok(None) }
+        self.call("Runtime.disable", json!({}), Some(session))?;
+        let from = self.events().len();
+        self.call("Runtime.enable", json!({}), Some(session))?;
+        Ok(Some(from))
+    }
+
     pub fn eval_attach_document(&mut self, session: &str, frame: &str) -> Result<Value, String> {
         let epoch = self.frame_epoch;
         let tree = self.call("Page.getFrameTree", json!({}), Some(session))?;

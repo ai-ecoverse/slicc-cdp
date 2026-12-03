@@ -53,6 +53,7 @@ struct Tab {
     children: BTreeMap<String, Tab>,
     session: String,
     seen: usize,
+    root_loader: String,
     finish_early: bool,
     contexts: BTreeMap<i64, Value>,
     attempted: BTreeMap<String, Option<Installed>>,
@@ -160,7 +161,7 @@ impl Holder<'_> {
                 Ok(session)
             });
             match attached {
-                Ok(session) => { self.tabs.insert(target.clone(), Tab { target: target.clone(), children: BTreeMap::new(), session, seen, finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), moved: false, ended: BTreeSet::new(), installed: None }); }
+                Ok(session) => { self.tabs.insert(target.clone(), Tab { target: target.clone(), children: BTreeMap::new(), session, seen, root_loader: String::new(), finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), moved: false, ended: BTreeSet::new(), installed: None }); }
                 Err(_) => self.refuse(&target, "blocked", "guard")?,
             }
         }
@@ -187,6 +188,16 @@ impl Holder<'_> {
             tab.installed = None;
             tab.finish_early = true;
             return Ok(());
+        }
+        if tab.root_loader != loader {
+            if !self.early && !tab.root_loader.is_empty() && default_context(tab, frame_id).is_none_or(|c| tab.attempted.contains_key(text(c, "uniqueId"))) {
+                if let Ok(Some(from)) = cdp.eval_attach_replay_contexts(&tab.session, loader) {
+                    tab.contexts.clear();
+                    tab.seen = from;
+                    loader.clone_into(&mut tab.root_loader);
+                    return Ok(());
+                }
+            } else { loader.clone_into(&mut tab.root_loader); }
         }
         let infos = if self.same_origin || !self.origins.is_empty() {
             cdp.call("Target.getTargets", json!({}), None).ok().and_then(|value| value["targetInfos"].as_array().cloned()).unwrap_or_default()
@@ -270,7 +281,7 @@ impl Holder<'_> {
                 cdp::attach(cdp, id).and_then(|session| {
                     let enabled = ["Page.enable", "Runtime.enable", "Network.enable"].iter().try_for_each(|method| cdp.call(method, json!({}), Some(&session)).map(|_| ()));
                     if let Err(message) = enabled { cdp::detach(cdp, &session); return Err(message) }
-                    Ok(Tab { target: id.to_string(), children: BTreeMap::new(), session, seen, finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), moved: false, ended: BTreeSet::new(), installed: None })
+                    Ok(Tab { target: id.to_string(), children: BTreeMap::new(), session, seen, root_loader: String::new(), finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), moved: false, ended: BTreeSet::new(), installed: None })
                 })
             };
             match opened {
@@ -334,7 +345,7 @@ impl Holder<'_> {
         let loader = text(frame, "loaderId");
         let url = text(frame, "url");
         let early = self.early && chain.len() == 1;
-        let default = tab.contexts.values().find(|context| context["auxData"]["isDefault"] == true && context["auxData"]["frameId"] == frame_id).cloned();
+        let default = default_context(tab, frame_id).cloned();
         let Some(default) = default else { return Ok(()) };
         let unique = text(&default, "uniqueId");
         if unique.is_empty() { return self.unverified(target, frame, chain, loader, "default-no-uniqueId") }
@@ -460,6 +471,10 @@ fn retry(tab: &mut Tab, frame_id: &str, unique: &str, message: &str) -> bool {
     if !message.starts_with("slicc: refused:") || !moving || !live || failed >= 3 { return false }
     tab.retries.insert(unique.to_string(), failed);
     true
+}
+
+fn default_context<'a>(tab: &'a Tab, frame_id: &str) -> Option<&'a Value> {
+    tab.contexts.values().find(|context| context["auxData"]["isDefault"] == true && context["auxData"]["frameId"] == frame_id)
 }
 
 fn snapshot(cdp: &Cdp, tab: &mut Tab) {
