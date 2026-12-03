@@ -655,7 +655,7 @@ mod tests {
             assert!(guard.unparseable(text));
             assert!(guard.url(text));
             assert!(!guard.url_read_only(text));
-            assert!(!guard.storage_key(text));
+            assert!(guard.storage_key(text));
             assert_eq!(guard.refusal_for_url(text), "custom unparseable refusal");
         }
         for text in ["", "null", "://"] {
@@ -903,10 +903,11 @@ mod tests {
             assert!(!guard.url(url) && !guard.url_read_only(url) && !guard.unparseable(url), "{url}");
             assert!(!guard.target(url, false, Opener::None), "{url}");
             assert!(!guard.pattern(&format!("{url}*")), "{url}");
-            assert!(!guard.storage_key(url) && !guard.storage_key(&format!("{url}^31")), "{url}");
+            let key = format!("{}/", url::Url::parse(url).unwrap().origin().ascii_serialization());
+            assert!(!guard.storage_key(&key) && !guard.storage_key(&format!("{key}^31")), "{key}");
             assert!(!guard.cookie_url(url), "{url}");
         }
-        for key in ["https://widget.example.test/^0https://adobelogin.com", "https://widget.example.test/^0https://ims-na1.adobelogin.com^31", "https://idp.example.test/^0https://example.test"] {
+        for key in ["https://widget.example.test/^0https://adobelogin.com", "https://ims-na1.adobelogin.com/^31", "https://idp.example.test/^0https://example.test"] {
             assert!(!guard.storage_key(key), "{key}");
         }
         for domain in [".adobelogin.com", "adobelogin.com", "ims-na1.adobelogin.com", ".ims-na1.adobelogin.com", "IMS-NA1-STG1.ADOBELOGIN.COM.", "idp.example.test"] {

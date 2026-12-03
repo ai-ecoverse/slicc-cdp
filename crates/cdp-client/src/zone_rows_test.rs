@@ -103,6 +103,13 @@ fn a_cookie_read_on_an_ordinary_zone_host_drops_the_parent_domain_cookies() {
 #[test]
 fn storage_events_commands_and_replies_take_the_engine_verdict_on_a_storage_key() {
     let widget = "https://widget.example.test";
+    let corpus = slicc_browsers::protected::vectors();
+    let guard = crate::protected::Protected::new(&corpus.origins.iter().map(String::as_str).collect::<Vec<_>>());
+    let backend = || {
+        let mut cdp = zone_backend("about:blank", false);
+        cdp.guard = guard.clone();
+        cdp
+    };
     let events = |origin: &str, key: &str| [
         json!({"method":"DOMStorage.domStorageItemAdded","sessionId":"S","params":{"storageId":{"storageKey":key,"isLocalStorage":true},"key":"k","newValue":"PARTITION_VALUE"}}),
         json!({"method":"DOMStorage.domStorageItemUpdated","sessionId":"S","params":{"storageId":{"storageKey":key,"isLocalStorage":false},"key":"k","oldValue":"a","newValue":"PARTITION_VALUE"}}),
@@ -112,6 +119,7 @@ fn storage_events_commands_and_replies_take_the_engine_verdict_on_a_storage_key(
     ];
     let delivered = |event: &Value| {
         let mut cdp = Cdp::from_transport(Box::new(OrdinaryReviewTransport { inbox: VecDeque::new() }));
+        cdp.guard = guard.clone();
         cdp.absorb(event.clone());
         serde_json::to_string(cdp.events()).unwrap().contains("PARTITION_VALUE")
     };
@@ -123,11 +131,11 @@ fn storage_events_commands_and_replies_take_the_engine_verdict_on_a_storage_key(
         ("FileSystem.getDirectory", json!({"bucketFileSystemLocator":{"storageKey":key,"pathComponents":[]}})),
     ];
     let frame_key = |key: &str| {
-        let mut cdp = zone_backend("about:blank", false);
+        let mut cdp = backend();
         cdp.after("Storage.getStorageKeyForFrame", &json!({"frameId":"F"}), Some("S"), json!({"storageKey":key}))
     };
     let cache_names = |key: &str| {
-        let mut cdp = zone_backend("about:blank", false);
+        let mut cdp = backend();
         let cache = json!({"cacheId":format!("{key}|cache"),"securityOrigin":widget,"storageKey":key,"cacheName":"PARTITION_VALUE"});
         cdp.after("CacheStorage.requestCacheNames", &json!({"securityOrigin":widget}), Some("S"), json!({"caches":[cache]}))
     };
@@ -151,27 +159,37 @@ fn storage_events_commands_and_replies_take_the_engine_verdict_on_a_storage_key(
         format!("{widget}/^41^52^6chrome://newtab"),
         format!("{widget}/^0https://get.sliccy.ai"),
     ];
-    for (origin, key) in &protected {
-        assert!(crate::protected::Protected::default().storage_key(key), "{key}");
+    let check = |origin: &str, key: &str, refused: bool| {
+        assert_eq!(guard.storage_key(key), refused, "{key}");
         for event in events(origin, key) {
-            assert!(!delivered(&event), "{event}");
+            assert_eq!(delivered(&event), !refused, "{event}");
         }
         for (method, params) in commands(key) {
-            assert!(zone_refused(zone_send(&mut zone_backend("about:blank", false), method, params.clone(), Some("S"))), "{method} {params}");
+            let result = zone_send(&mut backend(), method, params.clone(), Some("S"));
+            assert!(if refused { zone_refused(result) } else { result.is_ok() }, "{method} {params}");
         }
-        assert!(zone_refused(frame_key(key)), "{key}");
-        assert!(zone_refused(cache_names(key)), "{key}");
+        if refused {
+            assert!(zone_refused(frame_key(key)), "{key}");
+            assert!(zone_refused(cache_names(key)), "{key}");
+        } else {
+            assert_eq!(frame_key(key).unwrap(), json!({"storageKey":key}), "{key}");
+            assert!(cache_names(key).unwrap().to_string().contains("PARTITION_VALUE"), "{key}");
+        }
+    };
+    for (origin, key) in protected { check(origin, &key, true); }
+    for key in ordinary { check(widget, &key, false); }
+    for row in corpus.storage_keys { check(widget, &row.key, row.protected); }
+    for params in [json!({}), json!({"storageKey":null}), json!({"cacheId":5}),
+        json!({"storageKey":format!("{widget}/"),"securityOrigin":"null"}),
+        json!({"origin":format!("{widget}/^0https://sliccy.ai")})] {
+        assert!(!backend().storage_scope_verified(&params), "{params}");
     }
-    for key in &ordinary {
-        assert!(!crate::protected::Protected::default().storage_key(key), "{key}");
-        for event in events(widget, key) {
-            assert!(delivered(&event), "{event}");
-        }
-        for (method, params) in commands(key) {
-            assert!(zone_send(&mut zone_backend("about:blank", false), method, params.clone(), Some("S")).is_ok(), "{method} {params}");
-        }
-        assert_eq!(frame_key(key).unwrap(), json!({"storageKey":key}), "{key}");
-        assert!(cache_names(key).unwrap().to_string().contains("PARTITION_VALUE"), "{key}");
+    assert!(backend().storage_scope_verified(&json!({"origin":widget})));
+    for site in slicc_browsers::catalog().protected_origins.scheme_exceptions {
+        assert_eq!(url::Url::parse(&site).unwrap().origin().ascii_serialization(), "null");
+        check(widget, &format!("{site}/"), false);
+        check(widget, &format!("{widget}/^0{site}"), false);
+        assert!(!backend().storage_scope_verified(&json!({"securityOrigin":site})));
     }
     for result in [json!({}), json!({"storageKey":null}), json!({"storageKey":7}), json!({"storageKey":[format!("{widget}/")]})] {
         let mut cdp = zone_backend("about:blank", false);

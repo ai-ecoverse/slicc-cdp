@@ -1300,6 +1300,7 @@ mod tests {
         let guard = Protected::default();
         let widget = "https://widget.example.test/";
         let protected = [
+            format!("{widget}^0https://adobelogin.com^31"),
             format!("{widget}^0https://seven.sliccy.ai"),
             format!("{widget}^0https://vault.sliccy.ai"),
             format!("{widget}^0https://main--seven.sliccy.ai"),
@@ -1321,7 +1322,6 @@ mod tests {
             format!("{widget}^412345^567890^6https://sliccy.ai"),
             format!("{widget}^41^52^6chrome://newtab"),
             format!("{widget}^0https://get.sliccy.ai"),
-            format!("{widget}^0https://adobelogin.com^31"),
             "https://sliccy.ai/".to_string(),
         ];
         let carriers = |key: &str| [

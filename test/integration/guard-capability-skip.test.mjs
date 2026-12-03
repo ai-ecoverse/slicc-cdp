@@ -116,6 +116,30 @@ test('the signInHold skip is accepted only for the sign-in hold vectors', () => 
   assert.notDeepEqual(verdictProblems([skipped]), []);
 });
 
+test('mixed pages, pre-attach sockets and the opaque grandchild do not claim frame driving', () => {
+  const declared = declaredCapabilityNames();
+  assert.equal(declared.has('protectedFrameDrivable'), false);
+  assert.equal(declared.has('persistentSubscriptions'), false);
+  for (const family of [
+    'C3.mixed-page.',
+    'C3.pre-attach-socket.',
+    'C3.protected-parent-data.page',
+  ]) {
+    const vectors = published.vectors.filter(({ id }) => id.startsWith(family));
+    assert.ok(vectors.length, family);
+    for (const vector of vectors) {
+      const required = requiredCapabilities(vector);
+      assert.ok(required.has('protectedFrameDrivable'), vector.id);
+      if (family !== 'C3.protected-parent-data.page') assert.ok(required.has('secureOrigin'));
+      if (/\.(fetch|auth)[.-]/.test(vector.id)) assert.ok(required.has('fetchInterception'));
+      for (const target of vector.targets) {
+        const skipped = row(vector, target, 'skip', 'not-supported:protectedFrameDrivable');
+        assert.deepEqual(verdictProblems([skipped]), [], vector.id);
+      }
+    }
+  }
+});
+
 test('the run does not declare autoAttach because the route refuses auto-attach', () => {
   assert.equal(declaredCapabilityNames(runCapabilities).has('autoAttach'), false);
   assert.notEqual(runCapabilities.autoAttach, true);

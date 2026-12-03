@@ -2300,24 +2300,23 @@ impl Cdp {
     }
 
     fn storage_scope_verified(&self, params: &Value) -> bool {
-        let mut scopes = Vec::new();
-        fn collect(value: &Value, scopes: &mut Vec<String>) -> bool {
+        fn verify(guard: &Protected, value: &Value, found: &mut bool) -> bool {
             let Some(items) = value.as_object() else { return false };
-            for (key, value) in items {
-                if matches!(key.as_str(), "origin" | "securityOrigin" | "storageKey" | "cacheId") {
-                    let Some(text) = value.as_str() else { return false };
-                    scopes.push(if key == "cacheId" { text.split('|').next().unwrap_or("").to_string() } else { text.to_string() });
-                } else if value.is_object() && !collect(value, scopes) { return false }
-            }
-            true
+            items.iter().all(|(key, value)| {
+                let ordinary = match key.as_str() {
+                    "origin" | "securityOrigin" => value.as_str().is_some_and(|text| {
+                        !text.contains('^') && bare_origin(text).is_some() && !guard.url(text)
+                    }),
+                    "storageKey" => value.as_str().is_some_and(|key| !guard.storage_key(key)),
+                    "cacheId" => value.as_str().is_some_and(|id| !guard.storage_key(id.split('|').next().unwrap_or(""))),
+                    _ => return !value.is_object() || verify(guard, value, found),
+                };
+                *found = true;
+                ordinary
+            })
         }
-        collect(params, &mut scopes) && !scopes.is_empty() && scopes.iter().all(|scope| {
-            let mut parts = scope.split('^');
-            let origin = parts.next().unwrap_or("");
-            let valid = |text: &str| url::Url::parse(text).ok().is_some_and(|url| url.origin().ascii_serialization() != "null" && !self.guard.url(text));
-            valid(origin) && !self.guard.storage_key(scope)
-                && parts.filter_map(|part| part.strip_prefix('0')).all(valid)
-        })
+        let mut found = false;
+        verify(&self.guard, params, &mut found) && found
     }
 
     fn verify_checks(&mut self, checks: &[(String, DocumentState)], same_document: bool, stable_page: bool) -> Result<(), String> {

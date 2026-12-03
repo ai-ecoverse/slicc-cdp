@@ -159,6 +159,22 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     assert.ok(!classified.has(event), event);
   }
   const scripted = {
+    'zone_rows_test.rs': {
+      sent: [
+        'DOMStorage.getDOMStorageItems',
+        'IndexedDB.requestDatabaseNames',
+        'CacheStorage.requestEntries',
+        'Storage.clearDataForStorageKey',
+        'FileSystem.getDirectory',
+      ],
+      events: [
+        'DOMStorage.domStorageItemAdded',
+        'DOMStorage.domStorageItemUpdated',
+        'Storage.cacheStorageContentUpdated',
+        'Storage.indexedDBContentUpdated',
+        'Storage.storageBucketCreatedOrUpdated',
+      ],
+    },
     'document_verification_test.rs': {
       sent: ['Target.getTargets', 'Page.getFrameTree', 'Runtime.disable', 'Runtime.enable'],
       events: [
