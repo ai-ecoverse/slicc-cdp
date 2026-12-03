@@ -752,9 +752,9 @@ test('eval-attach fake isolated: refused create-world CDP sequence stays countin
 });
 
 const worldCalls = (calls) => calls.filter((call) => call.method === 'Page.createIsolatedWorld');
-const moveFrames = (message, send) => {
+const moveFrames = (message, send, parentFrameId = 'TAB') => {
   for (const [method, params] of [
-    ['Page.frameAttached', { frameId: 'KID', parentFrameId: 'TAB' }],
+    ['Page.frameAttached', { frameId: 'KID', parentFrameId }],
     ['Page.frameDetached', { frameId: 'KID', reason: 'remove' }],
   ])
     send({ method, params, sessionId: message.sessionId });
@@ -1232,4 +1232,238 @@ for (const world of ['main', 'isolated']) {
     assert.ok(!backend.calls.some((c) => c.params?.uniqueContextId?.endsWith(':SEALED')));
     assert.ok(!held.events().some((e) => e.loaderId === 'SEALED' || e.reason === 'installation'));
   });
+}
+
+const documentRows = {
+  'first document of a new tab': { frameId: 'TAB', target: 'TAB', loader: 'L', before: 0 },
+  'same-process child frame': { frameId: 'SAME', target: 'TAB', loader: 'SAME-L', before: 1 },
+  'out-of-process child frame': { frameId: 'CHILD', target: 'CHILD', loader: 'CHILD-L', before: 1 },
+};
+const childDocument = (id) => ({
+  id,
+  parentId: 'TAB',
+  loaderId: `${id}-L`,
+  securityOrigin: 'https://example.test',
+  url: `https://example.test/${id.toLowerCase()}`,
+});
+const documentTargets = (frameId) => {
+  const tab = { targetId: 'TAB', url: 'https://example.test/top', loaderId: 'L' };
+  if (frameId === 'SAME') tab.childFrames = [{ frame: childDocument('SAME') }];
+  if (frameId !== 'CHILD') return [tab];
+  const frame = childDocument('CHILD');
+  const child = { targetId: 'CHILD', type: 'iframe', parentFrameId: 'TAB', url: frame.url };
+  return [tab, { ...child, loaderId: frame.loaderId, frame }];
+};
+const ownInstalls = (calls, row) =>
+  calls
+    .filter((c) => installs(c) && c.params.uniqueContextId?.includes(`:${row.frameId}:`))
+    .map((c) => c.params.uniqueContextId);
+const attemptOf = (calls, row, world) =>
+  world === 'isolated'
+    ? worldCalls(calls).filter((c) => c.params.frameId === row.frameId).length
+    : calls.filter((c) => c.method === 'Slicc.action' && c.params.phase === 'start').length -
+      row.before;
+const sealedFrame = (frame, state) =>
+  state === 'protected'
+    ? {
+        ...frame,
+        loaderId: 'VAULT',
+        url: 'https://vault.sliccy.ai/vault',
+        securityOrigin: 'https://vault.sliccy.ai',
+      }
+    : {
+        ...frame,
+        loaderId: 'SEALED',
+        url: 'chrome-error://chromewebdata/',
+        securityOrigin: '://',
+        unreachableUrl: 'https://vault.sliccy.ai/vault',
+      };
+const reseat = (row, targets, state, calls, send) => {
+  const [tab, child] = targets;
+  const owner = row.frameId === 'CHILD' ? child : tab;
+  const top = { id: 'TAB', loaderId: 'L', url: tab.url, securityOrigin: 'https://example.test' };
+  const current = row.frameId === 'SAME' ? tab.childFrames[0].frame : (owner.frame ?? top);
+  const frame = sealedFrame(current, state);
+  if (row.frameId === 'SAME') tab.childFrames[0].frame = frame;
+  else {
+    owner.frame = frame;
+    owner.url = 'https://vault.sliccy.ai/vault';
+    owner.loaderId = frame.loaderId;
+  }
+  const sessions = new Set(
+    calls.filter((c) => c.target === row.target && c.sessionId).map((c) => c.sessionId)
+  );
+  for (const sessionId of sessions)
+    send({ method: 'Page.frameNavigated', params: { frame }, sessionId });
+  if (row.frameId === 'CHILD')
+    send({
+      method: 'Target.targetInfoChanged',
+      params: {
+        targetInfo: { type: 'iframe', targetId: 'CHILD', parentFrameId: 'TAB', url: owner.url },
+      },
+    });
+};
+function documentFault(row, world, plan, onFault) {
+  let admitting = false;
+  return (message, send, calls) => {
+    if (message.method === 'Slicc.action') {
+      admitting = message.params.phase === 'start';
+      return false;
+    }
+    const attempt = attemptOf(calls, row, world);
+    const fault = attempt >= 1 ? plan[Math.min(attempt, plan.length) - 1] : undefined;
+    const own =
+      message.method === 'Page.createIsolatedWorld' && message.params.frameId === row.frameId;
+    if (fault === 'world' && own) {
+      onFault?.(send, calls);
+      return moveFrames(message, send, row.target);
+    }
+    if (fault === 'tree read' && holderTreeRead(row.frameId, 1)(message, calls)) {
+      onFault?.(send, calls);
+      const guard = calls.find(
+        (c) =>
+          c.method === 'Page.enable' && c.target === row.target && c.sessionId !== message.sessionId
+      )?.sessionId;
+      return moveFrames({ sessionId: guard }, send, row.target);
+    }
+    if (fault === 'admission' && admitting && message.method === 'Target.getTargets') {
+      onFault?.(send, calls);
+      send({ id: message.id, sessionId: message.sessionId, result: { targetInfos: [] } });
+      return true;
+    }
+    if (fault === 'dispatch' && ownInstalls([message], row).length) {
+      send({
+        id: message.id,
+        sessionId: message.sessionId,
+        error: { code: -32000, message: 'slicc: refused: fixture' },
+      });
+      return true;
+    }
+    return false;
+  };
+}
+async function documentHolder(t, row, world, plan, state) {
+  const home = await mkdtemp(path.join(tmpdir(), 'slicc-eval-document-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const targets = documentTargets(row.frameId);
+  let reseated = false;
+  const intercept = documentFault(row, world, plan, (send, calls) => {
+    if (!state || reseated) return;
+    reseated = true;
+    reseat(row, targets, state, calls, send);
+  });
+  let backend;
+  backend = await evalBackend({
+    intercept: (message, send) => intercept(message, send, backend.calls),
+  });
+  t.after(() => backend.close());
+  await writeFile(path.join(home, 'shim.js'), 'send("installed");');
+  const frames = row.frameId === 'TAB' ? [] : ['--frames', 'same-origin'];
+  const held = holder(
+    backend.url,
+    ['eval-attach', 'shim.js', '--host', 'example.test', '--world', world, ...frames],
+    home
+  );
+  t.after(() => held.child.kill('SIGKILL'));
+  await held.event('ready');
+  backend.targets.push(...targets);
+  const own = (name) => held.events().filter((e) => e.event === name && e.frameId === row.frameId);
+  const settle = async () => {
+    const count = backend.calls.length;
+    const ticks = ['Page.getFrameTree', 'Target.getTargets'];
+    await until(
+      () => backend.calls.slice(count).filter((c) => ticks.includes(c.method)).length >= 6
+    );
+    held.child.stdin.end();
+    assert.equal((await held.ended).code, 0);
+  };
+  const report = () => ({
+    attempts: attemptOf(backend.calls, row, world),
+    installed: ownInstalls(backend.calls, row),
+    ready: own('document-ready').length,
+    messages: own('message').length,
+    refused: own('refused').map((e) => e.site ?? e.reason),
+  });
+  return { held, settle, report, reseated: () => reseated };
+}
+const uniqueFor = (row, world) =>
+  `${world === 'main' ? 'default' : 'world'}:${row.frameId}:${row.loader}`;
+const refusalFor = {
+  world: 'create-world-failed',
+  'tree read': 'tree-read-failed',
+  admission: 'installation',
+};
+const planRows = (world) =>
+  world === 'main'
+    ? { admission: ['admission'] }
+    : {
+        admission: ['admission'],
+        'tree read': ['tree read'],
+        'world creation, tree read and admission': ['world', 'tree read', 'admission'],
+      };
+
+for (const [name, row] of Object.entries(documentRows)) {
+  for (const world of ['main', 'isolated']) {
+    for (const [faults, plan] of Object.entries(planRows(world))) {
+      test(`eval-attach retry ${world}: a refused ${faults} on the ${name} is retried and installs once`, async (t) => {
+        const { held, settle, report } = await documentHolder(t, row, world, [...plan, undefined]);
+        await held.event('document-ready', (e) => e.frameId === row.frameId);
+        await settle();
+        assert.deepEqual(report(), {
+          attempts: plan.length + 1,
+          installed: [uniqueFor(row, world)],
+          ready: 1,
+          messages: 1,
+          refused: [],
+        });
+      });
+
+      const persistent = [...plan, ...plan, ...plan, ...plan].slice(0, 4);
+      test(`eval-attach retry ${world}: a refused ${faults} on the ${name} stops after four attempts`, async (t) => {
+        const { held, settle, report } = await documentHolder(t, row, world, persistent);
+        const refused = await held.event('refused', (e) => e.frameId === row.frameId);
+        const diagnosed = persistent[3] !== 'admission';
+        assert.equal(refused.cause, diagnosed ? 'guard-refused' : undefined);
+        await settle();
+        assert.deepEqual(report(), {
+          attempts: 4,
+          installed: [],
+          ready: 0,
+          messages: 0,
+          refused: [refusalFor[persistent[3]]],
+        });
+      });
+    }
+
+    test(`eval-attach retry ${world}: a dispatched installation on the ${name} is never re-run`, async (t) => {
+      const { held, settle, report } = await documentHolder(t, row, world, ['dispatch', undefined]);
+      await held.event('refused', (e) => e.frameId === row.frameId);
+      await settle();
+      assert.deepEqual(report(), {
+        attempts: 1,
+        installed: [uniqueFor(row, world)],
+        ready: 0,
+        messages: 0,
+        refused: ['installation'],
+      });
+    });
+
+    for (const state of ['protected', 'sealed']) {
+      const fault = world === 'main' ? 'admission' : 'tree read';
+      test(`eval-attach retry ${world}: the ${name} turning ${state} during a refused ${fault} stays refused`, async (t) => {
+        const { held, settle, report, reseated } = await documentHolder(
+          t,
+          row,
+          world,
+          [fault, undefined],
+          state
+        );
+        await held.event('refused');
+        await settle();
+        assert.equal(reseated(), true);
+        const { installed, ready, messages } = report();
+        assert.deepEqual({ installed, ready, messages }, { installed: [], ready: 0, messages: 0 });
+      });
+    }
+  }
 }

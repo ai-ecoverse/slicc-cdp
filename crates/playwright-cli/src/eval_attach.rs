@@ -55,6 +55,7 @@ struct Recovery {
     loader: String,
     replays: u8,
     rollbacks: u8,
+    documents: BTreeMap<String, u8>,
 }
 
 struct Tab {
@@ -75,10 +76,15 @@ struct Tab {
 
 impl Tab {
     fn rollback(&mut self, previous: Option<&str>, unique: &str) -> bool {
-        let Some(previous) = previous.filter(|loader| !loader.is_empty()) else { return false };
-        if self.recovery.rollbacks >= RECOVERY_ATTEMPTS - 1 { return false }
-        self.recovery.rollbacks += 1;
-        previous.clone_into(&mut self.root_loader);
+        previous.is_some_and(|loader| !loader.is_empty()) && self.reattempt(previous, unique)
+    }
+
+    fn reattempt(&mut self, previous: Option<&str>, unique: &str) -> bool {
+        let previous = previous.filter(|loader| !loader.is_empty());
+        let spent = match previous { Some(_) => &mut self.recovery.rollbacks, None => self.recovery.documents.entry(unique.to_string()).or_default() };
+        if *spent >= RECOVERY_ATTEMPTS - 1 { return false }
+        *spent += 1;
+        if let Some(previous) = previous { previous.clone_into(&mut self.root_loader); }
         self.attempted.remove(unique);
         self.finish_early = false;
         true
@@ -399,7 +405,7 @@ impl Holder<'_> {
                 absorb(cdp, tab);
                 match created {
                     Err(message) if message.starts_with("slicc: refused:") && tab.rollback(previous.as_deref(), unique) => return Ok(()),
-                    Err(message) if !recovering && !early && retry(tab, frame_id, unique, &message) => return Ok(()),
+                    Err(message) if !recovering && !early && retry(tab, frame_id, unique, &message) && tab.reattempt(previous.as_deref(), unique) => return Ok(()),
                     Err(err) => {
                         tab.attempted.insert(unique.to_string(), None);
                         return self.unverified_diag(target, frame, chain, unique, "create-world-failed", classify_cause(&err), frame_relation(cdp, target, &tab.session, frame_id, mark, &prior));
@@ -419,7 +425,7 @@ impl Holder<'_> {
                 let mark = cdp.events().len();
                 let prior = tab.contexts.clone();
                 let site = match cdp.call("Page.getFrameTree", json!({}), Some(&tab.session)) {
-                    Err(err) if err.starts_with("slicc: refused:") && tab.rollback(previous.as_deref(), unique) => return Ok(()),
+                    Err(err) if err.starts_with("slicc: refused:") && tab.reattempt(previous.as_deref(), unique) => return Ok(()),
                     Err(err) => {
                         return self.unverified_diag(target, frame, chain, unique, "tree-read-failed", classify_cause(&err), frame_relation(cdp, target, &tab.session, frame_id, mark, &prior));
                     }
@@ -439,7 +445,7 @@ impl Holder<'_> {
             } else { evaluate(cdp, &tab.session, context, &self.install_source(url)) });
             let outcome = match &installed { Ok(Value::Bool(true)) => Output::ok(""), _ => Output::err("eval-attach: installation refused or script threw\n") };
             report.finish(cdp, &outcome);
-            if !dispatched && installed.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")) && tab.rollback(previous.as_deref(), unique) {
+            if !dispatched && installed.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")) && tab.reattempt(previous.as_deref(), unique) {
                 return Ok(());
             }
             if !matches!(installed, Ok(Value::Bool(true))) {
@@ -546,6 +552,7 @@ fn absorb(cdp: &Cdp, tab: &mut Tab) {
     let live: BTreeSet<_> = tab.contexts.values().filter_map(|context| context["uniqueId"].as_str()).collect();
     tab.attempted.retain(|unique, _| live.contains(unique.as_str()));
     tab.retries.retain(|unique, _| live.contains(unique.as_str()));
+    tab.recovery.documents.retain(|unique, _| live.contains(unique.as_str()));
     tab.seen = cdp.events().len();
 }
 
