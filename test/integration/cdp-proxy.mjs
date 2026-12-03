@@ -261,7 +261,9 @@ export async function cdpProxy(
           continue;
         }
         const deliver = () =>
-          toClient(message ? textFrame(JSON.stringify(transform(message))) : frame.raw);
+          toClient(
+            message && transform ? textFrame(JSON.stringify(transform(message))) : frame.raw
+          );
         if (inbound) inbound.inbound(message, deliver);
         else deliver();
       }
