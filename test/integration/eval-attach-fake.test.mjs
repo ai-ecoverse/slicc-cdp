@@ -1342,7 +1342,15 @@ function documentFault(row, world, plan, onFault) {
     return false;
   };
 }
-async function documentHolder(t, row, world, plan, state, before) {
+async function documentHolder(
+  t,
+  row,
+  world,
+  plan,
+  state,
+  before,
+  scope = ['--host', 'example.test']
+) {
   const home = await mkdtemp(path.join(tmpdir(), 'slicc-eval-document-'));
   t.after(() => rm(home, { recursive: true, force: true }));
   const targets = documentTargets(row.frameId);
@@ -1362,7 +1370,7 @@ async function documentHolder(t, row, world, plan, state, before) {
   const frames = row.frameId === 'TAB' ? [] : ['--frames', 'same-origin'];
   const held = holder(
     backend.url,
-    ['eval-attach', 'shim.js', '--host', 'example.test', '--world', world, ...frames],
+    ['eval-attach', 'shim.js', ...scope, '--world', world, ...frames],
     home
   );
   t.after(() => held.child.kill('SIGKILL'));
@@ -1670,6 +1678,71 @@ for (const [world, shape, reply] of [
         .length,
       attaches
     );
+    assert.deepEqual(
+      held.events().filter((e) => e.event === 'refused'),
+      []
+    );
+  });
+}
+
+const pageListing = (message) =>
+  message.method === 'Target.getTargets' && !message.sessionId && !message.params?.filter;
+for (const [scope, world, shape, reply] of [
+  ['host', 'main', 'failed', { error: { code: -32000, message: 'listing unavailable' } }],
+  ['host', 'isolated', 'failed', { error: { code: -32000, message: 'listing unavailable' } }],
+  ['host', 'main', 'malformed', { result: {} }],
+  ['host', 'isolated', 'malformed', { result: {} }],
+  ['match', 'main', 'non-object', { result: [] }],
+  ['match', 'isolated', 'non-object', { result: [] }],
+]) {
+  test(`eval-attach ${world} --${scope}: a ${shape} periodic tab listing keeps the installed tab and never runs it again`, async (t) => {
+    const row = documentRows['first document of a new tab'];
+    let armed = false;
+    let failed = 0;
+    const failListing = (message, send) => {
+      if (!armed || failed >= 2 || !pageListing(message)) return false;
+      failed += 1;
+      send({ id: message.id, ...reply });
+      return true;
+    };
+    const { backend, held, settle, report } = await documentHolder(
+      t,
+      row,
+      world,
+      [undefined],
+      undefined,
+      failListing,
+      scope === 'host' ? ['--host', 'example.test'] : ['--match', 'https://example.test/*']
+    );
+    await held.event('message', (e) => e.frameId === row.frameId);
+    const { calls } = backend;
+    const session = clientSession(calls, 'TAB');
+    const attaches = () =>
+      calls.filter((c) => c.method === 'Target.attachToTarget' && c.params.targetId === 'TAB')
+        .length;
+    const attached = attaches();
+    armed = true;
+    await until(() => failed === 2 || held.events().some((e) => e.event === 'stopped'));
+    assert.deepEqual(
+      held.events().filter((e) => e.event === 'stopped'),
+      []
+    );
+    const stopped = await settle();
+    assert.deepEqual(report(), {
+      attempts: 1,
+      installed: [uniqueFor(row, world)],
+      ready: 1,
+      messages: 1,
+      refused: [],
+    });
+    assert.equal(
+      calls
+        .slice(0, stopped)
+        .filter((c) => c.method === 'Target.detachFromTarget' && c.params.sessionId === session)
+        .length,
+      0
+    );
+    assert.equal(attaches(), attached);
     assert.deepEqual(
       held.events().filter((e) => e.event === 'refused'),
       []

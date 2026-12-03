@@ -159,10 +159,13 @@ impl Holder<'_> {
     }
 
     fn discover(&mut self, cdp: &mut Cdp) -> Result<(), String> {
-        let pages = browser::list_pages(cdp)?;
-        let mut live: BTreeSet<_> = pages.iter().map(|page| page.target_id.clone()).collect();
-        if let Scope::Tab(target) = &self.scope { live.insert(target.clone()); }
-        let removed: Vec<_> = self.tabs.keys().filter(|target| !live.contains(*target) || cdp.is_protected_target(target)).cloned().collect();
+        let pages = match browser::listed_pages(cdp) {
+            Err(message) if cdp::transport_error(&message) => return Err(message),
+            listed => listed.ok().flatten(),
+        };
+        let mut live: Option<BTreeSet<_>> = pages.as_ref().map(|pages| pages.iter().map(|page| page.target_id.clone()).collect());
+        if let (Scope::Tab(target), Some(live)) = (&self.scope, &mut live) { live.insert(target.clone()); }
+        let removed: Vec<_> = self.tabs.keys().filter(|target| live.as_ref().is_some_and(|live| !live.contains(*target)) || cdp.is_protected_target(target)).cloned().collect();
         for target in removed {
             let tab = self.tabs.remove(&target).unwrap();
             if cdp.is_protected_target(&target) { self.refuse(&target, "blocked", "guard")?; }
@@ -171,7 +174,7 @@ impl Holder<'_> {
             cdp::detach(cdp, &tab.session);
         }
         let candidates: Vec<_> = if let Scope::Tab(target) = &self.scope { vec![target.clone()] }
-            else { pages.iter().filter(|page| self.scope.matches(&page.target_id, &page.url)).map(|page| page.target_id.clone()).collect() };
+            else { pages.iter().flatten().filter(|page| self.scope.matches(&page.target_id, &page.url)).map(|page| page.target_id.clone()).collect() };
         for target in candidates {
             if self.tabs.contains_key(&target) { continue }
             let info = cdp.call("Target.getTargetInfo", json!({"targetId":target}), None);
