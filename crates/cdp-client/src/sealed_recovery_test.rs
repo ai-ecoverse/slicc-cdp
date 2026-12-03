@@ -142,8 +142,16 @@ fn sealed_request_and_destination_response_have_different_release_evidence() {
         let mut later = frame;
         later["loaderId"] = json!("LATER");
         state.borrow_mut().frame = PopupFrame::Frame(later.clone());
-        for peer in sessions { recovery_event(&mut cdp, peer, "Page.frameNavigated", json!({"frame":later})); }
-        assert!(body(&mut cdp, "NEXT").is_ok());
+        for peer in sessions {
+            let receipt = (peer.clone(), "NEXT".into());
+            assert!(cdp.recovery_requests.contains_key(&receipt));
+            recovery_event(&mut cdp, peer, "Page.frameNavigated", json!({"frame":later}));
+            assert!(!cdp.recovery_requests.contains_key(&receipt));
+            assert!(body(&mut cdp, "NEXT").is_err());
+            let mark = cdp.events().len();
+            extra(&mut cdp, "NEXT");
+            assert_eq!(cdp.events().len(), mark);
+        }
         assert!(body(&mut cdp, "source").is_err());
         assert!(cdp.call("Network.getRequestPostData", json!({"requestId":"NEXT"}), Some(&client)).is_err());
     }

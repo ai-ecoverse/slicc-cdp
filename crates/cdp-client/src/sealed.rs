@@ -68,7 +68,9 @@ impl Cdp {
     }
 
     pub(super) fn confirm_recovery_request(&mut self, session: &str, frame: &Value) {
-        let Some(id) = frame["loaderId"].as_str().filter(|id| self.sealed_requests.contains(*id)) else { return };
+        let Some(id) = frame["loaderId"].as_str().filter(|id| !id.is_empty()) else { return };
+        self.recovery_requests.retain(|(peer, loader), _| peer != session || loader == id);
+        if !self.sealed_requests.contains(id) { return }
         let ordinary = self.document_frame_verified(frame) && !self.frame_node_protected(frame)
             && self.session_target(session).and_then(|t| self.targets.get(&t)).is_some_and(|info| info["type"] == "page");
         if let Some(receipt) = self.recovery_requests.get_mut(&(session.into(), id.into())) {
