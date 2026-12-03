@@ -302,6 +302,8 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'CSS.styleSheetAdded',
         'DOM.documentUpdated',
         'Runtime.executionContextCreated',
+        'Fetch.requestPaused',
+        'Network.requestWillBeSent',
         'Network.requestIntercepted',
         'Network.requestWillBeSentExtraInfo',
         'Network.responseReceivedExtraInfo',

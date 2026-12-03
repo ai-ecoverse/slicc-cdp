@@ -6583,7 +6583,7 @@ impl Cdp {
             let Some(mut paused) = Paused::from_event(&value) else {
                 return;
             };
-            if self.sealed_session(&paused.session_id) || paused.network_id.as_ref().is_some_and(|id| self.sealed_requests.contains(id)) {
+            if self.sealed_session(&paused.session_id) || self.sealed_pause(&paused) {
                 self.sealed_requests.insert(paused.request_id.clone());
                 self.sealed_requests.extend(paused.network_id.iter().cloned());
             }
@@ -6669,7 +6669,7 @@ impl Cdp {
                 self.answer_protected(&paused);
                 return;
             }
-            if self.content_blocked(&paused.session_id) || self.sealed_event_session(&paused.session_id)
+            if self.content_blocked(&paused.session_id) || self.sealed_event_session(&paused.session_id) || self.sealed_requests.contains(&paused.request_id)
                 || self.session_is_cuttable_descendant(&paused.session_id) && self.session_subtree_protected(&paused.session_id)
                 || initiated
             {
@@ -6714,8 +6714,12 @@ impl Cdp {
         QueuedPause { document:self.pause_document(&value), value }
     }
 
+    fn sealed_pause(&self, paused: &Paused) -> bool {
+        self.sealed_requests.contains(&paused.request_id) || paused.network_id.as_ref().is_some_and(|id| self.sealed_requests.contains(id))
+    }
+
     fn pause_current(&self, paused: &QueuedPause) -> bool {
-        !self.content_blocked(&paused.session_id) && !self.sealed_event_session(&paused.session_id) && paused.document == self.pause_document(paused)
+        !self.sealed_pause(paused) && !self.content_blocked(&paused.session_id) && !self.sealed_event_session(&paused.session_id) && paused.document == self.pause_document(paused)
     }
 
     fn decide_inline(&mut self, paused: QueuedPause) {

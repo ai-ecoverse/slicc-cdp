@@ -189,6 +189,34 @@ fn failed_read_network_uses_origins_and_withholds_payloads_including_late_events
 }
 
 #[test]
+fn recovered_pauses_check_sealed_ids_at_receipt_and_delivery() {
+    let pause = |id: &str, network: &str| json!({"method":"Fetch.requestPaused","sessionId":"S","params":{"requestId":id,"networkId":network,"frameId":"T","resourceType":"Fetch","request":{"method":"GET","url":POPUP_ORDINARY}}});
+    for inline in [true, false] {
+        let mut cdp = failed_read_fixture();
+        failed_read_network(&mut cdp, "Network.requestWillBeSent");
+        cdp.main_commit("S", &json!({"id":"T","loaderId":"L2","url":POPUP_ORDINARY,"securityOrigin":"https://example.test"}));
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        cdp.absorb(pause("queued", "later-sealed"));
+        assert_eq!(cdp.paused.len(), 1);
+        cdp.sealed_requests.insert("later-sealed".into());
+        if inline {
+            let seen = seen.clone();
+            cdp.set_decider("S", Some(Box::new(move |p| { seen.borrow_mut().push(p.request_id.clone()); crate::fetch::Decision::default() })));
+        }
+        cdp.absorb(pause("retained", "R"));
+        assert!(cdp.sealed_requests.contains("retained"));
+        assert!(!cdp.handed.contains(&("S".into(), "retained".into())));
+        cdp.absorb(pause("fresh", "new-network"));
+        if !inline {
+            let p = cdp.next_paused(Some("S"), Duration::ZERO).unwrap().unwrap();
+            seen.borrow_mut().push(p.request_id);
+            assert!(cdp.next_paused(Some("S"), Duration::ZERO).unwrap().is_none());
+        }
+        assert_eq!(*seen.borrow(), ["fresh"]);
+    }
+}
+
+#[test]
 fn failed_read_body_ids_remain_refused_after_recovery() {
     let mut cdp = failed_read_fixture();
     failed_read_network(&mut cdp, "Network.requestWillBeSent");

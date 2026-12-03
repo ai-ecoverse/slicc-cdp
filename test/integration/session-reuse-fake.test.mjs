@@ -502,12 +502,13 @@ for (const source of ['about:blank', 'about:srcdoc', ''])
         }
         if (method === 'Fetch.enable' && params.patterns?.some((p) => p.urlPattern === pattern))
           routed.add(sessionId);
-        const pause = (requestId, url) =>
+        const pause = (requestId, url, networkId) =>
           send({
             method: 'Fetch.requestPaused',
             sessionId,
             params: {
               requestId,
+              networkId,
               frameId: tab.targetId,
               resourceType: 'Fetch',
               request: { method: 'GET', url, headers: {} },
@@ -517,7 +518,10 @@ for (const source of ['about:blank', 'about:srcdoc', ''])
           pause('SOURCE', 'https://example.test/source');
         if (method === 'Network.emulateNetworkConditions' && params.offline) {
           offline.push(tab.url);
-          if (routed.has(sessionId)) pause('LOADED', 'https://example.test/loaded');
+          if (routed.has(sessionId)) {
+            pause('LATE-NAV', AFTER, `NET-${sessionId}`);
+            pause('LOADED', 'https://example.test/loaded', 'NEW-NET');
+          }
         }
         return false;
       },
@@ -543,6 +547,7 @@ for (const source of ['about:blank', 'about:srcdoc', ''])
       fake.calls.filter((c) => c.params?.requestId === id).map((c) => c.method);
     assert.deepEqual(action('SOURCE'), ['Fetch.continueRequest']);
     assert.deepEqual(action(`NAV-${navigation.sessionId}`), ['Fetch.continueRequest']);
+    assert.deepEqual(action('LATE-NAV'), ['Fetch.continueRequest']);
     assert.deepEqual(action('LOADED'), ['Fetch.fulfillRequest']);
   });
 
