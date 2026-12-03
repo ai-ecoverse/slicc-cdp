@@ -55,7 +55,6 @@ struct Recovery {
     loader: String,
     replays: u8,
     rollbacks: u8,
-    documents: BTreeMap<String, u8>,
 }
 
 struct Tab {
@@ -69,6 +68,7 @@ struct Tab {
     contexts: BTreeMap<i64, Value>,
     attempted: BTreeMap<String, Option<Installed>>,
     retries: BTreeMap<String, u8>,
+    reattempts: BTreeMap<String, u8>,
     moved: bool,
     ended: BTreeSet<String>,
     installed: Option<Installed>,
@@ -81,13 +81,17 @@ impl Tab {
 
     fn reattempt(&mut self, previous: Option<&str>, unique: &str) -> bool {
         let previous = previous.filter(|loader| !loader.is_empty());
-        let spent = match previous { Some(_) => &mut self.recovery.rollbacks, None => self.recovery.documents.entry(unique.to_string()).or_default() };
+        let spent = match previous { Some(_) => &mut self.recovery.rollbacks, None => self.reattempts.entry(unique.to_string()).or_default() };
         if *spent >= RECOVERY_ATTEMPTS - 1 { return false }
         *spent += 1;
         if let Some(previous) = previous { previous.clone_into(&mut self.root_loader); }
         self.attempted.remove(unique);
         self.finish_early = false;
         true
+    }
+
+    fn recover(&mut self, early: bool, previous: Option<&str>, unique: &str) -> bool {
+        if early { self.rollback(previous, unique) } else { self.reattempt(previous, unique) }
     }
 }
 
@@ -189,7 +193,7 @@ impl Holder<'_> {
                 Ok(session)
             });
             match attached {
-                Ok(session) => { self.tabs.insert(target.clone(), Tab { target: target.clone(), children: BTreeMap::new(), session, seen, root_loader: String::new(), recovery: Recovery::default(), finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), moved: false, ended: BTreeSet::new(), installed: None }); }
+                Ok(session) => { self.tabs.insert(target.clone(), Tab { target: target.clone(), children: BTreeMap::new(), session, seen, root_loader: String::new(), recovery: Recovery::default(), finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), reattempts: BTreeMap::new(), moved: false, ended: BTreeSet::new(), installed: None }); }
                 Err(_) => self.refuse(&target, "blocked", "guard")?,
             }
         }
@@ -218,7 +222,9 @@ impl Holder<'_> {
             return Ok(());
         }
         let infos = if self.same_origin || !self.origins.is_empty() {
-            cdp.call("Target.getTargets", json!({}), None).ok().and_then(|value| value["targetInfos"].as_array().cloned()).unwrap_or_default()
+            let listed = cdp.call("Target.getTargets", json!({}), None).ok().and_then(|value| value["targetInfos"].as_array().cloned());
+            let Some(infos) = listed else { return self.visit(cdp, target, tab, &json!({"frame":frame}), &[], &[]) };
+            infos
         } else { Vec::new() };
         prune_children(cdp, tab, &infos);
         self.visit(cdp, target, tab, &tree["frameTree"], &[], &infos)
@@ -299,7 +305,7 @@ impl Holder<'_> {
                 cdp::attach(cdp, id).and_then(|session| {
                     let enabled = ["Page.enable", "Runtime.enable", "Network.enable"].iter().try_for_each(|method| cdp.call(method, json!({}), Some(&session)).map(|_| ()));
                     if let Err(message) = enabled { cdp::detach(cdp, &session); return Err(message) }
-                    Ok(Tab { target: id.to_string(), children: BTreeMap::new(), session, seen, root_loader: String::new(), recovery: Recovery::default(), finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), moved: false, ended: BTreeSet::new(), installed: None })
+                    Ok(Tab { target: id.to_string(), children: BTreeMap::new(), session, seen, root_loader: String::new(), recovery: Recovery::default(), finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), reattempts: BTreeMap::new(), moved: false, ended: BTreeSet::new(), installed: None })
                 })
             };
             match opened {
@@ -425,7 +431,7 @@ impl Holder<'_> {
                 let mark = cdp.events().len();
                 let prior = tab.contexts.clone();
                 let site = match cdp.call("Page.getFrameTree", json!({}), Some(&tab.session)) {
-                    Err(err) if err.starts_with("slicc: refused:") && tab.reattempt(previous.as_deref(), unique) => return Ok(()),
+                    Err(err) if err.starts_with("slicc: refused:") && tab.recover(early, previous.as_deref(), unique) => return Ok(()),
                     Err(err) => {
                         return self.unverified_diag(target, frame, chain, unique, "tree-read-failed", classify_cause(&err), frame_relation(cdp, target, &tab.session, frame_id, mark, &prior));
                     }
@@ -445,7 +451,7 @@ impl Holder<'_> {
             } else { evaluate(cdp, &tab.session, context, &self.install_source(url)) });
             let outcome = match &installed { Ok(Value::Bool(true)) => Output::ok(""), _ => Output::err("eval-attach: installation refused or script threw\n") };
             report.finish(cdp, &outcome);
-            if !dispatched && installed.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")) && tab.reattempt(previous.as_deref(), unique) {
+            if !dispatched && installed.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")) && tab.recover(early, previous.as_deref(), unique) {
                 return Ok(());
             }
             if !matches!(installed, Ok(Value::Bool(true))) {
@@ -552,7 +558,7 @@ fn absorb(cdp: &Cdp, tab: &mut Tab) {
     let live: BTreeSet<_> = tab.contexts.values().filter_map(|context| context["uniqueId"].as_str()).collect();
     tab.attempted.retain(|unique, _| live.contains(unique.as_str()));
     tab.retries.retain(|unique, _| live.contains(unique.as_str()));
-    tab.recovery.documents.retain(|unique, _| live.contains(unique.as_str()));
+    tab.reattempts.retain(|unique, _| live.contains(unique.as_str()));
     tab.seen = cdp.events().len();
 }
 
