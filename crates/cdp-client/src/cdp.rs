@@ -295,6 +295,8 @@ pub struct Cdp {
     redirects: BTreeSet<String>,
     protected_body_requests: BTreeSet<String>,
     sealed_requests: BTreeSet<String>,
+    recovery_requests: BTreeMap<(String, String), sealed::RecoveryRequest>,
+    abortable_loaders: BTreeMap<String, sealed::AbortableNavigation>,
     seen_network: BTreeMap<(String, String), String>,
     terminal_network: BTreeSet<(String, String)>,
     client_navigation_urls: BTreeMap<String, String>,
@@ -548,6 +550,8 @@ impl Cdp {
             redirects: BTreeSet::new(),
             protected_body_requests: BTreeSet::new(),
             sealed_requests: BTreeSet::new(),
+            recovery_requests: BTreeMap::new(),
+            abortable_loaders: BTreeMap::new(),
             seen_network: BTreeMap::new(),
             terminal_network: BTreeSet::new(),
             client_navigation_urls: BTreeMap::new(),
@@ -1801,7 +1805,7 @@ impl Cdp {
             return self.admit_dialog(session);
         }
         if session_id.is_some_and(|session| self.dialog_sessions.contains(session)) { return Err(self.refusal()) }
-        if shield::body_method(method) && shield::request_key(params).is_some_and(|id| self.sealed_requests.contains(&id)) { return Err(self.refusal()) }
+        if shield::body_method(method) && self.retained_payload(method, params, session_id.unwrap_or("")) { return Err(self.refusal()) }
         if let Some(session) = session_id {
             if matches!(method, "Page.navigate" | "Page.reload") && self.lock_refuses_content(method, params, session_id) { return Err(self.refusal()) }
             if self.session_is_cuttable_descendant(session) && self.session_subtree_protected(session) {
@@ -5036,7 +5040,7 @@ impl Cdp {
     }
 
     fn content_refused(&self, method: &str, params: &Value, session: &str) -> bool {
-        if shield::body_method(method) && shield::request_key(params).is_some_and(|id| self.protected_body_requests.contains(&id) || self.sealed_requests.contains(&id)) { return true }
+        if shield::body_method(method) && (self.retained_payload(method, params, session) || shield::request_key(params).is_some_and(|id| self.protected_body_requests.contains(&id))) { return true }
         if shield::body_method(method) && shield::request_key(params).is_some_and(|id| self.request_state(&id) == Some(true)) {
             return true;
         }
@@ -5102,9 +5106,6 @@ impl Cdp {
         let mut params = value.get("params").cloned().unwrap_or(Value::Null);
         self.observe_document_order(&method, &params, session.as_deref());
         self.page_scope_changed(&method, &params, session.as_deref());
-        if method.starts_with("Page.") {
-            if let Some(id) = params["frameId"].as_str() { self.targets.seen(id); }
-        }
         if method == "Page.frameNavigated" {
             let frame = &mut params["frame"];
             self.record_frame_loader(frame);
@@ -5183,6 +5184,9 @@ impl Cdp {
         }
         if method.starts_with("Network.") && session.as_deref().is_some_and(|s| self.sealed_session(s)) {
             for id in ["requestId", "interceptionId"].iter().filter_map(|key| params[key].as_str()) { self.sealed_requests.insert(id.into()); }
+        }
+        if method == "Network.requestWillBeSent" {
+            if let Some(session) = session.as_deref() { self.note_recovery_request(session, &params); }
         }
         if let Some(id) = params.get("requestId").and_then(Value::as_str) {
             if self.redirect_page_protected(value) {
@@ -5298,13 +5302,18 @@ impl Cdp {
                     }
                 }
                 if frame.get("parentId").is_none() {
+                    self.abortable_loaders.remove(&session);
                     self.main_commit(&session, &frame);
+                    self.confirm_recovery_request(&session, &frame);
                     if self.session_target(&session).is_none() && (self.guard.url(&url) || self.guard.url(&origin)) {
                         self.committed_protected(&session);
                     }
                 } else if let Some(target) = self.session_target(&session) {
                     self.note_seal_commit(&target, &frame);
                 }
+            }
+            "Network.loadingFailed" | "Network.responseReceived" => {
+                if let Some(session) = session.as_deref() { self.confirm_navigation_abort(session, &method, &params); }
             }
             "Page.frameStartedNavigating" => {
                 if matches!(params.get("navigationType").and_then(Value::as_str), Some("sameDocument" | "historySameDocument")) {
@@ -5319,6 +5328,7 @@ impl Cdp {
                     let navigation_url = params.get("url").and_then(Value::as_str).unwrap_or("").to_string();
                     let matched = self.documents.get(&target).is_some_and(|doc| doc.frame_id == frame_id);
                     if matched {
+                        if let Some(peer) = session.as_deref() { self.note_abortable_start(peer, &target, loader.as_deref(), &navigation_url); }
                         if let Some(doc) = self.documents.get_mut(&target) {
                             doc.navigating = true;
                             doc.navigation_url = navigation_url;
@@ -6064,7 +6074,7 @@ impl Cdp {
         let sealed_urls = (method.starts_with("Page.") || method.starts_with("Network.")) && self.sealed_event_session(session)
             && !self.mixed_control(method, session, &value["params"]);
         let payload = self.failed_read_session(session) && (method.starts_with("Network.") || matches!(method, "Page.javascriptDialogOpening" | "Page.javascriptDialogClosed"))
-            || !sealed_urls && method.starts_with("Network.") && shield::request_key(&value["params"]).is_some_and(|id| self.sealed_requests.contains(&id));
+            || !sealed_urls && method.starts_with("Network.") && self.retained_payload(method, &value["params"], session);
         if guarded && self.visible_redirect(&mut value) {
             if payload && !self.project_failed_payload(&mut value) || !payload && sealed_urls && !self.project_sealed_event(&mut value) { return }
             let hop = value.get("method").and_then(Value::as_str) == Some("Network.requestWillBeSent");
@@ -6564,6 +6574,8 @@ impl Cdp {
         self.runtime_sessions.retain(|_, owner| owner != session);
         self.frame_sessions.remove(session);
         self.peer_roots.remove(session);
+        self.abortable_loaders.remove(session);
+        self.recovery_requests.retain(|(peer, _), _| peer != session);
         self.context_frames.retain(|(owner, _), _| owner != session);
         self.context_proofs.retain(|(owner, _), _| owner != session);
         self.created_contexts.retain(|(owner, _)| owner != session);
@@ -6637,6 +6649,7 @@ impl Cdp {
             return;
         }
         if value["method"] == "Runtime.bindingCalled" { return }
+        if let Some(id) = value.pointer("/params/frameId").and_then(Value::as_str) { self.targets.seen(id); }
         self.adopt_guard_attach(&value);
         self.observe_renderer_crash(&value);
         if self.eval_attach_early_event(&value) { return; }
@@ -7524,6 +7537,7 @@ mod tests {
     include!("popup_error_attach_test.rs");
     include!("sealed_test.rs");
     include!("seal_boundary_test.rs");
+    include!("sealed_recovery_test.rs");
     include!("interim_lock_test.rs");
     include!("lagging_attach_test.rs");
     include!("toctou_attach_read_test.rs");
