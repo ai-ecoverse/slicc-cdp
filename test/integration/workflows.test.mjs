@@ -40,7 +40,7 @@ test('CI runs on pull requests, merge groups and pushes to main, and cancels a s
   );
   assert.match(
     ci,
-    /\nconcurrency:\n {2}group: ci-\$\{\{ github\.ref \}\}\n {2}cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}\n/
+    /\nconcurrency:\n {2}group: ci-\$\{\{ github\.event\.pull_request\.number \|\| github\.ref \}\}\n {2}cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}\n/
   );
   assert.doesNotMatch(ci, /workflow_dispatch|schedule:|workflow_run|workflow_call/);
   for (const permission of ['contents: write', 'attestations: write', 'id-token: write'])

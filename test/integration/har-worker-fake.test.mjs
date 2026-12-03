@@ -755,11 +755,8 @@ function frameOf(url, loaderId) {
   return { id: 'TAB', loaderId, url, securityOrigin: new URL(url).origin };
 }
 
-async function settle(predicate, ms) {
-  const deadline = Date.now() + ms;
-  while (!predicate() && Date.now() < deadline)
-    await new Promise((resolve) => setTimeout(resolve, 5));
-}
+const ROUNDS = 4;
+const RETRY_GAP_MS = 200;
 
 function pageDocument(event, url, loaderId) {
   return {
@@ -788,7 +785,15 @@ function pageDocument(event, url, loaderId) {
 }
 
 function staleCheck(plan) {
-  const state = { stage: 'idle', trees: [], injected: false, storm: false, checks: 0 };
+  const state = {
+    stage: 'idle',
+    trees: [],
+    injected: false,
+    storm: false,
+    checks: 0,
+    last: 0,
+    next: undefined,
+  };
   const at = plan.at ?? {};
   const inject = (emitters) => {
     if (state.injected) return;
@@ -804,6 +809,11 @@ function staleCheck(plan) {
     )
       inject(emitters);
     if (message.method !== 'Page.getFrameTree') return false;
+    const now = performance.now();
+    const settled = state.storm ? state.checks >= ROUNDS : state.stage === 'drained';
+    if (settled && state.next === undefined && now - state.last >= RETRY_GAP_MS)
+      state.next = state.trees.length;
+    state.last = now;
     const tab = backend.targets.find((item) => item.targetId === 'TAB');
     const event = (method, params) => send({ method, sessionId: message.sessionId, params });
     const reply = (frame, delay = 0) =>
@@ -812,6 +822,7 @@ function staleCheck(plan) {
           send({ id: message.id, sessionId: message.sessionId, result: { frameTree: { frame } } }),
         delay
       );
+    if (state.storm && state.next !== undefined) state.storm = false;
     if (state.storm) {
       if (state.trees.length % 2 === 0) {
         state.checks += 1;
@@ -858,6 +869,14 @@ function staleCheck(plan) {
   return { state, intercept, inject };
 }
 
+function statesSince(held, armedAt) {
+  return held
+    .events()
+    .slice(armedAt)
+    .filter((event) => event.event === 'paused' || event.event === 'resumed')
+    .map((event) => event.event);
+}
+
 async function staleRow(plan, check) {
   const { state, intercept, inject } = staleCheck(plan);
   await workerFixture(
@@ -870,17 +889,11 @@ async function staleRow(plan, check) {
       let early;
       if (plan.storm) {
         state.storm = true;
-        await settle(
-          () =>
-            held
-              .events()
-              .slice(armedAt)
-              .some((item) => item.event === 'paused'),
-          1500
+        await waitFor(
+          () => !state.storm && statesSince(held, armedAt).includes('paused'),
+          `the paused status and the periodic page check after ${ROUNDS} stale rounds`
         );
-        await new Promise((resolve) => setTimeout(resolve, 100));
         rounds = state.checks;
-        state.storm = false;
         inject(emitters);
       } else {
         pageEmit('Page.frameNavigated', { frame: BLANK, type: 'Navigation' });
@@ -889,10 +902,13 @@ async function staleRow(plan, check) {
         state.stage = 'armed';
         await waitFor(() => state.stage === 'drained', 'stale page check');
         if (plan.late) {
-          if (plan.resumes) await held.event('resumed');
-          await settle(() => state.trees.length >= 3, 100);
-          await new Promise((resolve) => setTimeout(resolve, 30));
-          early = state.trees.length;
+          await waitFor(() => state.next !== undefined, 'the periodic page check after the drain');
+          if (plan.resumes)
+            await waitFor(
+              () => statesSince(held, armedAt).join() === 'resumed,paused',
+              'the paused status after the resume'
+            );
+          early = state.next;
           inject(emitters);
         }
       }
@@ -902,11 +918,7 @@ async function staleRow(plan, check) {
       assert.equal(stopped.code, 0, stopped.stderr);
       assert.equal((await held.ended).code, 0);
       const har = JSON.parse(await readFile(file, 'utf8'));
-      const states = held
-        .events()
-        .slice(armedAt)
-        .filter((event) => event.event === 'paused' || event.event === 'resumed')
-        .map((event) => event.event);
+      const states = statesSince(held, armedAt);
       const bodies = backend.calls
         .filter((call) => call.method === 'Network.getResponseBody')
         .map((call) => call.params.requestId);
@@ -970,7 +982,7 @@ test('a check made stale only by a handled navigation is checked again before an
 
 test('a check that is stale in every round pauses the holder after the last round', async () => {
   await staleRow({ storm: 'verified' }, ({ states, bodies, body, rounds, detail }) => {
-    assert.equal(rounds, 4, detail);
+    assert.equal(rounds, ROUNDS, detail);
     assert.deepEqual(states, ['paused'], detail);
     assert.equal(body, undefined, detail);
     assert.deepEqual(bodies, [], detail);
@@ -979,7 +991,7 @@ test('a check that is stale in every round pauses the holder after the last roun
 
 test('a check kept stale by navigations that never verify stops after the last round and stays paused', async () => {
   await staleRow({ storm: 'unverified' }, ({ states, bodies, body, rounds, detail }) => {
-    assert.equal(rounds, 4, detail);
+    assert.equal(rounds, ROUNDS, detail);
     assert.deepEqual(states, ['paused'], detail);
     assert.equal(body, undefined, detail);
     assert.deepEqual(bodies, [], detail);

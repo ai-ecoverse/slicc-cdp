@@ -16,12 +16,12 @@ permissions:
   id-token: write
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   ci:
-    uses: ai-ecoverse/slicc-shared-web/.github/workflows/pipeline.yml@v3.2.0
+    uses: ai-ecoverse/slicc-shared-web/.github/workflows/pipeline.yml@v3.4.0
     secrets: inherit
     with:
       test-glob: test/integration/*.test.mjs
