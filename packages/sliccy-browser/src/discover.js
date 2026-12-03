@@ -12,7 +12,10 @@ const NPM_SHIM_TARGETS = [
   '..\\@ai-ecoverse\\slicc\\bin\\slicc.js',
 ];
 const NPM_SHIM_MAX_BYTES = 4096;
-const ABSOLUTE_DIR = { '/': /^\//u, '\\': /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/u };
+const ABSOLUTE_DIR = {
+  '/': /^\//u,
+  '\\': /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/u,
+};
 
 function nonempty(value) {
   if (typeof value !== 'string') return undefined;
@@ -175,14 +178,29 @@ function npmShimBody(target) {
   ].join('\r\n');
 }
 
+function pathEntries(value, flavour) {
+  if (flavour.delimiter !== ';') return value.split(flavour.delimiter);
+  const entries = [''];
+  let quoted = false;
+  for (const char of value) {
+    if (char === '"') quoted = !quoted;
+    else if (char === ';' && !quoted) entries.push('');
+    else entries[entries.length - 1] += char;
+  }
+  return entries;
+}
+
+export function sliccSearchDirs(value, flavour = path) {
+  return pathEntries(String(value ?? ''), flavour).filter((entry) =>
+    ABSOLUTE_DIR[flavour.sep].test(entry)
+  );
+}
+
 function absolutePathDirs(env) {
   const key = Object.keys(env)
     .sort()
     .find((name) => name.toUpperCase() === 'PATH');
-  return String((key && env[key]) ?? '')
-    .split(path.delimiter)
-    .map((entry) => entry.replaceAll('"', ''))
-    .filter((entry) => ABSOLUTE_DIR[path.sep].test(entry));
+  return sliccSearchDirs(key && env[key]);
 }
 
 async function isFile(file) {
@@ -198,8 +216,13 @@ async function readShim(file) {
     const handle = await open(file, 'r');
     try {
       const buffer = Buffer.alloc(NPM_SHIM_MAX_BYTES);
-      const { bytesRead } = await handle.read(buffer, 0, NPM_SHIM_MAX_BYTES, 0);
-      return buffer.subarray(0, bytesRead);
+      let length = 0;
+      let bytesRead = -1;
+      while (bytesRead !== 0 && length < buffer.length) {
+        ({ bytesRead } = await handle.read(buffer, length, buffer.length - length, length));
+        length += bytesRead;
+      }
+      return buffer.subarray(0, length);
     } finally {
       await handle.close();
     }

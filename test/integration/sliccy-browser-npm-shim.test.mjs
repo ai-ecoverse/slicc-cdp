@@ -2,20 +2,18 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
-import {
-  resolveCdpEndpoint,
-  resolveSliccCommand,
-} from '../../packages/sliccy-browser/src/discover.js';
-import './watchdog.mjs';
+import tls from 'node:tls';
 
 const blocked = [];
 const realConnect = net.Socket.prototype.connect;
+const realNetConnect = net.connect;
+const realTlsConnect = tls.connect;
 globalThis.fetch = async (url) => {
   blocked.push(`fetch ${url}`);
   throw new Error(`blocked fetch ${url}`);
@@ -24,12 +22,30 @@ net.Socket.prototype.connect = function blockedConnect(...args) {
   blocked.push(`connect ${JSON.stringify(args[0])}`);
   throw new Error('blocked socket connect');
 };
+net.connect = net.createConnection = (...args) => {
+  blocked.push(`net.connect ${JSON.stringify(args[0])}`);
+  throw new Error('blocked net connect');
+};
+tls.connect = (...args) => {
+  blocked.push(`tls.connect ${JSON.stringify(args[0])}`);
+  throw new Error('blocked tls connect');
+};
+delete process.env.SLICC_CDP_URL;
+
+const { resolveCdpEndpoint, resolveSliccCommand, sliccSearchDirs } = await import(
+  '../../packages/sliccy-browser/src/discover.js'
+);
+await import('./watchdog.mjs');
 
 const scratch = await mkdtemp(path.join(tmpdir(), 'sliccy-npm-shim-'));
 after(async () => {
   net.Socket.prototype.connect = realConnect;
+  net.connect = net.createConnection = realNetConnect;
+  tls.connect = realTlsConnect;
   await rm(scratch, { recursive: true, force: true });
-  process.stderr.write(`blocked fetch and socket attempts: ${blocked.length}\n`);
+  process.stderr.write(
+    `blocked fetch, socket, fallback and child attempts: ${blocked.length}${blocked.map((line) => `\n  ${line}`).join('')}\n`
+  );
   assert.deepEqual(blocked, []);
 });
 
@@ -111,28 +127,48 @@ function refusingFetch() {
   const seen = [];
   const fetch = async (url) => {
     seen.push(String(url));
+    blocked.push(`fallback fetch ${url}`);
     throw new Error(`unexpected fetch ${url}`);
   };
   return { seen, fetch };
 }
 
 const CHILD = [
-  'const [url, value] = process.argv.slice(1);',
+  'const blocked = [];',
+  'const { default: net } = await import("node:net");',
+  'const { default: tls } = await import("node:tls");',
+  'const { default: childProcess } = await import("node:child_process");',
+  'const { syncBuiltinESMExports } = await import("node:module");',
+  'const trap = (name) => (...args) => {',
+  '  blocked.push(name + " " + JSON.stringify(args[0]));',
+  '  throw new Error("blocked " + name);',
+  '};',
+  'globalThis.fetch = async (url) => trap("fetch")(String(url));',
+  'net.Socket.prototype.connect = trap("connect");',
+  'net.connect = net.createConnection = trap("net.connect");',
+  'tls.connect = trap("tls.connect");',
+  'for (const name of ["spawn", "spawnSync", "execFile", "execFileSync", "exec", "execSync", "fork"]) childProcess[name] = trap(name);',
+  'syncBuiltinESMExports();',
+  'delete process.env.SLICC_CDP_URL;',
+  'const [url, value, probes] = process.argv.slice(1);',
   'const { existsSync } = await import("node:fs");',
-  'const path = await import("node:path");',
   'const { resolveSliccCommand } = await import(url);',
-  'const reachable = value.split(path.delimiter).map((entry) => existsSync(path.join(entry, "slicc.exe")));',
+  'const reachable = JSON.parse(probes).map((probe) => existsSync(probe));',
   'const result = await resolveSliccCommand({ env: { PATH: value }, platform: "win32" });',
-  'process.stdout.write(JSON.stringify({ reachable, result }));',
+  'process.stdout.write(JSON.stringify({ blocked, reachable, result }));',
 ].join('\n');
 
-function resolvedIn(cwd, value) {
-  const run = spawnSync(process.execPath, ['--input-type=module', '-e', CHILD, DISCOVER, value], {
-    cwd,
-    encoding: 'utf8',
-  });
+function resolvedIn(cwd, value, probes) {
+  const run = spawnSync(
+    process.execPath,
+    ['--input-type=module', '-e', CHILD, DISCOVER, value, JSON.stringify(probes)],
+    { cwd, encoding: 'utf8' }
+  );
   assert.equal(run.status, 0, run.stderr);
-  return JSON.parse(run.stdout);
+  const { blocked: refused, ...seen } = JSON.parse(run.stdout);
+  blocked.push(...refused.map((line) => `lookup child ${line}`));
+  assert.deepEqual(refused, []);
+  return seen;
 }
 
 function npmRoot() {
@@ -190,6 +226,11 @@ test('on Windows the npm shim of @ai-ecoverse/slicc runs its bin/slicc.js with n
   );
   const beside = await file(path.join(root, 'node.exe'));
   assert.deepEqual(await resolveSliccCommand(windows(root, nodes)), {
+    ok: true,
+    command: beside,
+    args: [script(root)],
+  });
+  assert.deepEqual(await resolveSliccCommand(windows(nodes, empty, root)), {
     ok: true,
     command: beside,
     args: [script(root)],
@@ -285,6 +326,7 @@ test('on Windows any slicc.cmd but the npm shim of slicc fails closed, even with
     fetch: async (url) => {
       if (String(url) !== 'http://127.0.0.1:9555/json/version') {
         unexpected.push(String(url));
+        blocked.push(`fallback fetch ${url}`);
         throw new Error(`unexpected fetch ${url}`);
       }
       return {
@@ -331,7 +373,7 @@ test('on Windows a recognised shim without its script or any node.exe fails clos
   });
 });
 
-test('on Windows only absolute PATH entries are searched, never the working directory', async () => {
+test('on Windows only absolute PATH entries are searched, so the working directory is never searched implicitly', async () => {
   const cwd = await dir('t5-cwd');
   const exe = await file(path.join(cwd, 'slicc.exe'));
   await file(path.join(cwd, 'sub', 'slicc.exe'));
@@ -339,11 +381,15 @@ test('on Windows only absolute PATH entries are searched, never the working dire
   await file(path.join(cwd, 'node.exe'));
   await file(script(cwd));
   const relative = ['.', '', 'sub', `.${path.sep}sub`, '..'];
-  assert.deepEqual(resolvedIn(cwd, relative.join(path.delimiter)), {
-    reachable: [true, true, true, true, false],
-    result: NOT_ON_PATH,
-  });
-  assert.deepEqual(resolvedIn(cwd, cwd), {
+  assert.deepEqual(
+    resolvedIn(
+      cwd,
+      relative.join(path.delimiter),
+      relative.map((entry) => path.join(entry, 'slicc.exe'))
+    ),
+    { reachable: [true, true, true, true, false], result: NOT_ON_PATH }
+  );
+  assert.deepEqual(resolvedIn(cwd, cwd, [exe]), {
     reachable: [true],
     result: { ok: true, command: exe, args: [] },
   });
@@ -358,14 +404,96 @@ test('on Windows root-relative and drive-relative PATH entries are never searche
   const drive = cwd.slice(0, 2);
   assert.match(drive, /^[A-Za-z]:$/u);
   const entries = [cwd.slice(2), `${drive}sub`, drive];
-  assert.deepEqual(resolvedIn(cwd, entries.join(';')), {
+  const probes = [`${cwd.slice(2)}\\slicc.exe`, `${drive}sub\\slicc.exe`, `${drive}slicc.exe`];
+  assert.deepEqual(resolvedIn(cwd, entries.join(';'), probes), {
     reachable: [true, true, true],
     result: NOT_ON_PATH,
   });
-  assert.deepEqual(resolvedIn(cwd, cwd), {
+  assert.deepEqual(resolvedIn(cwd, drive, [`${drive}slicc.exe`]), {
+    reachable: [true],
+    result: NOT_ON_PATH,
+  });
+  assert.deepEqual(resolvedIn(cwd, cwd, [exe]), {
     reachable: [true],
     result: { ok: true, command: exe, args: [] },
   });
+});
+
+test('PATH entries split only outside double quotes, and a UNC entry needs a server and a share, as in Rust', async () => {
+  const rows = [
+    ['"C:\\dir;one";C:\\two', ['C:\\dir;one', 'C:\\two']],
+    ['C:\\di"r;o"ne;D:\\x', ['C:\\dir;one', 'D:\\x']],
+    ['"C:\\open;C:\\rest', ['C:\\open;C:\\rest']],
+    [
+      '\\\\server;\\\\server\\;\\\\server\\share;//server/share/bin;\\\\\\server\\share;\\\\server\\\\share;\\\\;\\\\\\\\',
+      ['\\\\server\\share', '//server/share/bin'],
+    ],
+    [
+      '"\\\\server\\share;x";"\\\\server";\\\\server\\"share"',
+      ['\\\\server\\share;x', '\\\\server\\share'],
+    ],
+    ['C:;C:dir;\\dir;dir;.;;C:\\;c:/x', ['C:\\', 'c:/x']],
+    ['', []],
+  ];
+  for (const [value, expected] of rows) {
+    assert.deepEqual(sliccSearchDirs(value, path.win32), expected, value);
+    if (WINDOWS) assert.deepEqual(sliccSearchDirs(value), expected, value);
+  }
+  assert.deepEqual(sliccSearchDirs('"/a:b":/c::relative:/d/', path.posix), ['/c', '/d/']);
+  assert.deepEqual(sliccSearchDirs(undefined, path.win32), []);
+});
+
+test('on Windows a semicolon inside a quoted PATH entry stays part of that directory', {
+  skip: !WINDOWS && 'Windows PATH quoting only',
+}, async () => {
+  const parent = await dir('t10');
+  await file(path.join(parent, 'one', 'slicc.exe'));
+  const exe = await file(path.join(parent, 'one;two', 'slicc.exe'));
+  const found = { ok: true, command: exe, args: [] };
+  assert.deepEqual(await resolveSliccCommand(windows(`"${path.join(parent, 'one;two')}"`)), found);
+  assert.deepEqual(await resolveSliccCommand(windows(`${parent}\\"one;"two`)), found);
+  assert.deepEqual(await resolveSliccCommand(windows(path.join(parent, 'one;two'))), {
+    ok: true,
+    command: path.join(parent, 'one', 'slicc.exe'),
+    args: [],
+  });
+});
+
+test('the slicc.cmd bytes are compared through EOF even when a read returns early', async () => {
+  const native = await dir('t11-native');
+  await file(path.join(native, 'slicc.exe'));
+  const exact = await prefix('t11-exact');
+  const node = await file(path.join(exact, 'node.exe'));
+  const trailing = await prefix('t11-trailing', `${GLOBAL_SHIM}calc\r\n`);
+  await file(path.join(trailing, 'node.exe'));
+  const opened = await open(path.join(exact, 'slicc.cmd'));
+  const handles = Object.getPrototypeOf(opened);
+  await opened.close();
+  const read = handles.read;
+  const boundary = Buffer.byteLength(GLOBAL_SHIM);
+  const splits = {
+    'at the end of the shim': (position, length) =>
+      position < boundary ? boundary - position : length,
+    'every 7 bytes': (_position, length) => Math.min(length, 7),
+  };
+  try {
+    for (const [name, limit] of Object.entries(splits)) {
+      let reads = 0;
+      handles.read = function splitRead(buffer, offset, length, position) {
+        reads += 1;
+        return read.call(this, buffer, offset, Math.min(length, limit(position, length)), position);
+      };
+      assert.deepEqual(
+        await resolveSliccCommand(windows(exact, native)),
+        { ok: true, command: node, args: [script(exact)] },
+        name
+      );
+      assert.deepEqual(await resolveSliccCommand(windows(trailing, native)), NOT_THE_SHIM, name);
+      assert.ok(reads >= 4, `${name}: ${reads} reads`);
+    }
+  } finally {
+    handles.read = read;
+  }
 });
 
 test('on Windows a real npm global install of @ai-ecoverse/slicc is found through its slicc.cmd and run with node.exe, without a shell', {
@@ -431,7 +559,7 @@ test('on Windows a real npm global install of @ai-ecoverse/slicc is found throug
     args: [script(root)],
   });
   const { seen, fetch } = refusingFetch();
-  const result = await resolveCdpEndpoint({ env, fetch, profileRoots: [] });
+  const result = await resolveCdpEndpoint({ env, fetch, profileRoots: [], cliTimeoutMs: 60_000 });
   assert.equal(result.url, 'ws://127.0.0.1:9404/devtools/browser/9404');
   assert.deepEqual(result.tried, [
     'SLICC_CDP_URL: not set',

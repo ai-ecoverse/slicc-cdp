@@ -94,13 +94,15 @@ fn listing(port: u16) -> String {
 #[test]
 fn a_global_npm_shim_runs_its_script_with_the_node_beside_it() {
     let scratch = Scratch::new();
+    let earlier = scratch.dir(&["earlier"]);
+    scratch.file(&earlier.join("node.exe"), b"");
     let empty = scratch.dir(&["empty"]);
     let (prefix, script) = global_prefix(&scratch, "prefix");
     let beside = scratch.file(&prefix.join("node.exe"), b"");
     let later = scratch.dir(&["later"]);
     scratch.file(&later.join("node.exe"), b"");
     assert_eq!(
-        windows_slicc_launch(&search(&[&empty, &prefix, &later])),
+        windows_slicc_launch(&search(&[&earlier, &empty, &prefix, &later])),
         Some(SliccLaunch::NpmShim {
             node: beside,
             script
@@ -350,6 +352,44 @@ fn windows_root_and_drive_relative_path_entries_are_not_searched() {
     assert_eq!(
         windows_slicc_launch(dir.as_os_str()),
         Some(SliccLaunch::Program(dir.join("slicc.exe")))
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_path_quotes_and_unc_shares_parse_as_in_sliccy_browser() {
+    let rows: [(&str, &[&str]); 7] = [
+        (r#""C:\dir;one";C:\two"#, &[r"C:\dir;one", r"C:\two"]),
+        (r#"C:\di"r;o"ne;D:\x"#, &[r"C:\dir;one", r"D:\x"]),
+        (r#""C:\open;C:\rest"#, &[r"C:\open;C:\rest"]),
+        (
+            r"\\server;\\server\;\\server\share;//server/share/bin;\\\server\share;\\server\\share;\\;\\\\",
+            &[r"\\server\share", "//server/share/bin"],
+        ),
+        (
+            r#""\\server\share;x";"\\server";\\server\"share""#,
+            &[r"\\server\share;x", r"\\server\share"],
+        ),
+        (r"C:;C:dir;\dir;dir;.;;C:\;c:/x", &[r"C:\", "c:/x"]),
+        ("", &[]),
+    ];
+    for (value, expected) in rows {
+        let expected: Vec<PathBuf> = expected.iter().map(PathBuf::from).collect();
+        assert_eq!(
+            absolute_path_dirs(std::ffi::OsStr::new(value)),
+            expected,
+            "{value}"
+        );
+    }
+    let scratch = Scratch::new();
+    let decoy = scratch.dir(&["one"]);
+    scratch.file(&decoy.join("slicc.exe"), b"");
+    let quoted = scratch.dir(&["one;two"]);
+    let exe = scratch.file(&quoted.join("slicc.exe"), b"");
+    let value = format!("\"{}\"", quoted.display());
+    assert_eq!(
+        windows_slicc_launch(std::ffi::OsStr::new(&value)),
+        Some(SliccLaunch::Program(exe))
     );
 }
 
