@@ -188,7 +188,7 @@ pub fn run(invocation: &Invocation, cdp_env: Option<&str>) -> Output {
         return Output::err(cdp_client::resolve::not_found("playwright-cli", &resolved.trail));
     };
     if invocation.verbose {
-        eprint!("{}", cdp_client::resolve::describe(&choice, invocation.full_urls));
+        eprint!("{}", cdp_client::resolve::describe(&choice));
     }
     let start = choice.start;
     let dialed = match cdp::resolve_websocket(start, invocation.runtime.as_deref()) {
@@ -558,7 +558,7 @@ fn eprint_flush(text: &str) {
     use std::io::Write;
     let stdout = std::io::stdout();
     let mut handle = stdout.lock();
-    let _ = handle.write_all(text.as_bytes());
+    let _ = handle.write_all(cdp_client::url_params::apply(text).as_bytes());
     let _ = handle.flush();
 }
 
@@ -1879,7 +1879,7 @@ fn emit_event(state: &mut WatcherState, event: &DiscoveryEvent) -> String {
     let mut event = event.clone();
     sanitize_event_urls(&mut event);
     state.events_emitted += 1;
-    let display = if crate::sanitize::full_urls_enabled() { event.clone() } else { redact_event(&event) };
+    let display = redact_event(&event);
     let json_line = format!("{}\n", safe_json_str(&display.to_json()));
     match &state.sink {
         Sink::Exec { cmd, timeout } => {
@@ -3068,7 +3068,7 @@ mod tests {
             cdp: None,
             runtime: None,
             session: None,
-            full_urls: false,
+            config: None,
             verbose: false,
             intent: None,
             help: false,
@@ -3125,7 +3125,7 @@ mod tests {
             cdp: None,
             runtime: None,
             session: None,
-            full_urls: false,
+            config: None,
             verbose: false,
             intent: None,
             help: false,
@@ -4008,7 +4008,7 @@ mod tests {
             cdp: None,
             runtime: None,
             session: None,
-            full_urls: false,
+            config: None,
             verbose: false,
             intent: None,
             help: false,
@@ -4033,7 +4033,7 @@ mod tests {
             cdp: None,
             runtime: None,
             session: None,
-            full_urls: false,
+            config: None,
             verbose: false,
             intent: None,
             help: false,
@@ -4832,7 +4832,7 @@ mod tests {
             cdp: None,
             runtime: None,
             session: None,
-            full_urls: false,
+            config: None,
             verbose: false,
             intent: None,
             help: false,

@@ -141,7 +141,7 @@ test('snapshot keeps the main tree when an ordinary child read is refused', asyn
   );
 });
 
-test('snapshot resolves scheme-relative link credentials against its base before redaction', async () => {
+test('snapshot resolves scheme-relative link credentials against its base and hides only them', async () => {
   await snapshot(
     {
       aria: () =>
@@ -154,7 +154,7 @@ test('snapshot resolves scheme-relative link credentials against its base before
         ]),
     },
     async (output) => {
-      assert.match(output, /https:\/\/…:…@example\.test\/path\?x=…#…/);
+      assert.match(output, /https:\/\/…:…@example\.test\/path\?x=1#frag/);
       assert.doesNotMatch(output, /SCHEME_USERINFO_VALUE|user:/);
     }
   );

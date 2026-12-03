@@ -1,59 +1,20 @@
-use std::cell::Cell;
-
-thread_local! {
-    static FULL_URLS: Cell<bool> = const { Cell::new(false) };
-}
-
-pub fn set_full_urls(enabled: bool) {
-    FULL_URLS.with(|cell| cell.set(enabled));
-}
-
-pub fn full_urls_enabled() -> bool {
-    FULL_URLS.with(|cell| cell.get())
-}
-
 pub fn display_url(raw: &str) -> String {
-    if full_urls_enabled() {
-        terminal(raw)
-    } else {
-        terminal(&url(raw))
-    }
+    terminal(&url(raw))
 }
 
 pub fn browser_message(s: &str) -> String {
-    if full_urls_enabled() {
-        terminal(s)
-    } else {
-        terminal(&cdp_client::sanitize::redact_urls_in_text(s))
-    }
+    terminal(&cdp_client::sanitize::redact_urls_in_text(s))
 }
 
 pub fn url(raw: &str) -> String {
-    cdp_client::sanitize::redact_url(raw)
+    cdp_client::sanitize::redact_credentials(raw)
 }
 
 pub fn href(raw: &str) -> String {
-    if full_urls_enabled() {
+    if !cdp_client::sanitize::is_absolute_url(raw) {
         return raw.to_string();
     }
-    if cdp_client::sanitize::is_absolute_url(raw) {
-        return url(raw);
-    }
-    let (rest, fragment) = raw.split_once('#').unwrap_or((raw, ""));
-    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let mut out = path.to_string();
-    if !query.is_empty() {
-        out.push('?');
-        out.push_str(&cdp_client::sanitize::redact_query_string(query));
-    } else if rest.contains('?') {
-        out.push('?');
-    }
-    if !fragment.is_empty() {
-        out.push_str("#\u{2026}");
-    } else if raw.contains('#') {
-        out.push('#');
-    }
-    out
+    url(raw)
 }
 
 pub fn terminal(s: &str) -> String {
@@ -165,31 +126,24 @@ mod tests {
     }
 
     #[test]
-    fn href_redacts_relative_and_absolute_links() {
-        set_full_urls(false);
-        assert_eq!(href("/a?x=1&flag#top"), "/a?x=\u{2026}&\u{2026}#\u{2026}");
+    fn href_keeps_queries_and_fragments_and_hides_only_credentials() {
+        assert_eq!(href("/a?x=1&flag#top"), "/a?x=1&flag#top");
         assert_eq!(href("/a?#"), "/a?#");
         assert_eq!(href("#"), "#");
         assert_eq!(href("plain"), "plain");
-        assert_eq!(href("https://h/p?q=SECRET"), "https://h/p?q=\u{2026}");
-        set_full_urls(true);
-        assert_eq!(href("/a?x=1#top"), "/a?x=1#top");
-        set_full_urls(false);
+        assert_eq!(href("https://h/p?q=1#f"), "https://h/p?q=1#f");
+        assert_eq!(href("https://u:PW@h/p?q=1"), "https://\u{2026}:\u{2026}@h/p?q=1");
     }
 
     #[test]
-    fn url_redacts_query_values() {
-        set_full_urls(false);
-        let redacted = url("http://127.0.0.1/success?id_token=SECRET&state=x");
-        assert!(!redacted.contains("SECRET"));
-        assert!(redacted.contains("id_token="));
-        assert!(redacted.contains("state="));
+    fn url_shows_query_values() {
+        let shown = url("http://localhost:8080/callback?code=abc123&session_state=s1");
+        assert_eq!(shown, "http://localhost:8080/callback?code=abc123&session_state=s1");
     }
 
     #[test]
-    fn url_redacts_fragment() {
-        let redacted = url("http://example.com/page#access_token=SECRET");
-        assert!(!redacted.contains("SECRET"));
+    fn url_shows_fragment() {
+        assert_eq!(url("http://example.com/app#/inbox?filter=unread"), "http://example.com/app#/inbox?filter=unread");
     }
 
     #[test]
@@ -229,28 +183,23 @@ mod tests {
     }
 
     #[test]
-    fn display_url_redacts_by_default() {
-        set_full_urls(false);
-        let output = display_url("http://127.0.0.1/x?token=SECRET");
-        assert!(!output.contains("SECRET"));
-        assert!(output.contains("token="));
+    fn display_url_shows_the_query_by_default() {
+        let output = display_url("http://127.0.0.1/auth?audience=a1&client_id=c1");
+        assert_eq!(output, "http://127.0.0.1/auth?audience=a1&client_id=c1");
     }
 
     #[test]
-    fn display_url_shows_full_when_enabled() {
-        set_full_urls(true);
-        let output = display_url("http://127.0.0.1/x?token=SECRET");
-        assert!(output.contains("SECRET"));
-        set_full_urls(false);
+    fn display_url_hides_credentials() {
+        let output = display_url("http://u:PW@127.0.0.1/x?token=T");
+        assert!(!output.contains("PW"), "{output}");
+        assert!(output.contains("token=T"), "{output}");
     }
 
     #[test]
     fn display_url_also_escapes_terminal() {
-        set_full_urls(true);
         let output = display_url("http://example.com/\x1b[2J?x=1");
         assert!(!output.contains('\x1b'));
         assert!(output.contains("\\x1b"));
-        set_full_urls(false);
     }
 
     #[test]
@@ -279,7 +228,6 @@ mod tests {
 
     #[test]
     fn browser_message_redacts_userinfo() {
-        set_full_urls(false);
         let input = "TypeError: Failed to fetch https://u:PW@host.com/x";
         let result = browser_message(input);
         assert!(!result.contains("PW"), "{result}");
@@ -287,16 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_message_full_urls_keeps_userinfo() {
-        set_full_urls(true);
-        let result = browser_message("TypeError: Failed to fetch https://u:PW@host.com/x");
-        assert!(result.contains("PW"), "{result}");
-        set_full_urls(false);
-    }
-
-    #[test]
     fn browser_message_escapes_terminal() {
-        set_full_urls(false);
         let input = "Error: \x1b[2J https://u:PW@h.com/x";
         let result = browser_message(input);
         assert!(!result.contains('\x1b'), "{result}");
@@ -304,8 +243,13 @@ mod tests {
     }
 
     #[test]
+    fn browser_message_shows_query_values() {
+        let result = browser_message("http://localhost:8080/callback?code=abc123&session_state=s1");
+        assert_eq!(result, "http://localhost:8080/callback?code=abc123&session_state=s1");
+    }
+
+    #[test]
     fn browser_message_no_urls() {
-        set_full_urls(false);
         assert_eq!(browser_message("plain text"), "plain text");
     }
 }

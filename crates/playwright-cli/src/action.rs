@@ -927,9 +927,8 @@ mod tests {
                 run(&open_dir, opened_peer.port, &["open", secret])
             };
             assert_eq!(opened.code, 0, "{}", opened.stderr);
-            assert!(!opened.stdout.contains("QUERYSECRET"));
-            assert!(!opened.stdout.contains("FRAGSECRET"));
-            assert!(opened.stdout.contains("q="));
+            assert!(opened.stdout.contains("/form?q=QUERYSECRET&tok=x#FRAGSECRET"), "{}", opened.stdout);
+            assert!(!opened.stdout.contains("user:pass"), "{}", opened.stdout);
             opened_peer.wait_actions(2);
             let opened_log = opened_peer.log.lock().unwrap().clone();
             let opened_actions = actions(&opened_log);
@@ -940,7 +939,8 @@ mod tests {
                 run(&goto_dir, went_peer.port, &["goto", secret])
             };
             assert_eq!(went.code, 0, "{}", went.stderr);
-            assert!(!went.stdout.contains("QUERYSECRET"));
+            assert!(went.stdout.contains("/form?q=QUERYSECRET&tok=x#FRAGSECRET"), "{}", went.stdout);
+            assert!(!went.stdout.contains("user:pass"), "{}", went.stdout);
             went_peer.wait_actions(2);
             let went_log = went_peer.log.lock().unwrap().clone();
             let went_actions = actions(&went_log);

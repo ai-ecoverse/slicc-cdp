@@ -216,8 +216,12 @@ for (const [label, start] of [
         shot.stdout,
         /link "Vault" \[ref=e7\] \[cursor=pointer\]:\n {8}- \/url: http:\/\/vault\.sliccy\.ai\n/
       );
-      assert.doesNotMatch(shot.stdout, /SECRET|\/os\/|\/v\/item|inbox|user:pass/);
-      assert.match(shot.stdout, /- \/url: \/next\?page=…\n/);
+      assert.doesNotMatch(shot.stdout, /SECRET7|SECRET8|\/os\/|\/v\/item|inbox|user:pass/);
+      assert.match(shot.stdout, /- \/url: \/next\?page=3\n/);
+      assert.match(
+        shot.stdout,
+        /- \/url: https:\/\/…:…@example\.org\/private\?id_token=SECRET9#access_token=SECRET10\n/
+      );
     });
   });
 

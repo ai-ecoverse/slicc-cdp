@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-TMPDIR_TEST=$(mktemp -d /tmp/slicc-url-redact-XXXXXX)
+TMPDIR_TEST=$(mktemp -d /tmp/slicc-url-display-XXXXXX)
 PIDS=()
 cleanup() {
   for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
@@ -37,7 +37,7 @@ for i in $(seq 1 30); do [ -f "$PORT_FILE" ] && break; sleep 0.1; done
 HTTP_PORT=$(cat "$PORT_FILE")
 echo "HTTP server on port $HTTP_PORT"
 
-SECRET_URL="http://127.0.0.1:${HTTP_PORT}/success?id_token=SECRET_TOKEN_VALUE_XYZ#access_token=SECRET_FRAG_VALUE_ABC"
+PAGE_URL="http://127.0.0.1:${HTTP_PORT}/callback?code=CODE_VALUE_XYZ&session_state=STATE_VALUE_ABC#/inbox"
 PROFILE="$TMPDIR_TEST/chrome-profile"
 
 /Applications/Google\ Chrome.app/Contents/MacOS/Google\ Chrome \
@@ -45,7 +45,7 @@ PROFILE="$TMPDIR_TEST/chrome-profile"
   --remote-debugging-port=0 \
   --password-store=basic --use-mock-keychain \
   --user-data-dir="$PROFILE" \
-  "$SECRET_URL" >/dev/null 2>&1 &
+  "$PAGE_URL" >/dev/null 2>&1 &
 CHROME_PID=$!
 PIDS+=("$CHROME_PID")
 
@@ -72,53 +72,54 @@ sleep 1
 FAILS=0
 fail() { echo "FAIL: $1"; FAILS=$((FAILS + 1)); }
 
-echo "=== tab-list (default, should redact) ==="
+echo "=== tab-list (default, should show the query and fragment) ==="
 TAB_LIST=$("$PW" --cdp "$CDP_URL" tab-list 2>&1 || true)
 echo "$TAB_LIST"
-if echo "$TAB_LIST" | grep -q "SECRET_TOKEN_VALUE_XYZ"; then
-  fail "tab-list leaks id_token value"
+if ! grep -q "code=CODE_VALUE_XYZ&session_state=STATE_VALUE_ABC" <<<"$TAB_LIST"; then
+  fail "tab-list should show query values"
 fi
-if echo "$TAB_LIST" | grep -q "SECRET_FRAG_VALUE_ABC"; then
-  fail "tab-list leaks fragment value"
-fi
-if ! echo "$TAB_LIST" | grep -q "id_token="; then
-  fail "tab-list should keep parameter name id_token"
+if ! grep -q "#/inbox" <<<"$TAB_LIST"; then
+  fail "tab-list should show the fragment"
 fi
 
-echo "=== tab-list --full-urls (should show full) ==="
-TAB_LIST_FULL=$("$PW" --cdp "$CDP_URL" --full-urls tab-list 2>&1 || true)
-echo "$TAB_LIST_FULL"
-if ! echo "$TAB_LIST_FULL" | grep -q "SECRET_TOKEN_VALUE_XYZ"; then
-  fail "--full-urls tab-list should show id_token value"
+removed=full-urls
+echo "=== --$removed (removed) ==="
+if "$PW" --cdp "$CDP_URL" "--$removed" tab-list >/dev/null 2>&1; then
+  fail "--$removed should be an unknown option"
 fi
 
-echo "=== snapshot (should redact Page URL) ==="
+echo "=== tab-list with PLAYWRIGHT_MCP_REDACT_URL_PARAMS=code ==="
+TAB_LIST_REDACTED=$(PLAYWRIGHT_MCP_REDACT_URL_PARAMS=code "$PW" --cdp "$CDP_URL" tab-list 2>&1 || true)
+echo "$TAB_LIST_REDACTED"
+if ! grep -q "code=<redacted>&session_state=STATE_VALUE_ABC" <<<"$TAB_LIST_REDACTED"; then
+  fail "PLAYWRIGHT_MCP_REDACT_URL_PARAMS=code should redact only code"
+fi
+
+echo "=== eval location.href (should show the query) ==="
+HREF=$("$PW" --cdp "$CDP_URL" eval 'location.href' 2>&1 || true)
+echo "$HREF"
+if [ "$HREF" != "$PAGE_URL" ]; then
+  fail "eval location.href should print the full URL"
+fi
+
+echo "=== snapshot (should show the query in Page URL) ==="
 SNAP=$("$PW" --cdp "$CDP_URL" snapshot 2>&1 || true)
 echo "$SNAP" | head -5
-if echo "$SNAP" | grep -q "SECRET_TOKEN_VALUE_XYZ"; then
-  fail "snapshot leaks id_token value in Page URL"
-fi
-if ! echo "$SNAP" | grep -q "Page URL:"; then
-  fail "snapshot missing Page URL header"
+if ! grep -q "Page URL: .*code=CODE_VALUE_XYZ" <<<"$SNAP"; then
+  fail "snapshot Page URL should show query values"
 fi
 
 echo "=== goto then requests ==="
-"$PW" --cdp "$CDP_URL" goto "$SECRET_URL" >/dev/null 2>&1 || true
+"$PW" --cdp "$CDP_URL" goto "$PAGE_URL" >/dev/null 2>&1 || true
 sleep 0.5
 REQS=$("$PW" --cdp "$CDP_URL" requests --static 2>&1 || true)
 echo "$REQS"
-if echo "$REQS" | grep -q "SECRET_TOKEN_VALUE_XYZ"; then
-  fail "requests leaks id_token value"
-fi
-
-REQS_FULL=$("$PW" --cdp "$CDP_URL" --full-urls requests --static 2>&1 || true)
-echo "$REQS_FULL"
-if echo "$REQS_FULL" | grep -q "SECRET_TOKEN_VALUE_XYZ"; then
-  echo "OK: --full-urls requests shows full URL"
-elif echo "$REQS_FULL" | grep -q "No network"; then
+if grep -q "CODE_VALUE_XYZ" <<<"$REQS"; then
+  echo "OK: requests shows the query"
+elif grep -q "No network" <<<"$REQS"; then
   echo "SKIP: no network requests captured (tracing race)"
 else
-  fail "--full-urls requests should show id_token value or have no requests"
+  fail "requests should show query values or have no requests"
 fi
 
 echo ""

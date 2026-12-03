@@ -198,9 +198,8 @@ pub fn endpoint(start: &Start) -> &str {
     }
 }
 
-pub fn describe(choice: &Choice, full_urls: bool) -> String {
-    let url = endpoint(&choice.start);
-    let shown = if full_urls { url.to_string() } else { crate::sanitize::redact_url(url) };
+pub fn describe(choice: &Choice) -> String {
+    let shown = crate::sanitize::redact_url(endpoint(&choice.start));
     format!("* CDP {shown} (via {})\n", choice.rule.label())
 }
 
@@ -210,8 +209,8 @@ pub fn announce_eagerly() {
     EAGER.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-pub fn announce(choice: &Choice, full_urls: bool) -> Option<String> {
-    let line = describe(choice, full_urls);
+pub fn announce(choice: &Choice) -> Option<String> {
+    let line = describe(choice);
     if EAGER.load(std::sync::atomic::Ordering::SeqCst) {
         eprint!("{line}");
         return None;
@@ -490,10 +489,9 @@ mod tests {
     #[test]
     fn describe_names_the_endpoint_and_the_rule() {
         let choice = Choice { start: Start::Discover(version(9222)), rule: Rule::SliccBrowsers };
-        assert_eq!(describe(&choice, false), "* CDP http://127.0.0.1:9222/json/version (via slicc browsers)\n");
+        assert_eq!(describe(&choice), "* CDP http://127.0.0.1:9222/json/version (via slicc browsers)\n");
         let secret = Choice { start: Start::Direct("wss://cdp.example/devtools/browser/x?token=hunter2".into()), rule: Rule::Env };
-        assert!(!describe(&secret, false).contains("hunter2"));
-        assert!(describe(&secret, true).contains("hunter2"));
+        assert!(!describe(&secret).contains("hunter2"));
     }
 
     #[test]
@@ -583,7 +581,7 @@ mod tests {
     #[test]
     fn announce_returns_the_line_unless_eager() {
         let choice = Choice { start: Start::Discover(version(9222)), rule: Rule::Probe };
-        assert_eq!(announce(&choice, false).as_deref(), Some("* CDP http://127.0.0.1:9222/json/version (via port probe)\n"));
+        assert_eq!(announce(&choice).as_deref(), Some("* CDP http://127.0.0.1:9222/json/version (via port probe)\n"));
     }
 
     #[test]

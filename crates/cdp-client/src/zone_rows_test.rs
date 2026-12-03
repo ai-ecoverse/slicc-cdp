@@ -187,8 +187,10 @@ fn storage_events_commands_and_replies_take_the_engine_verdict_on_a_storage_key(
     assert!(backend().storage_scope_verified(&json!({"origin":widget})));
     for site in slicc_browsers::catalog().protected_origins.scheme_exceptions {
         assert_eq!(url::Url::parse(&site).unwrap().origin().ascii_serialization(), "null");
-        check(widget, &format!("{site}/"), false);
-        check(widget, &format!("{widget}/^0{site}"), false);
+        for key in [format!("{site}/"), format!("{widget}/^0{site}"), format!("{site}/^0{widget}"), format!("{site}/^31"),
+            format!("{site}/^11^22"), format!("{site}/^41^52^6"), format!("{site}/^41^52^6{widget}"), format!("{widget}/^41^52^6{site}")] {
+            check(widget, &key, false);
+        }
         assert!(!backend().storage_scope_verified(&json!({"securityOrigin":site})));
     }
     for result in [json!({}), json!({"storageKey":null}), json!({"storageKey":7}), json!({"storageKey":[format!("{widget}/")]})] {

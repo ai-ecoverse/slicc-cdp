@@ -14,10 +14,11 @@ pub fn global_help() -> String {
         cdp_client::resolve::CONNECT_ORDER.to_string(),
         cdp_client::resolve::CDP_FORMS.to_string(),
         cdp_client::resolve::CDP_REPORT.to_string(),
+        "Ordinary page URLs print in full, including the query and fragment. Credentials are masked and protected URLs show only their origin. Use redactUrlParams to hide named parameter values.".to_string(),
         "On a verified ordinary page, Debugger.enable accepts only an optional non-negative numeric maxScriptsCacheSize. Debugger.disable takes no parameters. A plain Debugger.resume (no parameters) is allowed only for a current pause shown to that session. A successful reply consumes that pause’s one client resume. If the reply times out, the client cannot retry that pause; the guard will release it if it becomes stale.".to_string(),
         "Debugger parse events, pauses, source reads and pull coverage require a verified ordinary parsing context. A protected, sealed, locked or failed-read context is withheld. Judge scripts by embedderName, not a sourceURL comment: empty (eval or inline) and ordinary are eligible; protected or unparseable is withheld. Without embedderName only an unoverridden URL identifies the resource. Source maps and debugSymbols[].externalURL are still checked.".to_string(),
         "Runtime.addBinding is refused in all forms: target-wide, executionContextName and executionContextId. Binding registration will arrive with the engine's shared rule (slicc-browsers #508). Runtime.removeBinding still takes only a non-empty name on a verified ordinary session; it stops notifications without deleting an existing JavaScript function.".to_string(),
-        "Of these five commands, a document lock permits only Debugger.disable for cleanup. The client session must be unblocked, its target must be a page or iframe that is neither protected nor abandoned, and the session must have no early-eval lease. The guard withholds subscription events and resumes hidden pauses. All five commands are refused while the guard observes an open JavaScript dialog on the target or its renderer has crashed.".to_string(),
+        "Of these five commands, a document lock permits only Debugger.disable for cleanup. The client session must be unblocked, its target must be a page or iframe that is neither protected nor abandoned, and the session must have no early-eval lease. The private early-eval lease handles its own pauses first. The public guard withholds subscription events and resumes hidden pauses. All five commands are refused while the guard observes an open JavaScript dialog on the target or its renderer has crashed.".to_string(),
         "On verified ordinary pages, Debugger.setSkipAllPauses takes a boolean skip on an enabled debugger. Profiler.startPreciseCoverage, Profiler.takePreciseCoverage, Profiler.getBestEffortCoverage and CSS.startRuleUsageTracking/stopRuleUsageTracking support pull coverage. Debugger.getScriptSource, CSS.getStyleSheetText and coverage entries require a published ID in the current document. An inline stylesheet belongs to its frame even with hasSourceURL; a linked stylesheet is checked by its real sourceURL and withheld with hasSourceURL: true. Coverage neither subscribes the client debugger nor shares the private early-eval lease. Triggered coverage updates are not published. Code-bearing new-document scripts remain refused.".to_string(),
         "On ordinary pages, Profiler.stop replies and Profiler.consoleProfileFinished preserve scriptless V8 pseudo-node names but anonymize other CPU call frames without a matching current published script and URL, dropping their positionTicks and deoptReason. Refusing a reply does not undo setup, a coverage counter reset or a profiling stop.".to_string(),
         "Storage keys in commands, events and replies use the slicc-browsers engine. Malformed keys are protected (unparseable). A ^0 site is checked for shape, not registrability; it covers same-scheme extra origins at or below its host regardless of port. An opaque site's precursor does not decide protection.".to_string(),
@@ -171,8 +172,8 @@ pub fn global_help() -> String {
         "query parameter on the URL that is opened",
     ));
     lines.push(row(
-        "--full-urls",
-        "print URLs without redacting query strings (may expose login tokens)",
+        "--config <path>",
+        "configuration file, defaults to .playwright/cli.config.json (env: PLAYWRIGHT_MCP_CONFIG); only redactUrlParams is read, and PLAYWRIGHT_MCP_REDACT_URL_PARAMS=code,state overrides it",
     ));
     lines.push(row(
         "--intent <text>",
@@ -321,8 +322,7 @@ fn implemented_page(name: &str) -> Option<String> {
             &[("[url]", "the url to navigate to")],
             &[
                 ("--browser", "host browser to launch. chrome-family names, plus chrome, chromium, and msedge. firefox and webkit are not launchable. an electron app name launches that app."),
-                ("--config", "path to the configuration file, defaults to .playwright/cli.config.json"),
-                ("--device", "emulate a specific device, for example \"iphone 15\"."),
+                                ("--device", "emulate a specific device, for example \"iphone 15\"."),
                 ("--headed", "run browser in headed mode"),
                 ("--idle-timeout", "shut the session down after this many milliseconds without a command. defaults to one hour for headless browsers, never for headed ones. pass 0 to disable."),
                 ("--mobile", "emulate a generic mobile device (pixel 10 for chromium, iphone 17 for webkit). mobile pages are usually lighter, which saves tokens."),

@@ -170,17 +170,12 @@ pub fn prepare(opts: &Options, body: ResolvedBody) -> Result<PreparedRequest, St
     })
 }
 
-pub fn format_request_trace(request: &PreparedRequest, full_urls: bool, effective_base: Option<&str>) -> String {
-    let display_url = if full_urls {
-        request.url.clone()
-    } else {
-        let abs = effective_base.unwrap_or(&request.url);
-        cdp_client::sanitize::redact_header_url(&request.url, Some(abs))
-    };
+pub fn format_request_trace(request: &PreparedRequest, effective_base: Option<&str>) -> String {
+    let display_url = cdp_client::sanitize::redact_header_url(&request.url, Some(effective_base.unwrap_or(&request.url)));
     let mut lines = vec![format!("> {} {}", request.method, display_url)];
     for (name, value) in &request.headers {
         let base = effective_base.unwrap_or(&request.url);
-        let display = if !full_urls && is_url_request_header(name) {
+        let display = if is_url_request_header(name) {
             cdp_client::sanitize::redact_header_url(value.as_str().unwrap_or(""), Some(base))
         } else {
             value.as_str().unwrap_or("").to_string()
@@ -191,10 +186,10 @@ pub fn format_request_trace(request: &PreparedRequest, full_urls: bool, effectiv
     format!("{}\n", lines.join("\n"))
 }
 
-pub fn format_response_trace(status_line: &str, headers: &[(String, String)], full_urls: bool, base_url: Option<&str>) -> String {
+pub fn format_response_trace(status_line: &str, headers: &[(String, String)], base_url: Option<&str>) -> String {
     let mut lines = vec![format!("< {status_line}")];
     for (name, value) in headers {
-        let display = if !full_urls && is_url_response_header(name) {
+        let display = if is_url_response_header(name) {
             cdp_client::sanitize::redact_header_url(value, base_url)
         } else {
             value.clone()

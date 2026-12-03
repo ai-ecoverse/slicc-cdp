@@ -19,12 +19,8 @@ pub fn terminal(s: &str) -> String {
     out
 }
 
-pub fn browser_message(s: &str, full_urls: bool) -> String {
-    if full_urls {
-        terminal(s)
-    } else {
-        terminal(&cdp_client::sanitize::redact_urls_in_text(s))
-    }
+pub fn browser_message(s: &str) -> String {
+    terminal(&cdp_client::sanitize::redact_urls_in_text(s))
 }
 
 #[cfg(test)]
@@ -49,42 +45,33 @@ mod tests {
     #[test]
     fn browser_message_redacts_userinfo() {
         let input = "TypeError: Failed to fetch https://u:PW@host.com/x";
-        let result = browser_message(input, false);
+        let result = browser_message(input);
         assert!(!result.contains("PW"), "{result}");
         assert!(result.contains("host.com/x"), "{result}");
     }
 
     #[test]
-    fn browser_message_full_urls_keeps_userinfo() {
-        let input = "TypeError: Failed to fetch https://u:PW@host.com/x";
-        let result = browser_message(input, true);
-        assert!(result.contains("PW"), "{result}");
-    }
-
-    #[test]
     fn browser_message_also_escapes_terminal() {
         let input = "Error: \x1b[2J https://u:PW@host.com/x";
-        let result = browser_message(input, false);
+        let result = browser_message(input);
         assert!(!result.contains('\x1b'), "{result}");
         assert!(!result.contains("PW"), "{result}");
     }
 
     #[test]
     fn browser_message_survives_multibyte_text_before_a_url() {
-        let result = browser_message("Error: 日本語 https://u:PW@host.com/x", false);
+        let result = browser_message("Error: 日本語 https://u:PW@host.com/x");
         assert_eq!(result, "Error: 日本語 https://…:…@host.com/x");
     }
 
     #[test]
     fn browser_message_no_urls_unchanged() {
-        assert_eq!(browser_message("plain text", false), "plain text");
+        assert_eq!(browser_message("plain text"), "plain text");
     }
 
     #[test]
-    fn browser_message_redacts_query() {
-        let input = "net::ERR_FAILED https://host.com/cb?token=SECRET";
-        let result = browser_message(input, false);
-        assert!(!result.contains("SECRET"), "{result}");
-        assert!(result.contains("token="), "{result}");
+    fn browser_message_shows_query_and_fragment() {
+        let input = "net::ERR_FAILED http://localhost:8080/callback?code=abc123&session_state=s1#done";
+        assert_eq!(browser_message(input), input);
     }
 }

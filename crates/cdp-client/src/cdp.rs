@@ -190,6 +190,7 @@ pub type Waiter = Box<dyn FnMut(&Cdp)>;
 
 const ORIGIN_NOTICE_BUDGET: Duration = Duration::from_secs(1);
 const NOTICE_OVERFLOW: &str = "CDP event queue overflow; reconnect and rediscover targets\n";
+const IDS_EXHAUSTED: &str = "CDP client message ID range exhausted\n";
 
 #[derive(Clone, Copy, PartialEq)]
 enum NoticeMode { Probe, Current, AttachEcho }
@@ -296,6 +297,8 @@ pub struct Cdp {
     redirects: BTreeSet<String>,
     protected_body_requests: BTreeSet<String>,
     sealed_requests: BTreeSet<String>,
+    recovery_requests: BTreeMap<(String, String), sealed::RecoveryRequest>,
+    abortable_loaders: BTreeMap<String, sealed::AbortableNavigation>,
     seen_network: BTreeMap<(String, String), String>,
     terminal_network: BTreeSet<(String, String)>,
     client_navigation_urls: BTreeMap<String, String>,
@@ -550,6 +553,8 @@ impl Cdp {
             redirects: BTreeSet::new(),
             protected_body_requests: BTreeSet::new(),
             sealed_requests: BTreeSet::new(),
+            recovery_requests: BTreeMap::new(),
+            abortable_loaders: BTreeMap::new(),
             seen_network: BTreeMap::new(),
             terminal_network: BTreeSet::new(),
             client_navigation_urls: BTreeMap::new(),
@@ -1807,7 +1812,7 @@ impl Cdp {
             return self.admit_dialog(session);
         }
         if session_id.is_some_and(|session| self.dialog_sessions.contains(session)) { return Err(self.refusal()) }
-        if shield::body_method(method) && shield::request_key(params).is_some_and(|id| self.sealed_requests.contains(&id)) { return Err(self.refusal()) }
+        if shield::body_method(method) && self.retained_payload(method, params, session_id.unwrap_or("")) { return Err(self.refusal()) }
         if let Some(session) = session_id {
             if matches!(method, "Page.navigate" | "Page.reload") && self.lock_refuses_content(method, params, session_id) { return Err(self.refusal()) }
             if self.session_is_cuttable_descendant(session) && self.session_subtree_protected(session) {
@@ -2633,12 +2638,9 @@ impl Cdp {
                     self.contexts.insert(id.to_string());
                 }
             }
+            "Target.getTargets" if target_inventory(&result).is_none() => result = json!({}),
             "Target.getTargets" => {
-                let infos = result
-                    .get("targetInfos")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
+                let infos = target_inventory(&result).cloned().unwrap_or_default();
                 let entries: Vec<_> = infos.into_iter().filter_map(|info| {
                     let id = info["targetId"].as_str()?.to_string();
                     self.targets.insert(id.clone(), info);
@@ -2668,14 +2670,16 @@ impl Cdp {
                         out.push(self.scrub_error(redacted));
                     }
                 }
-                result["targetInfos"] = Value::Array(out);
+                result = json!({ "targetInfos": out });
             }
             "Target.getTargetInfo" => {
                 if params["targetId"].as_str().is_some_and(|id| self.abandoned.contains(id))
                     && !(result["targetInfo"]["targetId"] == params["targetId"] && self.extension_iframe(&result["targetInfo"])) {
                     return Err(UNGUARDED.into());
                 }
-                if let Some(info) = result.get("targetInfo").cloned() {
+                let found = result.get("targetInfo").filter(|info| target_record(info)).cloned();
+                result = json!({});
+                if let Some(info) = found {
                     let target = info.get("targetId").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     self.targets.insert(target.clone(), info.clone());
                     let lifetime = self.targets.lifetime(&target);
@@ -5044,7 +5048,7 @@ impl Cdp {
     }
 
     fn content_refused(&self, method: &str, params: &Value, session: &str) -> bool {
-        if shield::body_method(method) && shield::request_key(params).is_some_and(|id| self.protected_body_requests.contains(&id) || self.sealed_requests.contains(&id)) { return true }
+        if shield::body_method(method) && (self.retained_payload(method, params, session) || shield::request_key(params).is_some_and(|id| self.protected_body_requests.contains(&id))) { return true }
         if shield::body_method(method) && shield::request_key(params).is_some_and(|id| self.request_state(&id) == Some(true)) {
             return true;
         }
@@ -5114,9 +5118,6 @@ impl Cdp {
         let mut params = value.get("params").cloned().unwrap_or(Value::Null);
         self.observe_document_order(&method, &params, session.as_deref());
         self.page_scope_changed(&method, &params, session.as_deref());
-        if method.starts_with("Page.") {
-            if let Some(id) = params["frameId"].as_str() { self.targets.seen(id); }
-        }
         if method == "Page.frameNavigated" {
             let frame = &mut params["frame"];
             self.record_frame_loader(frame);
@@ -5195,6 +5196,9 @@ impl Cdp {
         }
         if method.starts_with("Network.") && session.as_deref().is_some_and(|s| self.sealed_session(s)) {
             for id in ["requestId", "interceptionId"].iter().filter_map(|key| params[key].as_str()) { self.sealed_requests.insert(id.into()); }
+        }
+        if method == "Network.requestWillBeSent" {
+            if let Some(session) = session.as_deref() { self.note_recovery_request(session, &params); }
         }
         if let Some(id) = params.get("requestId").and_then(Value::as_str) {
             if self.redirect_page_protected(value) {
@@ -5310,13 +5314,18 @@ impl Cdp {
                     }
                 }
                 if frame.get("parentId").is_none() {
+                    self.abortable_loaders.remove(&session);
                     self.main_commit(&session, &frame);
+                    self.confirm_recovery_request(&session, &frame);
                     if self.session_target(&session).is_none() && (self.guard.url(&url) || self.guard.url(&origin)) {
                         self.committed_protected(&session);
                     }
                 } else if let Some(target) = self.session_target(&session) {
                     self.note_seal_commit(&target, &frame);
                 }
+            }
+            "Network.loadingFailed" | "Network.responseReceived" => {
+                if let Some(session) = session.as_deref() { self.confirm_navigation_abort(session, &method, &params); }
             }
             "Page.frameStartedNavigating" => {
                 if matches!(params.get("navigationType").and_then(Value::as_str), Some("sameDocument" | "historySameDocument")) {
@@ -5331,6 +5340,7 @@ impl Cdp {
                     let navigation_url = params.get("url").and_then(Value::as_str).unwrap_or("").to_string();
                     let matched = self.documents.get(&target).is_some_and(|doc| doc.frame_id == frame_id);
                     if matched {
+                        if let Some(peer) = session.as_deref() { self.note_abortable_start(peer, &target, loader.as_deref(), &navigation_url); }
                         if let Some(doc) = self.documents.get_mut(&target) {
                             doc.navigating = true;
                             doc.navigation_url = navigation_url;
@@ -6078,7 +6088,7 @@ impl Cdp {
         let sealed_urls = (method.starts_with("Page.") || method.starts_with("Network.")) && self.sealed_event_session(session)
             && !self.mixed_control(method, session, &value["params"]);
         let payload = self.failed_read_session(session) && (method.starts_with("Network.") || matches!(method, "Page.javascriptDialogOpening" | "Page.javascriptDialogClosed"))
-            || !sealed_urls && method.starts_with("Network.") && shield::request_key(&value["params"]).is_some_and(|id| self.sealed_requests.contains(&id));
+            || !sealed_urls && method.starts_with("Network.") && self.retained_payload(method, &value["params"], session);
         if guarded && self.visible_redirect(&mut value) {
             if payload && !self.project_failed_payload(&mut value) || !payload && sealed_urls && !self.project_sealed_event(&mut value) { return }
             let hop = value.get("method").and_then(Value::as_str) == Some("Network.requestWillBeSent");
@@ -6392,7 +6402,7 @@ impl Cdp {
 
     fn send(&mut self, method: &str, params: Value, session_id: Option<&str>) -> Result<i64, String> {
         self.check_recording()?;
-        if self.next_id >= (1 << 30) - 1 { return Err("CDP client message ID range exhausted\n".into()) }
+        if self.next_id >= (1 << 30) - 1 { return Err(IDS_EXHAUSTED.into()) }
         self.next_id += 1;
         let id = self.next_id;
         let mut message = json!({
@@ -6578,6 +6588,8 @@ impl Cdp {
         self.runtime_sessions.retain(|_, owner| owner != session);
         self.frame_sessions.remove(session);
         self.peer_roots.remove(session);
+        self.abortable_loaders.remove(session);
+        self.recovery_requests.retain(|(peer, _), _| peer != session);
         self.context_frames.retain(|(owner, _), _| owner != session);
         self.context_proofs.retain(|(owner, _), _| owner != session);
         self.created_contexts.retain(|(owner, _)| owner != session);
@@ -6652,6 +6664,7 @@ impl Cdp {
             return;
         }
         if matches!(value["method"].as_str(), Some("Runtime.bindingCalled" | "Profiler.preciseCoverageDeltaUpdate")) { return }
+        if let Some(id) = value.pointer("/params/frameId").and_then(Value::as_str) { self.targets.seen(id); }
         self.observe_coverage_source(&value);
         self.adopt_guard_attach(&value);
         self.observe_renderer_crash(&value);
@@ -6927,7 +6940,16 @@ impl Cdp {
 }
 
 pub fn transport_error(message: &str) -> bool {
-    message.starts_with("websocket ") || message.starts_with("CDP response was not JSON")
+    ["websocket ", "unexpected binary websocket frame", "unsupported websocket opcode ", "CDP response was not JSON"].iter().any(|prefix| message.starts_with(prefix))
+        || [NOTICE_OVERFLOW, IDS_EXHAUSTED].contains(&message)
+}
+
+fn target_record(info: &Value) -> bool {
+    info.get("targetId").and_then(Value::as_str).is_some_and(|id| !id.is_empty()) && info.get("type").is_some_and(Value::is_string)
+}
+
+fn target_inventory(result: &Value) -> Option<&Vec<Value>> {
+    result.get("targetInfos")?.as_array().filter(|infos| infos.iter().all(target_record))
 }
 
 fn unguarded(message: String) -> String {
@@ -7533,6 +7555,7 @@ mod tests {
     include!("popup_error_attach_test.rs");
     include!("sealed_test.rs");
     include!("seal_boundary_test.rs");
+    include!("sealed_recovery_test.rs");
     include!("interim_lock_test.rs");
     include!("lagging_attach_test.rs");
     include!("toctou_attach_read_test.rs");
@@ -8422,6 +8445,86 @@ mod tests {
         assert!(cdp.info_protected(&json!({
             "targetId": "UI", "type": "browser_ui", "url": "about:blank"
         })));
+    }
+
+    #[test]
+    fn a_target_listing_without_an_array_of_target_records_stays_distinct_from_an_empty_one() {
+        let page = json!({"targetId": "P", "type": "page", "url": "https://example.test/"});
+        for (answer, listed) in [
+            (json!({}), None),
+            (json!({"targetInfos": {"targetId": "P", "url": "https://seven.sliccy.ai/"}}), None),
+            (json!({"targetInfos": "https://seven.sliccy.ai/"}), None),
+            (json!({"targetInfos": null}), None),
+            (json!({"targetInfos": [null]}), None),
+            (json!({"targetInfos": [page, null]}), None),
+            (json!({"targetInfos": [page, "P"]}), None),
+            (json!({"targetInfos": [page, [page]]}), None),
+            (json!({"targetInfos": [page, {"type": "page", "url": "https://seven.sliccy.ai/"}]}), None),
+            (json!({"targetInfos": [page, {"targetId": "Q", "url": "https://seven.sliccy.ai/"}]}), None),
+            (json!({"targetInfos": [page, {"targetId": "", "type": "page", "url": "https://seven.sliccy.ai/"}]}), None),
+            (json!({"targetInfos": [page, {"targetId": 7, "type": "page"}]}), None),
+            (json!({"targetInfos": [page, {"targetId": "Q", "type": ["page"]}]}), None),
+            (json!({"targetInfos": [page, {"targetId": "Q", "type": null}]}), None),
+            (json!({"targetInfos": []}), Some(0)),
+            (json!({"targetInfos": [page]}), Some(1)),
+        ] {
+            thread_local! { static REPLY: std::cell::RefCell<Value> = const { std::cell::RefCell::new(Value::Null) }; }
+            REPLY.with(|reply| *reply.borrow_mut() = answer.clone());
+            let mut cdp = pending(|message| {
+                let result = if message["method"] == "Target.getTargets" { REPLY.with(|reply| reply.borrow().clone()) } else { json!({}) };
+                vec![json!({"id": message["id"], "result": result})]
+            });
+            let known: Vec<_> = cdp.targets.values().cloned().collect();
+            let out = cdp.call("Target.getTargets", json!({}), None).unwrap();
+            assert_eq!(out.get("targetInfos").map(|infos| infos.as_array().unwrap().len()), listed, "{answer}");
+            assert!(!out.to_string().contains("seven.sliccy.ai"), "{answer}");
+            if listed.is_none() { assert_eq!(cdp.targets.values().cloned().collect::<Vec<_>>(), known, "{answer}"); }
+        }
+    }
+
+    #[test]
+    fn a_target_metadata_reply_that_is_not_the_expected_object_reaches_callers_without_fields() {
+        let ui = json!({"targetId": "UI", "type": "browser_ui", "url": "https://example.test/"});
+        let page = json!({"targetId": "P", "type": "page", "url": "https://example.test/"});
+        for (method, answer, kept) in [
+            ("Target.getTargets", json!([ui]), None),
+            ("Target.getTargets", json!([[ui]]), None),
+            ("Target.getTargets", json!("UI"), None),
+            ("Target.getTargets", json!(7), None),
+            ("Target.getTargets", json!(true), None),
+            ("Target.getTargets", Value::Null, None),
+            ("Target.getTargets", json!({"targetInfos": {"UI": ui}, "listed": [ui]}), None),
+            ("Target.getTargets", json!({"targetInfos": [ui, page], "listed": [ui]}), Some("targetInfos")),
+            ("Target.getTargets", json!({"targetInfos": [page, {"targetInfos": [ui]}]}), None),
+            ("Target.getTargetInfo", json!([ui]), None),
+            ("Target.getTargetInfo", json!("UI"), None),
+            ("Target.getTargetInfo", Value::Null, None),
+            ("Target.getTargetInfo", json!({"targetInfo": [ui]}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": "UI", "listed": [ui]}), None),
+            ("Target.getTargetInfo", json!({"listed": [ui]}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": {"targetInfos": [ui]}}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": {"type": "page", "url": "https://example.test/", "listed": [ui]}}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": {"targetId": "P", "url": "https://example.test/", "listed": [ui]}}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": {"targetId": "", "type": "page", "listed": [ui]}}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": {"targetId": ["P"], "type": "page", "listed": [ui]}}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": {"targetId": "P", "type": 7, "listed": [ui]}}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": page, "listed": [ui]}), Some("targetInfo")),
+        ] {
+            thread_local! { static REPLY: std::cell::RefCell<Value> = const { std::cell::RefCell::new(Value::Null) }; }
+            REPLY.with(|reply| *reply.borrow_mut() = answer.clone());
+            let mut cdp = pending(|message| {
+                let result = if matches!(message["method"].as_str(), Some("Target.getTargets" | "Target.getTargetInfo")) { REPLY.with(|reply| reply.borrow().clone()) } else { json!({}) };
+                vec![json!({"id": message["id"], "result": result})]
+            });
+            let known: Vec<_> = cdp.targets.values().cloned().collect();
+            let params = if method == "Target.getTargetInfo" { json!({"targetId": "P"}) } else { json!({}) };
+            let out = cdp.call(method, params, None).unwrap();
+            let fields: Vec<_> = out.as_object().map(|fields| fields.keys().cloned().collect()).unwrap_or_else(|| vec![out.to_string()]);
+            assert_eq!(fields, kept.into_iter().map(str::to_string).collect::<Vec<_>>(), "{method} {answer}");
+            assert!(!out.to_string().contains("\"UI\""), "{method} {answer}");
+            assert!(!out.to_string().contains("browser_ui"), "{method} {answer}");
+            if kept.is_none() { assert_eq!(cdp.targets.values().cloned().collect::<Vec<_>>(), known, "{method} {answer}"); }
+        }
     }
 
     #[test]

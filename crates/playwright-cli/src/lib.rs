@@ -72,8 +72,34 @@ pub fn execute_in(
         }
         Err(output) => return output,
     };
+    let reads_config = !(invocation.version || invocation.help || invocation.command_help || invocation.command.is_none());
+    if reads_config {
+        if let Err(message) = install_url_params(&invocation) {
+            return Output::err(format!("playwright-cli: {message}\n"));
+        }
+    }
+    let mut output = run_invocation(invocation, cdp_env);
+    if reads_config {
+        output.stdout = cdp_client::url_params::apply(&output.stdout);
+        output.stderr = cdp_client::url_params::apply(&output.stderr);
+    }
+    output
+}
+
+fn install_url_params(invocation: &args::Invocation) -> Result<(), String> {
+    let cwd = invocation.cwd.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+    let env = |name: &str| std::env::var(name).ok();
+    let names = cdp_client::url_params::configured(&cdp_client::url_params::Sources {
+        flag: invocation.config.as_deref(),
+        cwd: &cwd,
+        env: &env,
+    })?;
+    cdp_client::url_params::install(names);
+    Ok(())
+}
+
+fn run_invocation(invocation: args::Invocation, cdp_env: Option<&str>) -> Output {
     if invocation.command.as_deref() == Some("lease") { return lease::unsupported(); }
-    sanitize::set_full_urls(invocation.full_urls);
     if invocation.version {
         return Output::ok(format!(
             "playwright-cli {}\n",
@@ -139,6 +165,32 @@ pub fn execute_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_urls_is_an_unknown_option_and_config_is_a_global_one() {
+        let removed = concat!("--", "full-urls");
+        for argv in [vec![removed, "tab-list"], vec!["tab-list", removed]] {
+            let argv: Vec<String> = argv.into_iter().map(str::to_string).collect();
+            let output = execute(&argv, None);
+            assert_eq!(output.code, 1, "{argv:?}");
+            assert!(output.stderr.starts_with(&format!("Unknown option: {removed}\n")), "{}", output.stderr);
+        }
+        for argv in [vec!["--config", "a.json", "tab-list"], vec!["tab-list", "--config=a.json"], vec!["open", "--config", "a.json"]] {
+            let argv: Vec<String> = argv.into_iter().map(str::to_string).collect();
+            let parsed = args::parse(&argv).unwrap();
+            assert_eq!(parsed.config.as_deref(), Some("a.json"), "{argv:?}");
+            assert!(parsed.flags.is_empty(), "{argv:?}");
+        }
+        let missing = execute(&["tab-list".into(), "--config".into()], None);
+        assert_eq!(missing.stderr, "playwright-cli: --config requires a path\n");
+        let unreadable = execute(&["--config".into(), "/nonexistent/slicc-config.json".into(), "tab-list".into()], None);
+        assert_eq!(unreadable.code, 1);
+        assert!(unreadable.stderr.starts_with("playwright-cli: config file /nonexistent/slicc-config.json: "), "{}", unreadable.stderr);
+        let help = execute(&["--config".into(), "/nonexistent/slicc-config.json".into(), "--help".into()], None);
+        assert_eq!(help.code, 0, "{}", help.stderr);
+        assert!(help.stdout.contains("--config <path>"));
+        assert!(!help.stdout.contains(removed));
+    }
 
     #[test]
     fn scheme_less_navigation_gets_a_hint_before_endpoint_validation() {
@@ -422,7 +474,6 @@ mod tests {
                 "The host build launches a browser when no debugger is already connected, and the wasm build only opens a tab.",
                 "Chromium uses --remote-debugging-port=0 and DevToolsActivePort in the shared seven-profiles directory.",
                 "  --browser                   host browser to launch. chrome-family names, plus chrome, chromium, and msedge. firefox and webkit are not launchable. an electron app name launches that app.",
-                "  --config                    path to the configuration file, defaults to .playwright/cli.config.json",
                 "  --device                    emulate a specific device, for example \"iphone 15\".",
                 "  --headed                    run browser in headed mode",
                 "  --idle-timeout              shut the session down after this many milliseconds without a command. defaults to one hour for headless browsers, never for headed ones. pass 0 to disable.",

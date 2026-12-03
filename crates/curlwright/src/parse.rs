@@ -51,7 +51,6 @@ pub struct Options {
     pub user: Option<String>,
     pub referer: Option<String>,
     pub range: Option<String>,
-    pub full_urls: bool,
     pub help: bool,
     pub version: bool,
     pub cdp: Option<String>,
@@ -109,7 +108,6 @@ fn empty_options() -> Options {
         user: None,
         referer: None,
         range: None,
-        full_urls: false,
         help: false,
         version: false,
         cdp: None,
@@ -208,7 +206,6 @@ fn is_bool(name: &str) -> bool {
             | "remote-name"
             | "get"
             | "no-credentials"
-            | "full-urls"
             | "help"
             | "version"
             | "signature-agent-legacy"
@@ -261,7 +258,7 @@ const LONG_OPTIONS: &[&str] = &[
     "--json", "--form", "--form-string", "--output", "--dump-header", "--write-out", "--max-time", "--user",
     "--referer", "--range", "--url", "--tab", "--frame", "--cdp", "--runtime", "--intent", "--sign-key",
     "--signature-agent", "--silent", "--show-error", "--include", "--head", "--verbose", "--fail", "--location",
-    "--remote-name", "--get", "--no-credentials", "--full-urls", "--help", "--version", "--signature-agent-legacy",
+    "--remote-name", "--get", "--no-credentials", "--help", "--version", "--signature-agent-legacy",
 ];
 
 pub fn unknown(flag: &str) -> Stop {
@@ -374,7 +371,6 @@ fn apply_option(
         "remote-name" => opts.remote_name = true,
         "get" => opts.get = true,
         "no-credentials" => opts.credentials = "omit".to_string(),
-        "full-urls" => opts.full_urls = true,
         "help" => opts.help = true,
         "version" => opts.version = true,
         _ => return Err(unknown(token)),
@@ -535,6 +531,15 @@ mod tests {
 
     fn err(args: &[&str]) -> Stop {
         parse(&words(args)).unwrap_err()
+    }
+
+    #[test]
+    fn full_urls_is_gone() {
+        let removed = concat!("--", "full-urls");
+        let stop = err(&[removed, "https://a.example/"]);
+        assert_eq!(stop.code, 2);
+        assert!(stop.message.starts_with(&format!("curlwright: unknown option {removed}")), "{}", stop.message);
+        assert!(!LONG_OPTIONS.contains(&removed));
     }
 
     #[test]
