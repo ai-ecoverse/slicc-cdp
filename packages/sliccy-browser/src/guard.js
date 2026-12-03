@@ -2,24 +2,37 @@ import { engine } from './protected.js';
 
 const guard = engine();
 export const refusal = guard.refusal;
-export const inheritingDocumentUrl = guard.inheriting;
 export const REFUSAL = refusal('surface.protected');
 const invalid = refusal('url.invalid');
 const failure = refusal('engine.failure');
 
 export function documentDecision(facts, discovered = true, frame = false) {
   try {
-    const verdict = frame ? guard.frameClass(facts) : guard.targetClass(facts);
+    const { url, type, documentURL, unreachableURL, securityOrigin, contextOrigin, originRead } =
+      facts;
+    const input = {
+      url,
+      type,
+      documentURL,
+      unreachableURL,
+      securityOrigin,
+      contextOrigin,
+      originRead,
+    };
+    const verdict = frame ? guard.frameClass(input) : guard.targetClass(input);
     const scoped = discovered || verdict.role === 'seven' || verdict.role === 'slicc';
     const reason = verdict.role === 'unparseable' ? invalid : REFUSAL;
-    if (verdict.protected && scoped) return { denied: reason };
     if (
       verdict.sealed &&
-      (scoped || verdict.role === 'unparseable' || facts.originRead === 'failed')
+      (scoped || verdict.role === 'unparseable' || verdict.role === 'ordinary')
     ) {
-      return { contentDenied: reason, origin: verdict.origin ?? '' };
+      return {
+        denied: verdict.protected && scoped ? reason : undefined,
+        contentDenied: reason,
+        origin: verdict.origin ?? '',
+      };
     }
-    return {};
+    return verdict.protected && scoped ? { denied: reason } : {};
   } catch {
     return { denied: failure };
   }

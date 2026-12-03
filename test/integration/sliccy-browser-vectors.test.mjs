@@ -86,7 +86,12 @@ test('account for every published guard-vector row without claiming raw CDP cove
 for (const explicit of [false, true])
   test(`public API decisions match the engine (${explicit ? 'explicit' : 'discovered'} endpoint)`, async (t) => {
     let originRead;
+    let childNotice;
     const fake = await fakeCdp({
+      onCommand(message, event) {
+        if (childNotice && message.method === 'Page.enable')
+          event('Page.frameNavigated', { frame: childNotice });
+      },
       intercept(message, send) {
         if (message.method !== 'Page.getFrameTree' || originRead !== 'failed') return false;
         send({
@@ -132,11 +137,11 @@ for (const explicit of [false, true])
         const denied = blocked(verdict, explicit) || (!explicit && type !== 'page');
         if (type === 'page') {
           const listed = browser.findTab({ urlMatch: '.*' });
-          if (denied) await assert.rejects(listed, /slicc: refused:/, JSON.stringify(row));
+          if (denied) assert.equal(await listed, null, JSON.stringify(row));
           else {
             const tab = await listed;
             assert.equal(tab?.targetId, targetId, JSON.stringify(row));
-            if (contentSealed && originRead !== 'failed') {
+            if (contentSealed) {
               assert.equal(tab.url, verdict.origin ?? '', JSON.stringify(row));
               assert.equal(tab.title, '', JSON.stringify(row));
             }
@@ -149,7 +154,6 @@ for (const explicit of [false, true])
         else assert.equal(await evalResult, 'fake-eval', JSON.stringify(row));
         checked++;
       }
-      originRead = undefined;
       const url = 'https://ordinary.fixture.invalid/';
       for (const [i, row] of vectors.frames.entries()) {
         const targetId = `root-${i}`;
@@ -160,7 +164,11 @@ for (const explicit of [false, true])
           securityOrigin: row.securityOrigin ?? row.contextOrigin,
           unreachableUrl: row.unreachableURL,
         };
+        originRead = row.originRead;
+        childNotice = originRead === 'failed' ? frame : undefined;
         const facts = {
+          type: 'iframe',
+          originRead,
           url: frame.url,
           documentURL: frame.url,
           securityOrigin: frame.securityOrigin,
@@ -173,11 +181,13 @@ for (const explicit of [false, true])
         });
         const result = browser.websocket.on(targetId).forward({ sink: 'log' });
         const child = guard.frameClass(facts);
-        if (blocked(child, explicit) || sealed(child, explicit))
+        if (blocked(child, explicit) || sealed(child, explicit, originRead))
           await assert.rejects(result, /slicc: refused:/, JSON.stringify(row));
         else await (await result).close();
         checked++;
       }
+      originRead = undefined;
+      childNotice = undefined;
       fake.targets.splice(0, fake.targets.length, { targetId: 'ordinary', url });
       const check = {
         result: 'value',

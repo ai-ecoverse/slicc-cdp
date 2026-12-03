@@ -164,12 +164,8 @@ test('discovered endpoint refuses protected findTab/eval/cookie/localStorage/fet
   const fake = await fakeCdp({ answers: guardedAnswers(), intercept: guardedIntercept });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    await assert.rejects(() => browser.findTab({ domain: 'lars.sliccy.ai' }), {
-      message: REFUSAL,
-    });
-    await assert.rejects(() => browser.findTab({ urlMatch: 'chrome-extension:' }), {
-      message: REFUSAL,
-    });
+    assert.equal(await browser.findTab({ domain: 'lars.sliccy.ai' }), null);
+    assert.equal(await browser.findTab({ urlMatch: 'chrome-extension:' }), null);
     assert.equal(
       (await browser.findTab({ urlMatch: 'chrome-error:' })).targetId,
       errorPage.targetId
@@ -198,9 +194,7 @@ test('explicit SLICC_CDP_URL guards Seven and vault, not other surfaces', async 
   await settle();
   try {
     for (const tab of [seven, vault]) {
-      await assert.rejects(browser.findTab({ domain: new URL(tab.url).hostname }), {
-        message: REFUSAL,
-      });
+      assert.equal(await browser.findTab({ domain: new URL(tab.url).hostname }), null);
       await assert.rejects(browser.ensureTab(tab.url), { message: REFUSAL });
       await assert.rejects(browser.eval(tab, '1'), { message: REFUSAL });
       await assert.rejects(browser.websocket.on(tab).forward({ sink: 'log' }), {
@@ -349,9 +343,7 @@ test('findTab skips a protected first match and never returns a protected tab', 
     const hit = await browser.findTab({ urlMatch: '.' });
     assert.equal(hit?.targetId, 'OK');
     assert.equal(isProtectedUrl(hit.url), false);
-    await assert.rejects(() => browser.findTab({ urlMatch: 'sliccy\\.ai' }), {
-      message: REFUSAL,
-    });
+    assert.equal(await browser.findTab({ urlMatch: 'sliccy\\.ai' }), null);
   });
 });
 
@@ -559,6 +551,13 @@ test('a confirmed error exposes only the failed origin, and a reload cannot reus
     const redirected = { ...redacted, url: new URL(vault.url).origin };
     assert.deepEqual(await browser.findTab({ urlMatch: '.*' }), redirected);
     assert.deepEqual(await browser.ensureTab(ok.url, { matchUrl: '.*' }), redirected);
+    assert.deepEqual(await browser.findTab({ domain: 'vault.sliccy.ai' }), redirected);
+    assert.equal(await browser.findTab({ domain: 'lars.sliccy.ai' }), null);
+    for (const marker of ['ticket=VALUE', 'not-in-the-path']) {
+      const matchUrl = `^https://vault\\.sliccy\\.ai$|${marker}`;
+      assert.deepEqual(await browser.findTab({ urlMatch: matchUrl }), redirected);
+      assert.deepEqual(await browser.ensureTab(ok.url, { matchUrl }), redirected);
+    }
     const start = fake.calls.length;
     for (const work of [
       () => browser.eval(redacted, '1'),
@@ -621,7 +620,12 @@ test('a failed origin read on a blank document refuses content, not listing, unt
       await settle();
       tab.url = url;
       answer = { error: { code: -32000, message: 'origin read timed out' } };
-      assert.equal((await browser.findTab({ urlMatch: '.*' })).targetId, tab.targetId);
+      assert.deepEqual(await browser.findTab({ urlMatch: '.*' }), {
+        targetId: tab.targetId,
+        url: '',
+        title: '',
+      });
+      assert.equal(await browser.findTab({ urlMatch: 'about:' }), null);
       const from = fake.calls.length;
       for (const work of [
         () => browser.eval(tab, '1'),
@@ -629,7 +633,7 @@ test('a failed origin read on a blank document refuses content, not listing, unt
         () => browser.fetch(tab, 'https://ordinary.test/'),
         () => browser.websocket.on(tab).forward({ sink: 'log' }),
       ]) {
-        await assert.rejects(work(), { message: refusal('session.unguarded') });
+        await assert.rejects(work(), { message: REFUSAL });
       }
       assert.ok(
         !fake.calls
@@ -712,10 +716,10 @@ test('discovered mode refuses file, chrome, devtools, blob-seven; a blank page w
   });
   after(() => fake.close());
   await withDiscovered(fake, async () => {
-    await assert.rejects(() => browser.findTab({ urlMatch: '^file:' }), { message: REFUSAL });
-    await assert.rejects(() => browser.findTab({ domain: 'settings' }), { message: REFUSAL });
-    await assert.rejects(() => browser.findTab({ urlMatch: '^devtools:' }), { message: REFUSAL });
-    await assert.rejects(() => browser.findTab({ urlMatch: '^blob:' }), { message: REFUSAL });
+    assert.equal(await browser.findTab({ urlMatch: '^file:' }), null);
+    assert.equal(await browser.findTab({ domain: 'settings' }), null);
+    assert.equal(await browser.findTab({ urlMatch: '^devtools:' }), null);
+    assert.equal(await browser.findTab({ urlMatch: '^blob:' }), null);
     assert.equal((await browser.findTab({ urlMatch: '^about:blank' })).targetId, blank.targetId);
     for (const tab of [fileTab, settings, devtools, blobSeven]) {
       await assert.rejects(() => browser.eval(tab, '1'), { message: REFUSAL });
@@ -1658,6 +1662,8 @@ function emitFrame(send, sessionId, requestId, payloadData, kind) {
   });
 }
 
+let nextLoader = 0;
+
 function emitMainFrame(send, sessionId, targetId, url) {
   let origin = '';
   try {
@@ -1671,7 +1677,7 @@ function emitMainFrame(send, sessionId, targetId, url) {
       frame: {
         id: targetId,
         url,
-        loaderId: `L-${targetId}`,
+        loaderId: `L-${++nextLoader}`,
         securityOrigin: origin,
       },
     },
@@ -1693,7 +1699,7 @@ function emitChildFrame(send, sessionId, frameId, parentId, url) {
         id: frameId,
         parentId,
         url,
-        loaderId: `L-${frameId}`,
+        loaderId: `L-${++nextLoader}`,
         securityOrigin: origin,
       },
     },

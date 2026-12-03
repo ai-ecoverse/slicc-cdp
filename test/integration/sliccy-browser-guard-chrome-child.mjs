@@ -87,10 +87,8 @@ async function main() {
   );
   await expectRefuse('first-fetch-seven', () => browser.fetch(sevenTargetId, `${seven}/ping`));
 
-  await expectRefuse('file-findTab', () => browser.findTab({ urlMatch: '^file:' }));
-  await expectRefuse('chrome-settings-findTab', () =>
-    browser.findTab({ urlMatch: '^chrome://settings' })
-  );
+  assert.equal(await browser.findTab({ urlMatch: '^file:' }), null);
+  assert.equal(await browser.findTab({ urlMatch: '^chrome://settings' }), null);
   await expectRefuse('file-ensureTab', () => browser.ensureTab(pathToFileURL(secretFile).href));
   await expectRefuse('chrome-settings-ensureTab', () => browser.ensureTab('chrome://settings/'));
 
