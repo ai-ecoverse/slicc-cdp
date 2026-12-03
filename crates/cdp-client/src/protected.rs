@@ -200,7 +200,7 @@ impl Protected {
     }
 
     pub(crate) fn lock_setup(&self, method: &str) -> bool {
-        (method.ends_with(".enable") || method.starts_with("Emulation.") || method == "Target.setAutoAttach") && self.sealed_allowed(method)
+        (method.ends_with(".enable") || method.starts_with("Emulation.") || matches!(method, "Target.setAutoAttach" | "Debugger.disable")) && self.sealed_allowed(method)
     }
 
     pub(crate) fn sealed_event(&self, method: &str) -> bool {

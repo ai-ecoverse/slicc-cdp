@@ -480,14 +480,24 @@ async function recoverRoot(
     }
   }
   releaseListing?.();
+  const pauseWire = backend.calls.length;
   if (early) {
     pausedTree = failedTree;
     const location = { scriptId: 'first' };
     event(client, 'Debugger.scriptParsed', { ...location, executionContextId: 1 });
+    const afterResume = barrier;
+    let converting = false;
     barrier = (message, send) => {
-      if (message.method !== 'Debugger.pause') return false;
+      if (message.sessionId !== client) return false;
+      if (message.method === 'Debugger.pause') converting = true;
+      else if (message.method !== 'Debugger.resume') return false;
       send({ id: message.id, sessionId: client, result: {} });
-      event(client, 'Debugger.paused', { reason: 'other', callFrames: [{ location }] });
+      if (message.method === 'Debugger.resume') {
+        barrier = afterResume;
+        event(client, 'Debugger.resumed', {});
+        if (converting)
+          event(client, 'Debugger.paused', { reason: 'other', callFrames: [{ location }] });
+      }
       return true;
     };
     event(client, 'Debugger.paused', { reason: 'instrumentation', callFrames: [{ location }] });
@@ -497,11 +507,12 @@ async function recoverRoot(
     (e) => e.frameId === 'TAB' && e.loaderId === 'RECOVERY'
   );
   assert.equal(recovered.early, !!early);
-  if (listed || lateListing)
+  if (listed || lateListing) {
+    const unique = early ? 'world:TAB:RECOVERY' : context.uniqueId;
     assert.ok(
-      backend.calls.findIndex((c) => install(c) && c.params.uniqueContextId === context.uniqueId) >=
-        atDestroy
+      backend.calls.findIndex((c) => install(c) && c.params.uniqueContextId === unique) >= atDestroy
     );
+  }
   if (replayRace)
     assert.ok(
       backend.calls.filter((c) => c.sessionId === client && c.method === 'Runtime.disable')
@@ -511,6 +522,19 @@ async function recoverRoot(
   assert.equal((await held.event('message', (e) => e.loaderId === 'RECOVERY')).payload, root.url);
   held.child.stdin.end();
   assert.equal((await held.ended).code, 0);
+  if (early) {
+    const sequence = backend.calls
+      .slice(pauseWire)
+      .filter(
+        (c) =>
+          c.sessionId === client &&
+          (['Debugger.pause', 'Debugger.resume'].includes(c.method) || install(c))
+      );
+    assert.deepEqual(
+      sequence.map((c) => c.method),
+      ['Debugger.pause', 'Debugger.resume', 'Runtime.evaluate', 'Debugger.resume']
+    );
+  }
   assert.deepEqual(
     backend.calls.filter(install).map((c) => c.params.uniqueContextId),
     early
@@ -522,6 +546,7 @@ async function recoverRoot(
 for (const [order, options] of [
   ['root context arrives before guard commit and sealed OOPIF removal'],
   ['paused before guard commit', { early: true }],
+  ['early root pauses while the protected OOPIF is still listed', { early: true, listed: true }],
   ['context before child destruction', { listed: true }],
   ['listed protected document', { listed: true, positive: true }],
   ['destroy before last child session notice', { lateChild: true }],
