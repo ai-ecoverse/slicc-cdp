@@ -1686,5 +1686,5 @@ fn emit(event: Value) -> Result<(), String> {
 }
 
 fn write_event(stdout: &mut impl Write, event: &Value) -> Result<(), String> {
-    writeln!(stdout, "{event}").and_then(|_| stdout.flush()).map_err(|err| format!("har-start: {err}\n"))
+    writeln!(stdout, "{}", cdp_client::url_params::apply(&event.to_string())).and_then(|_| stdout.flush()).map_err(|err| format!("har-start: {err}\n"))
 }

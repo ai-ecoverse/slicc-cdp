@@ -23,7 +23,7 @@ pub(crate) fn precheck(invocation: &Invocation) -> Result<(), String> {
 }
 
 fn emit(event: Value) -> Result<(), String> {
-    println!("{}", crate::sanitize::json_c1(&event.to_string()));
+    println!("{}", cdp_client::url_params::apply(&crate::sanitize::json_c1(&event.to_string())));
     io::stdout().flush().map_err(|_| "eval-attach: failed to write event\n".into())
 }
 

@@ -23,6 +23,7 @@ pub mod sanitize;
 pub mod shield;
 pub mod state;
 pub mod upgrade;
+pub mod url_params;
 mod worlds;
 #[cfg(test)]
 mod worlds_test;

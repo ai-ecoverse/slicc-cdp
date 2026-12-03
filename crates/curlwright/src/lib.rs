@@ -91,14 +91,6 @@ fn reaches_protected(url: &str) -> bool {
     cdp_client::protected::Protected::default().url(&destination(url))
 }
 
-fn redact_url(url: &str, full: bool) -> String {
-    if full {
-        url.to_string()
-    } else {
-        cdp_client::sanitize::redact_url(url)
-    }
-}
-
 pub fn execute(argv: &[String], cdp_env: Option<&str>) -> Output {
     if argv.is_empty() {
         return Output::from_stop(Stop::usage(
@@ -121,6 +113,23 @@ pub fn execute(argv: &[String], cdp_env: Option<&str>) -> Output {
     if opts.url.is_none() {
         return Output::from_stop(Stop::usage("curlwright: no URL specified"));
     }
+    if let Err(message) = install_url_params() {
+        return Output::from_stop(Stop::usage(format!("curlwright: {message}")));
+    }
+    let mut output = requested(opts, cdp_env);
+    output.stderr = cdp_client::url_params::apply(&output.stderr);
+    output
+}
+
+fn install_url_params() -> Result<(), String> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let env = |name: &str| std::env::var(name).ok();
+    let names = cdp_client::url_params::configured(&cdp_client::url_params::Sources { flag: None, cwd: &cwd, env: &env })?;
+    cdp_client::url_params::install(names);
+    Ok(())
+}
+
+fn requested(opts: Options, cdp_env: Option<&str>) -> Output {
     if let Err(stop) = validate_headers(&opts.headers) {
         return Output::from_stop(stop);
     }
@@ -149,7 +158,7 @@ pub fn execute(argv: &[String], cdp_env: Option<&str>) -> Output {
         Ok(choice) => choice,
         Err(message) => return Output::plain(message, 1),
     };
-    let announced = if opts.verbose { cdp_client::resolve::announce(&choice, opts.full_urls) } else { None };
+    let announced = if opts.verbose { cdp_client::resolve::announce(&choice) } else { None };
     let mut output = connected(&opts, choice.start.clone(), request, signer);
     output.stderr.push_str(&cdp_client::resolve::saved_hint("curlwright", &choice, &output.stderr));
     if let Some(line) = announced {
@@ -170,7 +179,7 @@ fn connected(
     };
     let intent = cdp_client::intent::choose(opts.intent.as_deref(), std::env::var("SLICC_INTENT").ok().as_deref());
     let mut report = action::Report::request(&request.method, &request.url, intent);
-    let (target, tab_page_url) = match tab::resolve_tab_with_url(&mut cdp, &request.url, opts.tab.as_deref(), opts.full_urls) {
+    let (target, tab_page_url) = match tab::resolve_tab_with_url(&mut cdp, &request.url, opts.tab.as_deref()) {
         Ok(result) => result,
         Err(stop) => {
             let output = Output::from_stop(stop);
@@ -204,9 +213,9 @@ fn connected(
         None
     };
     let resigned = signer.as_ref().map_or(Ok(()), |signer| signer.apply(&mut request));
-    let trace = if opts.verbose { format_request_trace(&request, opts.full_urls, Some(&effective_base)) } else { String::new() };
+    let trace = if opts.verbose { format_request_trace(&request, Some(&effective_base)) } else { String::new() };
     let started = Instant::now();
-    let fetched = resigned.and_then(|()| page::run_fetch(&mut cdp, &session, &request, context, opts.full_urls, signer.as_ref()));
+    let fetched = resigned.and_then(|()| page::run_fetch(&mut cdp, &session, &request, context, signer.as_ref()));
     let elapsed = started.elapsed().as_secs_f64();
     page::detach(&mut cdp, &session);
     let output = match fetched {
@@ -266,13 +275,13 @@ fn content_type_of(headers: &[(String, String)]) -> String {
         .unwrap_or_default()
 }
 
-fn completed_write_out(request: &PreparedRequest, result: &FetchResult, elapsed: f64, exit_code: i32, full_urls: bool, effective_base: &str) -> WriteOut {
+fn completed_write_out(request: &PreparedRequest, result: &FetchResult, elapsed: f64, exit_code: i32, effective_base: &str) -> WriteOut {
     WriteOut {
-        url_effective: redact_url(if result.url.is_empty() { &request.url } else { &result.url }, full_urls),
+        url_effective: cdp_client::sanitize::redact_credentials(if result.url.is_empty() { &request.url } else { &result.url }),
         http_code: i64::from(result.status),
         content_type: content_type_of(&result.headers),
         size_download: result.body.len(),
-        size_header: header_block_size(result.status, &result.status_text, &result.headers, true, None),
+        size_header: header_block_size(result.status, &result.status_text, &result.headers),
         size_upload: request.upload_size,
         method: request.method.clone(),
         num_redirects: if result.redirected { 1 } else { 0 },
@@ -280,14 +289,13 @@ fn completed_write_out(request: &PreparedRequest, result: &FetchResult, elapsed:
         exit_code,
         error_msg: String::new(),
         response_headers: result.headers.clone(),
-        full_urls,
         base_url: effective_base.to_string(),
     }
 }
 
-fn failed_write_out(request: &PreparedRequest, elapsed: f64, exit_code: i32, error_msg: &str, full_urls: bool, effective_base: &str) -> WriteOut {
+fn failed_write_out(request: &PreparedRequest, elapsed: f64, exit_code: i32, error_msg: &str, effective_base: &str) -> WriteOut {
     WriteOut {
-        url_effective: redact_url(&request.url, full_urls),
+        url_effective: cdp_client::sanitize::redact_credentials(&request.url),
         http_code: 0,
         content_type: String::new(),
         size_download: 0,
@@ -299,7 +307,6 @@ fn failed_write_out(request: &PreparedRequest, elapsed: f64, exit_code: i32, err
         exit_code,
         error_msg: error_msg.to_string(),
         response_headers: Vec::new(),
-        full_urls,
         base_url: effective_base.to_string(),
     }
 }
@@ -307,7 +314,7 @@ fn failed_write_out(request: &PreparedRequest, elapsed: f64, exit_code: i32, err
 fn append_write_out(opts: &Options, stdout: &mut Vec<u8>, messages: &mut String, ctx: &WriteOut) {
     let Some(format) = &opts.write_out else { return };
     let (text, warnings) = format_write_out(format, ctx);
-    stdout.extend_from_slice(text.as_bytes());
+    stdout.extend_from_slice(cdp_client::url_params::apply(&text).as_bytes());
     for warning in warnings {
         messages.push_str(&warning);
         messages.push('\n');
@@ -335,7 +342,7 @@ fn render_failure(opts: &Options, request: &PreparedRequest, err: &str, elapsed:
     let (message, error_msg, code) = classify(err);
     let mut stdout = Vec::new();
     let mut messages = format!("{message}\n");
-    append_write_out(opts, &mut stdout, &mut messages, &failed_write_out(request, elapsed, code, &error_msg, opts.full_urls, effective_base));
+    append_write_out(opts, &mut stdout, &mut messages, &failed_write_out(request, elapsed, code, &error_msg, effective_base));
     let quiet = opts.silent && !opts.show_error;
     Output {
         stdout,
@@ -404,16 +411,16 @@ fn render(opts: &Options, request: &PreparedRequest, result: &FetchResult, elaps
     let mut response_trace = String::new();
     let line = status_line(result.status, &result.status_text);
     if opts.verbose {
-        response_trace = format_response_trace(&line, &result.headers, opts.full_urls, Some(&effective_base));
+        response_trace = format_response_trace(&line, &result.headers, Some(&effective_base));
     }
     if opts.include || opts.head {
         stdout.extend_from_slice(
-            format_header_block(result.status, &result.status_text, &result.headers, opts.full_urls, Some(&effective_base)).as_bytes(),
+            cdp_client::url_params::apply(&format_header_block(result.status, &result.status_text, &result.headers, Some(&effective_base))).as_bytes(),
         );
     }
     let mut dump_code = 0;
     if let Some(path) = &opts.dump_header {
-        let block = format_header_block(result.status, &result.status_text, &result.headers, opts.full_urls, Some(&effective_base));
+        let block = format_header_block(result.status, &result.status_text, &result.headers, Some(&effective_base));
         if let Err(error) = write_file(path, block.as_bytes()) {
             messages.push_str(&error);
             messages.push('\n');
@@ -430,7 +437,7 @@ fn render(opts: &Options, request: &PreparedRequest, result: &FetchResult, elaps
     if code == 0 {
         code = dump_code;
     }
-    append_write_out(opts, &mut stdout, &mut messages, &completed_write_out(request, result, elapsed, code, opts.full_urls, effective_base));
+    append_write_out(opts, &mut stdout, &mut messages, &completed_write_out(request, result, elapsed, code, effective_base));
     let quiet = opts.silent && !opts.show_error;
     Output {
         stdout,

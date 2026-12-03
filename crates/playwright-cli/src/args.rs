@@ -12,7 +12,7 @@ pub struct Invocation {
     pub cdp: Option<String>,
     pub runtime: Option<String>,
     pub session: Option<String>,
-    pub full_urls: bool,
+    pub config: Option<String>,
     pub verbose: bool,
     pub intent: Option<String>,
     pub help: bool,
@@ -66,7 +66,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, Output> {
     let mut session = None;
     let mut help = false;
     let mut version = false;
-    let mut full_urls = false;
+    let mut config = None;
     let mut verbose = false;
     let mut intent = None;
     let mut index = 0;
@@ -89,8 +89,18 @@ pub fn parse(args: &[String]) -> Result<Invocation, Output> {
             index += 1;
             continue;
         }
-        if token == "--full-urls" {
-            full_urls = true;
+        if let Some(value) = inline_value(token, "--config") {
+            config = Some(value);
+            index += 1;
+            continue;
+        }
+        if token == "--config" {
+            index += 1;
+            let value = args.get(index).cloned().ok_or_else(|| {
+                Output::err("playwright-cli: --config requires a path
+")
+            })?;
+            config = Some(value);
             index += 1;
             continue;
         }
@@ -192,7 +202,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, Output> {
             cdp,
             runtime,
             session,
-            full_urls,
+            config: config.clone(),
             verbose,
             intent,
             help: help || command.is_none(),
@@ -217,7 +227,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, Output> {
             cdp,
             runtime,
             session,
-            full_urls,
+            config: config.clone(),
             verbose,
             intent,
             help,
@@ -286,7 +296,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, Output> {
         cdp,
         runtime,
         session,
-        full_urls,
+        config,
         verbose,
         intent,
         help,
@@ -314,7 +324,7 @@ fn unknown_option(token: &str, spec: Option<&Spec>) -> Output {
     }
 }
 
-const GLOBAL_OPTIONS: &[&str] = &["--cdp", "--runtime", "--session", "--intent", "--full-urls", "--verbose", "--help", "--version"];
+const GLOBAL_OPTIONS: &[&str] = &["--cdp", "--runtime", "--session", "--intent", "--config", "--verbose", "--help", "--version"];
 
 fn did_you_mean(token: &str, spec: Option<&Spec>) -> String {
     let mut known: Vec<String> = GLOBAL_OPTIONS.iter().map(|name| (*name).to_string()).collect();

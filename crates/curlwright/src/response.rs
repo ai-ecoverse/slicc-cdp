@@ -6,10 +6,14 @@ pub fn status_line(status: u16, status_text: &str) -> String {
     }
 }
 
-pub fn format_header_block(status: u16, status_text: &str, headers: &[(String, String)], full_urls: bool, base_url: Option<&str>) -> String {
+pub fn format_header_block(status: u16, status_text: &str, headers: &[(String, String)], base_url: Option<&str>) -> String {
+    header_block(status, status_text, headers, base_url, true)
+}
+
+fn header_block(status: u16, status_text: &str, headers: &[(String, String)], base_url: Option<&str>, redact: bool) -> String {
     let mut lines = vec![status_line(status, status_text)];
     for (name, value) in headers {
-        let display = if !full_urls && is_url_header(name) {
+        let display = if redact && is_url_header(name) {
             cdp_client::sanitize::redact_header_url(value, base_url)
         } else {
             value.clone()
@@ -56,8 +60,8 @@ fn url_pathname(url: &str) -> Option<String> {
     Some(if path.is_empty() { "/".to_string() } else { path.to_string() })
 }
 
-pub fn header_block_size(status: u16, status_text: &str, headers: &[(String, String)], full_urls: bool, base_url: Option<&str>) -> usize {
-    format_header_block(status, status_text, headers, full_urls, base_url).len()
+pub fn header_block_size(status: u16, status_text: &str, headers: &[(String, String)]) -> usize {
+    header_block(status, status_text, headers, None, false).len()
 }
 
 #[cfg(test)]
@@ -68,9 +72,9 @@ mod tests {
     fn header_block_and_remote_name() {
         assert_eq!(status_line(200, "OK"), "HTTP/1.1 200 OK");
         assert_eq!(status_line(204, ""), "HTTP/1.1 204");
-        let block = format_header_block(200, "OK", &[("content-type".into(), "text/plain".into())], true, None);
+        let block = format_header_block(200, "OK", &[("content-type".into(), "text/plain".into())], None);
         assert_eq!(block, "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\r\n");
-        assert_eq!(header_block_size(200, "OK", &[("content-type".into(), "text/plain".into())], true, None), block.len());
+        assert_eq!(header_block_size(200, "OK", &[("content-type".into(), "text/plain".into())]), block.len());
         assert_eq!(remote_name("https://a.example/files/report.csv?v=1").as_deref(), Some("report.csv"));
         assert_eq!(remote_name("https://a.example/files/").as_deref(), Some("files"));
         assert_eq!(remote_name("https://a.example/"), None);
@@ -80,33 +84,32 @@ mod tests {
     }
 
     #[test]
-    fn header_block_redacts_location_by_default() {
+    fn header_block_shows_location_query_by_default() {
         let headers = vec![
-            ("location".into(), "https://example.com/cb?code=SECRET".into()),
+            ("location".into(), "http://localhost:8080/callback?code=abc123&session_state=s1".into()),
             ("content-type".into(), "text/html".into()),
         ];
-        let block = format_header_block(302, "Found", &headers, false, Some("https://example.com/login"));
-        assert!(!block.contains("SECRET"), "{block}");
-        assert!(block.contains("code="), "{block}");
+        let block = format_header_block(302, "Found", &headers, Some("https://example.com/login"));
+        assert!(block.contains("location: http://localhost:8080/callback?code=abc123&session_state=s1"), "{block}");
         assert!(block.contains("content-type: text/html"), "{block}");
     }
 
     #[test]
-    fn header_block_shows_full_with_flag() {
+    fn header_block_hides_location_credentials() {
         let headers = vec![
-            ("location".into(), "https://example.com/cb?code=SECRET".into()),
+            ("location".into(), "https://u:PW@example.com/cb?code=abc".into()),
         ];
-        let block = format_header_block(302, "Found", &headers, true, None);
-        assert!(block.contains("SECRET"), "{block}");
+        let block = format_header_block(302, "Found", &headers, None);
+        assert!(block.contains("location: https://\u{2026}:\u{2026}@example.com/cb?code=abc"), "{block}");
+        assert!(!block.contains("PW"), "{block}");
     }
 
     #[test]
-    fn header_block_redacts_relative_location() {
+    fn header_block_shows_relative_location_query() {
         let headers = vec![
-            ("location".into(), "/callback?code=SECRET".into()),
+            ("location".into(), "/callback?code=abc#done".into()),
         ];
-        let block = format_header_block(302, "Found", &headers, false, Some("https://example.com/login"));
-        assert!(!block.contains("SECRET"), "{block}");
-        assert!(block.contains("/callback?"), "{block}");
+        let block = format_header_block(302, "Found", &headers, Some("https://example.com/login"));
+        assert!(block.contains("location: /callback?code=abc#done"), "{block}");
     }
 }

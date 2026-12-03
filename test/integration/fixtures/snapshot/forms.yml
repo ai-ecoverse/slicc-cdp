@@ -4,11 +4,11 @@
       - link "Home" [ref=e4] [cursor=pointer]:
         - /url: /
       - link "Docs" [ref=e5] [cursor=pointer]:
-        - /url: /docs/start?ref=…&utm=…
+        - /url: /docs/start?ref=nav&utm=x
       - link "Pricing" [ref=e6] [cursor=pointer]:
-        - /url: "#…"
+        - /url: "#pricing"
       - link "Help" [ref=e7] [cursor=pointer]:
-        - /url: https://example.org/help#…
+        - /url: https://example.org/help#faq
       - link "Contact" [ref=e8] [cursor=pointer]:
         - /url: mailto:team@example.org
   - main [ref=e9]:
@@ -16,7 +16,7 @@
     - paragraph [ref=e11]:
       - text: Already registered?
       - link "Sign in" [ref=e12] [cursor=pointer]:
-        - /url: /login?next=…
+        - /url: /login?next=%2Fdashboard
       - text: instead.
     - generic [ref=e13]:
       - text: Email
@@ -78,6 +78,6 @@
           - cell "9" [ref=e55]
   - contentinfo [ref=e56]:
     - link "Archive" [ref=e57] [cursor=pointer]:
-      - /url: https://example.org/archive?token=…&page=…#…
+      - /url: https://example.org/archive?token=SECRET123&page=2#top
     - link "Data" [ref=e58] [cursor=pointer]:
       - /url: data:text/plain,…

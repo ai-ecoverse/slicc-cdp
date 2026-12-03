@@ -200,7 +200,7 @@ async function fetchFlow(runner, server) {
   assert.deepEqual(
     payload.links.map((link) => [link.href, link.rel]),
     [
-      [`${server.origin}/next?token=\u2026`, 'next'],
+      [`${server.origin}/next?token=LINKTOKEN`, 'next'],
       [`${server.origin}/skills/demo`, 'https://www.sliccy.ai/rel/upskill'],
     ]
   );

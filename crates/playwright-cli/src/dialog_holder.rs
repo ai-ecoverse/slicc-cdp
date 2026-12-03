@@ -28,7 +28,7 @@ fn emit(value: Value) -> Result<(), String> {
 }
 
 fn write_event(writer: &mut impl Write, value: Value) -> Result<(), String> {
-    writeln!(writer, "{}", crate::sanitize::json_c1(&value.to_string()))
+    writeln!(writer, "{}", cdp_client::url_params::apply(&crate::sanitize::json_c1(&value.to_string())))
         .and_then(|_| writer.flush()).map_err(|_| "dialog-hold: failed to write event\n".into())
 }
 

@@ -168,8 +168,8 @@ pub fn global_help() -> String {
         "query parameter on the URL that is opened",
     ));
     lines.push(row(
-        "--full-urls",
-        "print URLs without redacting query strings (may expose login tokens)",
+        "--config <path>",
+        "configuration file, defaults to .playwright/cli.config.json (env: PLAYWRIGHT_MCP_CONFIG); only redactUrlParams is read, and PLAYWRIGHT_MCP_REDACT_URL_PARAMS=code,state overrides it",
     ));
     lines.push(row(
         "--intent <text>",
@@ -318,8 +318,7 @@ fn implemented_page(name: &str) -> Option<String> {
             &[("[url]", "the url to navigate to")],
             &[
                 ("--browser", "host browser to launch. chrome-family names, plus chrome, chromium, and msedge. firefox and webkit are not launchable. an electron app name launches that app."),
-                ("--config", "path to the configuration file, defaults to .playwright/cli.config.json"),
-                ("--device", "emulate a specific device, for example \"iphone 15\"."),
+                                ("--device", "emulate a specific device, for example \"iphone 15\"."),
                 ("--headed", "run browser in headed mode"),
                 ("--idle-timeout", "shut the session down after this many milliseconds without a command. defaults to one hour for headless browsers, never for headed ones. pass 0 to disable."),
                 ("--mobile", "emulate a generic mobile device (pixel 10 for chromium, iphone 17 for webkit). mobile pages are usually lighter, which saves tokens."),
