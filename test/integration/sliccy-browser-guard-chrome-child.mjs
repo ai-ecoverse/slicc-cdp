@@ -63,14 +63,73 @@ async function reportedTarget(targetId) {
   }
 }
 
-async function reportRefusal(step, targetId, work) {
+async function watchTarget(targetId) {
+  const client = await connect({ url: (await resolveCdpEndpoint()).url });
+  const infos = [];
+  const record = (method) => (message) => {
+    const info = message?.params?.targetInfo;
+    if ((info?.targetId ?? message?.params?.targetId) !== targetId) return;
+    infos.push({
+      t: Date.now() - started,
+      method,
+      type: info?.type,
+      url: info?.url,
+      attached: info?.attached,
+    });
+  };
+  for (const method of [
+    'Target.targetCreated',
+    'Target.targetInfoChanged',
+    'Target.targetDestroyed',
+  ]) {
+    client.on(method, record(method));
+  }
+  try {
+    await client.send('Target.setDiscoverTargets', { discover: true }, undefined, 5000);
+  } catch (cause) {
+    client.close();
+    throw cause;
+  }
+  return { infos, close: () => client.close() };
+}
+
+async function watchSafely(targetId) {
+  try {
+    return await watchTarget(targetId);
+  } catch (cause) {
+    return { infos: [{ t: Date.now() - started, error: String(cause) }], close() {} };
+  }
+}
+
+async function probeRefusal(targetId) {
+  const tries = [];
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    const t = Date.now() - started;
+    try {
+      tries.push({ t, href: await browser.eval(targetId, 'location.href') });
+      break;
+    } catch (error) {
+      tries.push({ t, error: String(error?.message ?? error) });
+    }
+    await delay(100);
+  }
+  return tries;
+}
+
+async function reportRefusal(step, targetId, work, infos = []) {
+  const began = Date.now() - started;
   try {
     return await work();
   } catch (error) {
     if (String(error?.message).includes(REFUSAL)) {
+      const refused = Date.now() - started;
       const at = new Date().toISOString();
       const target = await reportedTarget(targetId).catch((cause) => ({ error: String(cause) }));
-      process.stderr.write(`${JSON.stringify({ step, targetId, at, target })}\n`);
+      const probe = await probeRefusal(targetId).catch((cause) => [{ error: String(cause) }]);
+      process.stderr.write(
+        `${JSON.stringify({ step, targetId, at, began, refused, target, infos, probe })}\n`
+      );
     }
     throw error;
   }
@@ -184,17 +243,28 @@ async function main() {
     tracing = false;
     await log('websocket:early-allowed-dropped');
 
-    await reportRefusal('early-allowed-reload', earlyAllowedTargetId, () =>
-      browser.eval(earlyAllowedTargetId, 'location.reload()')
-    );
-    await delay(500);
-    await waitFor(
-      async () =>
-        (await reportRefusal('early-allowed-ready-state', earlyAllowedTargetId, () =>
-          browser.eval(earlyAllowedTargetId, 'document.readyState')
-        )) === 'complete',
-      'early allowed reload never completed'
-    );
+    const reloadWatch = await watchSafely(earlyAllowedTargetId);
+    try {
+      await reportRefusal(
+        'early-allowed-reload',
+        earlyAllowedTargetId,
+        () => browser.eval(earlyAllowedTargetId, 'location.reload()'),
+        reloadWatch.infos
+      );
+      await delay(500);
+      await waitFor(
+        async () =>
+          (await reportRefusal(
+            'early-allowed-ready-state',
+            earlyAllowedTargetId,
+            () => browser.eval(earlyAllowedTargetId, 'document.readyState'),
+            reloadWatch.infos
+          )) === 'complete',
+        'early allowed reload never completed'
+      );
+    } finally {
+      reloadWatch.close();
+    }
     earlyAllowedLogged.length = 0;
     await browser.evalAsync(
       earlyAllowedTargetId,

@@ -4,6 +4,15 @@ import { fakeCdp } from './fake-cdp.mjs';
 import { guarded } from './guard-client.mjs';
 import { observeErrorFrameSnapshot, observeNestedExtensionDetail } from './guard-diagnostics.mjs';
 
+async function eventReached(events, predicate, label, ms = 5000) {
+  const deadline = Date.now() + ms;
+  while (!events.some(predicate)) {
+    if (Date.now() >= deadline)
+      throw new Error(`${label} did not reach the client within ${ms} ms`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 test('the C8 snapshot diagnostic reports only shape and preserves caller results', async () => {
   const marker = 'diagnostic-fixture-marker';
   const session = 'diagnostic-fixture-session';
@@ -188,9 +197,10 @@ for (const renderer of ['inline', 'remote', 'swapped', 'swap during read']) {
         sessionId
       );
       framed();
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      assert.ok(
-        client.events.some((e) => e.method === 'Network.loadingFailed' && e.sessionId === sessionId)
+      await eventReached(
+        client.events,
+        (e) => e.method === 'Network.loadingFailed' && e.sessionId === sessionId,
+        'Network.loadingFailed for the child document'
       );
       assert.ok((await attach()).sessionId);
       if (renderer === 'swap during read') {
