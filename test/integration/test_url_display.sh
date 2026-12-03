@@ -82,10 +82,9 @@ if ! grep -q "#/inbox" <<<"$TAB_LIST"; then
   fail "tab-list should show the fragment"
 fi
 
-removed=full-urls
-echo "=== --$removed (removed) ==="
-if "$PW" --cdp "$CDP_URL" "--$removed" tab-list >/dev/null 2>&1; then
-  fail "--$removed should be an unknown option"
+echo "=== --full-urls (removed) ==="
+if "$PW" --cdp "$CDP_URL" --full-urls tab-list >/dev/null 2>&1; then
+  fail "--full-urls should be an unknown option"
 fi
 
 echo "=== tab-list with PLAYWRIGHT_MCP_REDACT_URL_PARAMS=code ==="

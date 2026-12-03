@@ -309,7 +309,7 @@ Only when that can't work (another key, focus inside a frame, or nothing at the 
 
 ## URLs in output
 
-`playwright-cli` and `curlwright` print an ordinary page's URL in full, query and fragment included, as `@playwright/cli` does. Two parts are always hidden: `user:password@` credentials show as `…:…@`, and a protected origin shows only its origin. There is no flag to turn this off.
+`playwright-cli` and `curlwright` print an ordinary page's URL in full, query and fragment included, as `@playwright/cli` does. Two parts are always hidden: `user:password@` credentials show as `…:…@`, and a protected origin shows only its origin. There is no flag to turn this off. An earlier `--full-urls` was removed; it is now an unknown option.
 
 To hide values you name, use `redactUrlParams` as `@playwright/cli` does. Every `name=value` in printed text that follows `?`, `&` or `#` and whose name matches a listed one, ignoring case, prints as `name=<redacted>`. This is a convenience, not a security feature: `eval` still reads the page's URL. The list comes from, in order, with later sources replacing earlier ones:
 

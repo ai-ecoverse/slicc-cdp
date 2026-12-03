@@ -56,8 +56,6 @@ function targetOf(stdout) {
   return match[1];
 }
 
-const removedOption = ['--', 'full-urls'].join('');
-
 async function curlRedaction(runner, site) {
   const cwd = await runner.fresh();
   const opened = await runner.playwright(['open', `${site.origin}/page`], cwd);
@@ -75,9 +73,9 @@ async function curlRedaction(runner, site) {
   );
   assert.ok(combined.includes('127.0.0.1'), `host should still appear:\n${combined}`);
 
-  const full = await runner.curl(['--tab', tab, removedOption, url], cwd);
+  const full = await runner.curl(['--tab', tab, '--full-urls', url], cwd);
   assert.equal(full.code, 2);
-  assert.ok(full.stderr.startsWith(`curlwright: unknown option ${removedOption}\n`), full.stderr);
+  assert.match(full.stderr, /^curlwright: unknown option --full-urls\n/);
 
   await runner.playwright(['tab-close', '--tab', tab], cwd);
 }
@@ -97,9 +95,9 @@ async function evalRedaction(runner, site) {
   assert.ok(!combined.includes('PW_EVAL_SECRET'), `password leaked in eval:\n${combined}`);
   assert.ok(combined.includes('127.0.0.1'), `host should still appear:\n${combined}`);
 
-  const full = await runner.playwright([removedOption, 'eval', expr], cwd);
+  const full = await runner.playwright(['--full-urls', 'eval', expr], cwd);
   assert.equal(full.code, 1);
-  assert.ok(full.stderr.startsWith(`Unknown option: ${removedOption}\n`), full.stderr);
+  assert.match(full.stderr, /^Unknown option: --full-urls\n/);
 
   await runner.playwright(['tab-close', '--tab', tab], cwd);
 }

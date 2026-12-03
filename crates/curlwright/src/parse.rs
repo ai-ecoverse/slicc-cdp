@@ -535,11 +535,10 @@ mod tests {
 
     #[test]
     fn full_urls_is_gone() {
-        let removed = concat!("--", "full-urls");
-        let stop = err(&[removed, "https://a.example/"]);
+        let stop = err(&["--full-urls", "https://a.example/"]);
         assert_eq!(stop.code, 2);
-        assert!(stop.message.starts_with(&format!("curlwright: unknown option {removed}")), "{}", stop.message);
-        assert!(!LONG_OPTIONS.contains(&removed));
+        assert!(stop.message.starts_with("curlwright: unknown option --full-urls"), "{}", stop.message);
+        assert!(!LONG_OPTIONS.contains(&"--full-urls"));
     }
 
     #[test]

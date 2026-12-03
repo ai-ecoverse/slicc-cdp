@@ -168,12 +168,11 @@ mod tests {
 
     #[test]
     fn full_urls_is_an_unknown_option_and_config_is_a_global_one() {
-        let removed = concat!("--", "full-urls");
-        for argv in [vec![removed, "tab-list"], vec!["tab-list", removed]] {
+        for argv in [vec!["--full-urls", "tab-list"], vec!["tab-list", "--full-urls"]] {
             let argv: Vec<String> = argv.into_iter().map(str::to_string).collect();
             let output = execute(&argv, None);
             assert_eq!(output.code, 1, "{argv:?}");
-            assert!(output.stderr.starts_with(&format!("Unknown option: {removed}\n")), "{}", output.stderr);
+            assert!(output.stderr.starts_with("Unknown option: --full-urls\n"), "{}", output.stderr);
         }
         for argv in [vec!["--config", "a.json", "tab-list"], vec!["tab-list", "--config=a.json"], vec!["open", "--config", "a.json"]] {
             let argv: Vec<String> = argv.into_iter().map(str::to_string).collect();
@@ -189,7 +188,7 @@ mod tests {
         let help = execute(&["--config".into(), "/nonexistent/slicc-config.json".into(), "--help".into()], None);
         assert_eq!(help.code, 0, "{}", help.stderr);
         assert!(help.stdout.contains("--config <path>"));
-        assert!(!help.stdout.contains(removed));
+        assert!(!help.stdout.contains("--full-urls"));
     }
 
     #[test]
