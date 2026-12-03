@@ -663,6 +663,11 @@ enum LoadedScope {
     StackTrace,
     CallFrames,
     CallFrame,
+    ConsoleProfileFinished,
+    Profile,
+    ProfileNodes,
+    ProfileNode,
+    ProfileFrame,
     StyleSheetAdded,
     StyleSheetHeader,
     SecurityDetails,
@@ -684,6 +689,7 @@ pub(crate) fn attributed_event_urls_protected(guard: &Protected, method: &str, p
     let scope = match method {
         "Debugger.scriptParsed" | "Debugger.scriptFailedToParse" => LoadedScope::ScriptParsed,
         "Debugger.paused" => LoadedScope::Paused,
+        "Profiler.consoleProfileFinished" => LoadedScope::ConsoleProfileFinished,
         "CSS.styleSheetAdded" => LoadedScope::StyleSheetAdded,
         _ => LoadedScope::Any,
     };
@@ -696,6 +702,7 @@ fn loaded_urls_in(guard: &Protected, value: &Value, scope: LoadedScope, label: D
             let next = match scope {
                 LoadedScope::Timestamps => LoadedScope::Timestamp,
                 LoadedScope::CallFrames => LoadedScope::CallFrame,
+                LoadedScope::ProfileNodes => LoadedScope::ProfileNode,
                 _ => LoadedScope::Any,
             };
             items.iter().any(|item| loaded_urls_in(guard, item, next, label))
@@ -706,10 +713,12 @@ fn loaded_urls_in(guard: &Protected, value: &Value, scope: LoadedScope, label: D
             }
             if let ("url", Some(label)) = (key.as_str(), label) {
                 if matches!(scope, LoadedScope::ScriptParsed) && items.contains_key("embedderName") { return !item.is_string() }
-                if matches!(scope, LoadedScope::CallFrame) {
-                    let id = value.get("scriptId").or_else(|| value.pointer("/location/scriptId")).and_then(Value::as_str);
-                    if id.zip(item.as_str()).is_some_and(|(id, url)| label(id, url)) { return false }
-                }
+                let id = match scope {
+                    LoadedScope::CallFrame => value.get("scriptId").or_else(|| value.pointer("/location/scriptId")),
+                    LoadedScope::ProfileFrame => value.get("scriptId"),
+                    _ => None,
+                };
+                if id.and_then(Value::as_str).zip(item.as_str()).is_some_and(|(id, url)| label(id, url)) { return false }
             }
             if matches!(scope, LoadedScope::StyleSheetHeader) {
                 if label.is_some() {
@@ -732,6 +741,9 @@ fn loaded_urls_in(guard: &Protected, value: &Value, scope: LoadedScope, label: D
             let next = match (scope, key.as_str()) {
                 (LoadedScope::ScriptParsed, "stackTrace") | (LoadedScope::Paused, "asyncStackTrace") | (LoadedScope::StackTrace, "parent") => LoadedScope::StackTrace,
                 (LoadedScope::Paused | LoadedScope::StackTrace, "callFrames") => LoadedScope::CallFrames,
+                (LoadedScope::ConsoleProfileFinished, "profile") => LoadedScope::Profile,
+                (LoadedScope::Profile, "nodes") => LoadedScope::ProfileNodes,
+                (LoadedScope::ProfileNode, "callFrame") => LoadedScope::ProfileFrame,
                 (LoadedScope::StyleSheetAdded, "header") => LoadedScope::StyleSheetHeader,
                 (_, "securityDetails") => LoadedScope::SecurityDetails,
                 (LoadedScope::SecurityDetails, "signedCertificateTimestampList") => LoadedScope::Timestamps,

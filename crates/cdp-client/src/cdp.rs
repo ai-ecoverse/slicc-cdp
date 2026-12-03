@@ -5588,7 +5588,7 @@ impl Cdp {
             }
         }
         shield::attributed_event_urls_protected(&self.guard, method, params, Some(&|id, url| {
-            value["sessionId"].as_str().is_some_and(|s| self.script_display_label(s, id, url))
+            value["sessionId"].as_str().is_some_and(|s| self.script_display_label(s, id, url, method == "Profiler.consoleProfileFinished"))
         }))
     }
 

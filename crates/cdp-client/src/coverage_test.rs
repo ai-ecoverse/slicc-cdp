@@ -13,7 +13,7 @@ fn coverage_profiles(s: &str) -> [Value; 2] {
 }
 
 fn coverage_cpu_profile() -> Value {
-    let node = |id, script, name| json!({"id":id,"callFrame":{"scriptId":script,"functionName":name,"url":COVERAGE_URL,"lineNumber":0,"columnNumber":0}});
+    let node = |id, script, name| json!({"id":id,"callFrame":{"scriptId":script,"functionName":name,"url":COVERAGE_URL,"lineNumber":0,"columnNumber":0},"positionTicks":[{"line":17,"ticks":3}],"deoptReason":"dependency changed"});
     let mut root = node(1, "replay", "ordinaryFn");
     root["children"] = json!([2,3]);
     json!({"nodes":[root,node(2,"current","protectedFn"),node(3,"absent","unseenFn")],"startTime":0,"endTime":3,"samples":[1,2,3],"timeDeltas":[1,1,1]})
@@ -21,6 +21,7 @@ fn coverage_cpu_profile() -> Value {
 
 struct CoverageWire {
     peer: Box<dyn Transport>,
+    profile: Value,
     before_reply: fn(&Value) -> Option<Value>,
     inbox: VecDeque<String>,
 }
@@ -51,7 +52,7 @@ impl Transport for CoverageWire {
                 let rows = ids.into_iter().map(|id| (id, COVERAGE_URL)).chain([("current", POPUP_SEVEN)]);
                 json!({"timestamp":123,"result":rows.map(|(id,url)| json!({"scriptId":id,"url":url,"functions":[{"functionName":id,"ranges":[{"startOffset":0,"endOffset":8,"count":2}],"isBlockCoverage":true}]})).collect::<Vec<_>>()})
             }
-            "Profiler.stop" => json!({"profile":coverage_cpu_profile()}),
+            "Profiler.stop" => json!({"profile":self.profile}),
             "CSS.stopRuleUsageTracking" => {
                 self.inbox.push_back(coverage_sheet(s, "unseen", "T").to_string());
                 json!({"ruleUsage":ids.map(|id| json!({"styleSheetId":id,"startOffset":0,"endOffset":8,"used":true}))})
@@ -77,9 +78,13 @@ fn coverage_seed() -> (Cdp, Rc<RefCell<PopupState>>, String) {
 }
 
 fn coverage_seed_with(before_reply: fn(&Value) -> Option<Value>) -> (Cdp, Rc<RefCell<PopupState>>, String) {
+    coverage_seed_with_profile(before_reply, coverage_cpu_profile())
+}
+
+fn coverage_seed_with_profile(before_reply: fn(&Value) -> Option<Value>, profile: Value) -> (Cdp, Rc<RefCell<PopupState>>, String) {
     let (mut cdp, state, s, _) = subscription_seed();
     let peer = std::mem::replace(&mut cdp.ws, Box::new(Pending { inbox: VecDeque::new(), answer: |_| vec![] }));
-    cdp.ws = Box::new(CoverageWire { peer, before_reply, inbox: VecDeque::new() });
+    cdp.ws = Box::new(CoverageWire { peer, profile, before_reply, inbox: VecDeque::new() });
     (cdp, state, s)
 }
 
@@ -276,13 +281,80 @@ fn cpu_profiles_keep_the_graph_but_not_unplaced_function_names() {
         assert_eq!(profile["nodes"][0]["callFrame"]["functionName"], "ordinaryFn");
         assert_eq!(profile["nodes"][0]["children"], json!([2,3]));
         assert_eq!(profile["samples"], json!([1,2,3]));
-        for name in ["protectedFn", "unseenFn"] { assert!(!profile.to_string().contains(name), "{profile}"); }
+        assert_eq!(profile["nodes"][0]["positionTicks"], json!([{"line":17,"ticks":3}]));
+        assert_eq!(profile["nodes"][0]["deoptReason"], "dependency changed");
+        for node in &profile["nodes"].as_array().unwrap()[1..] {
+            assert_eq!(node["callFrame"], json!({"functionName":"","scriptId":"0","url":"","lineNumber":-1,"columnNumber":-1}));
+            assert!(node.get("positionTicks").is_none() && node.get("deoptReason").is_none(), "{node}");
+        }
     };
     check(&reply["profile"]);
     let finish = cdp.events[mark..].iter().find(|e| e["method"] == "Profiler.consoleProfileFinished").unwrap();
     check(&finish["params"]["profile"]);
     cdp.call("Debugger.disable", json!({}), Some(&s)).unwrap();
     check(&cdp.call("Profiler.stop", json!({}), Some(&s)).unwrap()["profile"]);
+}
+
+fn console_cpu_profile(cdp: &mut Cdp, s: &str, profile: &Value) -> Option<Value> {
+    let mut event = coverage_profiles(s)[1].clone();
+    event["params"]["profile"] = profile.clone();
+    let mark = cdp.events.len();
+    cdp.absorb(event);
+    cdp.events[mark..].iter().find(|e| e["method"] == "Profiler.consoleProfileFinished").map(|e| e["params"]["profile"].clone())
+}
+
+#[test]
+fn cpu_profiles_preserve_only_scriptless_v8_pseudo_names() {
+    let rows = [
+        ("(root)", "0", "", "(root)"), ("(program)", "0", "", "(program)"),
+        ("(idle)", "0", "", "(idle)"), ("(garbage collector)", "0", "", "(garbage collector)"),
+        ("(unknown)", "0", "", ""), ("(root)", "missing", "", ""), ("(idle)", "0", COVERAGE_URL, ""),
+    ];
+    let nodes: Vec<_> = rows.iter().enumerate().map(|(i, (name, script, url, _))| json!({"id":i+1,
+        "callFrame":{"functionName":name,"scriptId":script,"url":url,"lineNumber":-1,"columnNumber":-1}})).collect();
+    let profile = json!({"nodes":nodes});
+    let (mut cdp, _, s) = coverage_seed_with_profile(|_| None, profile.clone());
+    let reply = cdp.call("Profiler.stop", json!({}), Some(&s)).unwrap();
+    for projected in [&reply["profile"], &console_cpu_profile(&mut cdp, &s, &profile).unwrap()] {
+        for (i, (_, _, _, expected)) in rows.iter().enumerate() {
+            assert_eq!(projected["nodes"][i]["callFrame"]["functionName"], *expected);
+        }
+    }
+}
+
+#[test]
+fn cpu_profiles_exempt_only_a_kept_published_display_label() {
+    let mut profile = coverage_cpu_profile();
+    profile["nodes"][0]["callFrame"]["scriptId"] = json!("labelled");
+    profile["nodes"][0]["callFrame"]["url"] = json!(POPUP_SEVEN);
+    let (mut cdp, _, s) = coverage_seed_with_profile(|_| None, profile.clone());
+    let mut script = subscription_script(&s, "labelled", POPUP_SEVEN);
+    script["params"]["hasSourceURL"] = json!(true);
+    script["params"]["embedderName"] = json!(COVERAGE_URL);
+    cdp.absorb(script.clone());
+    assert!(console_cpu_profile(&mut cdp, &s, &profile).is_none());
+    let reply = cdp.call("Profiler.stop", json!({}), Some(&s)).unwrap();
+    assert_eq!(reply["profile"]["nodes"][0]["callFrame"]["functionName"], "");
+    let (mut cdp, _, s) = coverage_seed_with_profile(|_| None, profile.clone());
+    cdp.call("Debugger.enable", json!({}), Some(&s)).unwrap();
+    script["sessionId"] = json!(s);
+    cdp.absorb(script);
+    let label = cdp.events.iter().find(|e| e["method"] == "Debugger.scriptParsed" && e["params"]["scriptId"] == "labelled").expect("published parse")["params"]["url"].clone();
+    let reply = cdp.call("Profiler.stop", json!({}), Some(&s)).unwrap();
+    for projected in [&reply["profile"], &console_cpu_profile(&mut cdp, &s, &profile).expect("published label")] {
+        assert_eq!(projected["nodes"][0]["callFrame"]["functionName"], "ordinaryFn");
+        assert_eq!(projected["nodes"][0]["callFrame"]["url"], label);
+    }
+    let mut other = profile.clone();
+    other["nodes"][0]["extra"] = profile["nodes"][0]["callFrame"].clone();
+    assert!(console_cpu_profile(&mut cdp, &s, &other).is_none());
+    other = profile.clone();
+    other["nodes"][0]["callFrame"]["url"] = label;
+    assert!(console_cpu_profile(&mut cdp, &s, &other).is_none());
+    cdp.absorb(json!({"method":"Runtime.executionContextsCleared","sessionId":s,"params":{}}));
+    assert!(console_cpu_profile(&mut cdp, &s, &profile).is_none());
+    let reply = cdp.call("Profiler.stop", json!({}), Some(&s)).unwrap();
+    assert_eq!(reply["profile"]["nodes"][0]["callFrame"]["functionName"], "");
 }
 
 #[test]

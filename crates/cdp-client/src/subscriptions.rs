@@ -252,7 +252,7 @@ impl Cdp {
 
     fn subscription_payload(&self, session: &str, event: &mut Value, unique: Option<&str>, state: &DocumentState, through: u64) -> bool {
         if event["method"] == "Profiler.consoleProfileFinished" {
-            return event.pointer_mut("/params/profile").is_some_and(|p| self.project_cpu_profile(session, state, through, p).is_ok());
+            return event.pointer_mut("/params/profile").is_some_and(|p| self.project_cpu_profile(session, state, through, p, true).is_ok());
         }
         let p = &event["params"];
         if event["method"] == "CSS.styleSheetAdded" {

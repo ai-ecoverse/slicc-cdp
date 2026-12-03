@@ -170,8 +170,9 @@ impl Cdp {
             .is_ok_and(|url| !self.resource_protected(session, url.as_str()))
     }
 
-    pub(super) fn script_display_label(&self, s: &str, id: &str, url: &str) -> bool {
+    pub(super) fn script_display_label(&self, s: &str, id: &str, url: &str, require_published: bool) -> bool {
         let owner = self.coverage_sources.get(s).and_then(|sources| sources.ids.get(&(Kind::Script, id.into())))
+            .filter(|record| !require_published || !record.ambiguous && record.published.is_some())
             .and_then(|record| record.owner.as_ref());
         owner.is_some_and(|o| o.display_url != o.resource_url && (url == o.display_url || url == shield::redact_text(&self.guard, &o.display_url).0))
     }
@@ -264,14 +265,22 @@ impl Cdp {
             .ok_or_else(|| self.refusal())
     }
 
-    pub(super) fn project_cpu_profile(&self, s: &str, state: &DocumentState, through: u64, profile: &mut Value) -> Result<(), String> {
+    pub(super) fn project_cpu_profile(&self, s: &str, state: &DocumentState, through: u64, profile: &mut Value, console_event: bool) -> Result<(), String> {
         let nodes = profile.get_mut("nodes").and_then(Value::as_array_mut).ok_or_else(|| self.refusal())?;
         for node in nodes {
+            let node = node.as_object_mut().ok_or_else(|| self.refusal())?;
             let frame = node.get_mut("callFrame").filter(|f| f.is_object()).ok_or_else(|| self.refusal())?;
-            let owner = frame["scriptId"].as_str().and_then(|id| self.published_owner(s, &(Kind::Script, id.into()), state, through));
-            if !owner.is_some_and(|o| frame["url"].as_str() == Some(&o.display_url)) {
-                *frame = json!({"functionName":"","scriptId":"0","url":"","lineNumber":-1,"columnNumber":-1});
-            }
+            let owner = frame["scriptId"].as_str().filter(|id| *id != "0")
+                .and_then(|id| self.published_owner(s, &(Kind::Script, id.into()), state, through));
+            if owner.is_some_and(|o| frame["url"].as_str() == Some(&o.display_url)) { continue }
+            if console_event && shield::loaded_urls_protected(&self.guard, frame) { return Err(self.refusal()) }
+            let name = match frame["functionName"].as_str() {
+                Some(name @ ("(root)" | "(program)" | "(idle)" | "(garbage collector)")) if frame["scriptId"] == "0" && frame["url"] == "" => name,
+                _ => "",
+            };
+            *frame = json!({"functionName":name,"scriptId":"0","url":"","lineNumber":-1,"columnNumber":-1});
+            node.remove("positionTicks");
+            node.remove("deoptReason");
         }
         Ok(())
     }
@@ -287,7 +296,7 @@ impl Cdp {
     ) -> Result<(), String> {
         if method == "Profiler.stop" {
             let profile = result.get_mut("profile").ok_or_else(|| self.refusal())?;
-            return self.project_cpu_profile(s, self.coverage_state(s, checks)?, through, profile);
+            return self.project_cpu_profile(s, self.coverage_state(s, checks)?, through, profile, false);
         }
         self.coverage_admit(method, params, s, checks, through)?;
         let (kind, field, id) = match method {

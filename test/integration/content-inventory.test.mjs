@@ -220,6 +220,7 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Profiler.consoleProfileStarted',
         'Profiler.preciseCoverageDeltaUpdate',
         'Page.frameNavigated',
+        'Runtime.executionContextsCleared',
       ],
     },
     'subscriptions_test.rs': {
