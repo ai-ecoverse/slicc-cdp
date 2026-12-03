@@ -147,6 +147,8 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     'Target.closeTarget',
   ])
     assert.ok(literals(control).includes(method), method);
+  assert.ok(literals(refused).includes('Runtime.addBinding'));
+  assert.ok(literals(content).includes('Runtime.removeBinding'));
   assert.ok(literals(content).includes('Network.getResponseBody'));
   for (const event of [
     'Page.loadEventFired',
@@ -221,21 +223,28 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     },
     'subscriptions_test.rs': {
       sent: [
+        'Browser.getVersion',
         'Debugger.enable',
         'Debugger.disable',
         'Debugger.resume',
         'Debugger.getScriptSource',
         'Runtime.addBinding',
         'Runtime.removeBinding',
+        'Page.navigate',
         'Page.createIsolatedWorld',
         'Profiler.startPreciseCoverage',
+        'Profiler.takePreciseCoverage',
+        'CSS.startRuleUsageTracking',
+        'CSS.stopRuleUsageTracking',
         'Debugger.setSkipAllPauses',
         'Page.addScriptToEvaluateOnNewDocument',
       ],
       events: [
         'Runtime.bindingCalled',
         'Runtime.executionContextCreated',
+        'Runtime.executionContextDestroyed',
         'Runtime.executionContextsCleared',
+        'Network.requestWillBeSent',
         'Debugger.scriptParsed',
         'Debugger.paused',
         'Debugger.resumed',
@@ -247,6 +256,10 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Page.frameStartedNavigating',
         'Target.attachedToTarget',
       ],
+    },
+    'worlds_test.rs': {
+      sent: ['Runtime.addBinding'],
+      events: ['Runtime.executionContextCreated', 'Runtime.executionContextDestroyed'],
     },
     'batch_test.rs': { sent: ['DOM.describeNode'], events: ['Page.frameNavigated'] },
     'fetch.rs': {
@@ -354,7 +367,9 @@ test('every Rust CLI and client method has an explicit content policy', async ()
       events: [
         'Page.frameNavigated',
         'Runtime.executionContextsCleared',
+        'Runtime.executionContextCreated',
         'Network.requestWillBeSent',
+        'Network.loadingFailed',
         'Network.webSocketFrameReceived',
         'Page.frameStartedNavigating',
         'Page.navigatedWithinDocument',

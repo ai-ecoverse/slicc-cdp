@@ -103,8 +103,11 @@ fn coverage_observation_without_a_client_debugger_neither_probes_nor_publishes_p
             if method == "Debugger.disable" {
                 cdp.call("Debugger.enable", json!({}), Some(&s)).unwrap();
             }
-            let params = if method == "Runtime.addBinding" { json!({"name":"subscriber"}) } else { json!({}) };
-            cdp.call(method, params, Some(&s)).unwrap();
+            if method == "Runtime.addBinding" {
+                assert_binding_never_sent(&mut cdp, &s, &sent, json!({"name":"subscriber"}));
+            } else {
+                cdp.call(method, json!({}), Some(&s)).unwrap();
+            }
         }
         sent.borrow_mut().clear();
         let mark = cdp.events.len();
@@ -115,6 +118,7 @@ fn coverage_observation_without_a_client_debugger_neither_probes_nor_publishes_p
         }
         assert_eq!(cdp.events.len(), mark, "after {setup:?}");
         assert!(sent.borrow().is_empty(), "after {setup:?}: {:?}", sent.borrow());
+        assert!(!cdp.subscriptions.contains_key(&s), "after {setup:?}");
     }
 }
 

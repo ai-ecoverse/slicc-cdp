@@ -14,13 +14,15 @@ async function navigate(raw, session, url) {
   await loaded;
 }
 
+const untouched = { injected: false, binding: 'undefined', decoded: 'a' };
+
 async function read(raw, session, contextId) {
   return (
     await raw.send(
       'Runtime.evaluate',
       {
         expression:
-          '({injected:globalThis.__persistent_probe === true,binding:typeof globalThis.persistentProbeBinding})',
+          "({injected:globalThis.__persistent_probe === true,binding:typeof globalThis.persistentProbeBinding,decoded:atob('YQ==') ?? null})",
         returnByValue: true,
         ...(contextId ? { contextId } : {}),
       },
@@ -77,36 +79,47 @@ test('persistent page capabilities are denied before later documents', {
               event.params.context.auxData?.isDefault
           )?.params.context;
           assert.ok(context, 'a verified ordinary main-world context was observed');
-          await assert.rejects(
-            client.send(
-              'Runtime.addBinding',
-              {
-                name: 'persistentProbeBinding',
-                executionContextId: context.id,
-                executionContextName: 'ambiguous',
-              },
-              held
-            ),
-            /slicc: refused:/
+          assert.deepEqual(await read(raw, sessionId), untouched);
+          const worldName = 'persistent-probe';
+          await client.send(
+            'Page.createIsolatedWorld',
+            { frameId: context.auxData.frameId, worldName },
+            held
           );
-          if (variant === 'navigation') {
-            await navigate(raw, sessionId, `${sites.vault}/doc`);
-          } else if (variant === 'history') {
-            const history = await raw.send('Page.getNavigationHistory', {}, sessionId);
-            const protectedEntry = history.entries.find(
-              (entry) => entry.url === `${sites.seven}/doc`
-            );
-            assert.ok(protectedEntry);
-            const navigated = raw.waitEvent(
-              (event) => event.method === 'Page.frameNavigated' && event.sessionId === sessionId,
+          for (const scope of [
+            {},
+            { executionContextName: worldName },
+            { executionContextId: context.id },
+          ]) {
+            for (const name of ['persistentProbeBinding', 'atob']) {
+              await assert.rejects(
+                client.send('Runtime.addBinding', { name, ...scope }, held),
+                /slicc: refused:/
+              );
+            }
+          }
+          assert.deepEqual(await read(raw, sessionId), untouched);
+          if (variant !== 'child') {
+            const url = `${variant === 'history' ? sites.seven : sites.vault}/doc`;
+            let method = 'Runtime.evaluate';
+            let params = { expression: `location.assign(${JSON.stringify(url)})` };
+            if (variant === 'history') {
+              const history = await raw.send('Page.getNavigationHistory', {}, sessionId);
+              const entry = history.entries.find((item) => item.url === url);
+              assert.ok(entry);
+              method = 'Page.navigateToHistoryEntry';
+              params = { entryId: entry.id };
+            }
+            const committed = raw.waitEvent(
+              (event) =>
+                event.method === 'Page.frameNavigated' &&
+                event.sessionId === sessionId &&
+                !event.params.frame.parentId &&
+                (event.params.frame.url === url ||
+                  (variant === 'navigation' && event.params.frame.unreachableUrl === url)),
               15000
             );
-            await raw.send(
-              'Page.navigateToHistoryEntry',
-              { entryId: protectedEntry.id },
-              sessionId
-            );
-            await navigated;
+            await Promise.all([committed, raw.send(method, params, sessionId)]);
           } else {
             const parent = await raw.send('Page.getFrameTree', {}, sessionId);
             const from = raw.events.length;
@@ -139,7 +152,7 @@ test('persistent page capabilities are denied before later documents', {
                 targetId: oopif.targetId,
                 flatten: true,
               });
-              assert.deepEqual(await read(raw, child), { injected: false, binding: 'undefined' });
+              assert.deepEqual(await read(raw, child), untouched);
             } else {
               await raw.send('Runtime.enable', {}, sessionId);
               const childContext = raw.events.findLast(
@@ -150,13 +163,10 @@ test('persistent page capabilities are denied before later documents', {
                   event.params.context.auxData.frameId === childFrameId
               )?.params.context;
               assert.ok(childContext);
-              assert.deepEqual(await read(raw, sessionId, childContext.id), {
-                injected: false,
-                binding: 'undefined',
-              });
+              assert.deepEqual(await read(raw, sessionId, childContext.id), untouched);
             }
           }
-          assert.deepEqual(await read(raw, sessionId), { injected: false, binding: 'undefined' });
+          assert.deepEqual(await read(raw, sessionId), untouched);
           assert.ok(fixture.log().every((entry) => !entry.headers['x-persistent-probe']));
         } finally {
           await client.close();

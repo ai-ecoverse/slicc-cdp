@@ -1,16 +1,17 @@
 use super::*;
 
-#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) enum World {
-    All,
-    Named(String),
-    Unique(String),
+#[derive(PartialEq)]
+pub(super) enum Reply {
+    Success,
+    Failure,
+    Timeout,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Resume {
     Available,
     Sent,
+    Unknown,
     Acknowledged,
 }
 
@@ -23,7 +24,6 @@ struct ShownPause {
 pub(super) struct Subscriptions {
     pub(super) debugger: bool,
     pub(super) enabling: bool,
-    bindings: BTreeMap<String, BTreeSet<World>>,
     scripts: BTreeMap<String, String>,
     paused: Option<ShownPause>,
 }
@@ -38,12 +38,12 @@ pub(super) fn command(method: &str) -> bool {
     coverage::command(method)
         || matches!(
             method,
-            "Debugger.enable" | "Debugger.disable" | "Debugger.resume" | "Runtime.addBinding" | "Runtime.removeBinding"
+            "Debugger.enable" | "Debugger.disable" | "Debugger.resume" | "Runtime.removeBinding"
         )
 }
 
 pub(super) fn event(method: &str) -> bool {
-    method.starts_with("Debugger.") || matches!(method, "Runtime.bindingCalled" | "CSS.styleSheetAdded")
+    method.starts_with("Debugger.") || method == "CSS.styleSheetAdded"
 }
 
 impl Cdp {
@@ -84,8 +84,6 @@ impl Cdp {
         let sub = self.subscriptions.get(s);
         let subscribed = match event["method"].as_str()? {
             "CSS.styleSheetAdded" => true,
-            "Runtime.bindingCalled" => event["params"]["name"].as_str()
-                .is_some_and(|name| sub.is_some_and(|sub| sub.bindings.contains_key(name))),
             "Debugger.scriptParsed" | "Debugger.scriptFailedToParse" | "Debugger.paused" | "Debugger.resumed" => {
                 sub.is_some_and(|sub| sub.debugger)
             }
@@ -138,28 +136,9 @@ impl Cdp {
                         pause.resume == Resume::Available && pause.document == self.event_document(session)
                     })
             }
-            "Runtime.addBinding" => {
-                valid_name
-                    && (fields.len() == 1
-                        || fields.len() == 2
-                            && (params["executionContextName"].as_str().is_some_and(|name| !name.is_empty())
-                                || params["executionContextId"].is_i64()))
-            }
             "Runtime.removeBinding" => valid_name && fields.len() == 1,
             _ => false,
         };
-        if method == "Runtime.addBinding"
-            && self.context_proofs.iter().any(|((peer, _), p)| {
-                peer == session
-                    && !p.origin.is_empty()
-                    && self.guard.url(&p.origin)
-                    && ((fields.len() == 1)
-                        || params["executionContextName"].as_str() == Some(p.name.as_str())
-                        || params["executionContextId"].as_i64() == Some(p.id))
-            })
-        {
-            return Err(crate::worlds::REFUSAL.into());
-        }
         let locked_disable = method == "Debugger.disable" && self.subscription_client(session)
             && self.locked_setup(method, Some(session));
         if !valid
@@ -177,30 +156,15 @@ impl Cdp {
         params: &Value,
         session: &str,
         checks: &[(String, DocumentState)],
-    ) -> Result<Option<World>, String> {
+    ) -> Result<bool, String> {
         self.admit_subscription(method, params, session)?;
         if let Some(reason) = self.worlds.reason(session, method, params) {
             return Err(reason.into());
         }
         if coverage::command(method) {
             self.coverage_admit(method, params, session, checks, self.coverage_sequence(session))?;
-            return Ok(None);
+            return Ok(false);
         }
-        let world = if method == "Runtime.addBinding" && params.get("executionContextId").is_some() {
-            let unique = self.subscription_context(session, params).ok_or_else(|| self.refusal())?;
-            let target = self.session_target(session).ok_or_else(|| self.refusal())?;
-            if !checks
-                .iter()
-                .any(|(page, state)| page == &target && self.subscription_world(session, &unique, state).is_some())
-            {
-                return Err(self.refusal());
-            }
-            World::Unique(unique)
-        } else if let Some(name) = params["executionContextName"].as_str() {
-            World::Named(name.into())
-        } else {
-            World::All
-        };
         let added = match method {
             "Debugger.enable" => {
                 let sub = self.subscriptions.entry(session.into()).or_default();
@@ -211,22 +175,17 @@ impl Cdp {
                 self.subscriptions.get_mut(session).unwrap().paused.as_mut().unwrap().resume = Resume::Sent;
                 false
             }
-            "Runtime.addBinding" => {
-                let sub = self.subscriptions.entry(session.into()).or_default();
-                sub.bindings.entry(params["name"].as_str().unwrap().into()).or_default().insert(world.clone())
-            }
             _ => false,
         };
-        Ok(added.then_some(world))
+        Ok(added)
     }
 
     pub(super) fn finish_subscription(
         &mut self,
         method: &str,
-        params: &Value,
         session: &str,
-        added: Option<World>,
-        ok: bool,
+        added: bool,
+        reply: Reply,
     ) {
         let Some(sub) = self.subscriptions.get_mut(session) else { return };
         if method == "Debugger.enable" {
@@ -234,28 +193,19 @@ impl Cdp {
         }
         if method == "Debugger.resume" {
             if let Some(pause) = sub.paused.as_mut().filter(|pause| pause.resume == Resume::Sent) {
-                pause.resume = if ok { Resume::Acknowledged } else { Resume::Available };
+                pause.resume = match reply {
+                    Reply::Success => Resume::Acknowledged,
+                    Reply::Failure => Resume::Available,
+                    Reply::Timeout => Resume::Unknown,
+                };
             }
             self.release_stale_subscription_pauses();
             return;
         }
-        if method == "Debugger.disable" && ok || method == "Debugger.enable" && !ok && added.is_some() {
-            sub.debugger = false;
-            sub.scripts.clear();
-            sub.paused = None;
+        let ok = reply == Reply::Success;
+        if method == "Debugger.disable" && ok || method == "Debugger.enable" && !ok && added {
+            self.subscriptions.remove(session);
         }
-        if let Some(name) = params["name"].as_str() {
-            if method == "Runtime.removeBinding" && ok {
-                sub.bindings.remove(name);
-            }
-            if method == "Runtime.addBinding" && !ok {
-                if let (Some(scopes), Some(world)) = (sub.bindings.get_mut(name), added) {
-                    scopes.remove(&world);
-                    if scopes.is_empty() { sub.bindings.remove(name); }
-                }
-            }
-        }
-        if !sub.debugger && sub.bindings.is_empty() { self.subscriptions.remove(session); }
     }
 
     pub(super) fn release_stale_subscription_pauses(&mut self) {
@@ -265,7 +215,7 @@ impl Cdp {
             .filter_map(|(s, sub)| {
                 let pause = sub.paused.as_ref()?;
                 (pause.resume != Resume::Sent && (!self.subscription_page(s) || pause.document != self.event_document(s)))
-                    .then(|| (s.clone(), pause.resume == Resume::Available))
+                    .then(|| (s.clone(), matches!(pause.resume, Resume::Available | Resume::Unknown)))
             })
             .collect();
         for (session, needs_resume) in stale {
@@ -312,15 +262,6 @@ impl Cdp {
         let script =
             |id: &str| sub.scripts.get(id).is_some_and(|u| self.subscription_world(session, u, state).is_some());
         match event["method"].as_str() {
-            Some("Runtime.bindingCalled") => context.is_some_and(|proof| {
-                p["name"].as_str().and_then(|n| sub.bindings.get(n)).is_some_and(|scopes| {
-                    scopes.iter().any(|scope| match scope {
-                        World::All => true,
-                        World::Named(name) => name == &proof.name,
-                        World::Unique(id) => Some(id.as_str()) == unique,
-                    })
-                })
-            }),
             Some("Debugger.scriptParsed" | "Debugger.scriptFailedToParse") => {
                 sub.debugger
                     && p["scriptId"].as_str().is_some_and(|s| !s.is_empty())

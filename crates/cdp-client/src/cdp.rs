@@ -264,7 +264,7 @@ pub struct Cdp {
     guards: BTreeMap<String, String>,
     page_scope_sessions: BTreeMap<String, String>,
     checking_page_events: bool,
-    settling_attach: std::cell::Cell<bool>,
+    settling_attach: std::rc::Rc<std::cell::Cell<bool>>,
     settling_retired: BTreeSet<String>,
     pending_events: VecDeque<PendingEvent>,
     announcing_creation: Option<u64>,
@@ -376,13 +376,11 @@ impl Drop for Cdp {
     }
 }
 
-struct SettlingAttachClear(*const std::cell::Cell<bool>);
+struct SettlingAttachClear(std::rc::Rc<std::cell::Cell<bool>>);
 
 impl Drop for SettlingAttachClear {
     fn drop(&mut self) {
-        unsafe {
-            (*self.0).set(false);
-        }
+        self.0.set(false);
     }
 }
 
@@ -520,7 +518,7 @@ impl Cdp {
             guards: BTreeMap::new(),
             page_scope_sessions: BTreeMap::new(),
             checking_page_events: false,
-            settling_attach: std::cell::Cell::new(false),
+            settling_attach: std::rc::Rc::new(std::cell::Cell::new(false)),
             settling_retired: BTreeSet::new(),
             pending_events: VecDeque::new(),
             announcing_creation: None,
@@ -908,7 +906,7 @@ impl Cdp {
         let mark = self.events.len();
         self.settling_retired.clear();
         self.settling_attach.set(true);
-        let _clear = SettlingAttachClear(std::ptr::from_ref(&self.settling_attach));
+        let _clear = SettlingAttachClear(std::rc::Rc::clone(&self.settling_attach));
         let result = attach(self);
         self.settle_attach_events(mark, target, &result);
         result
@@ -1458,12 +1456,17 @@ impl Cdp {
         #[cfg(test)]
         self.runtime_stage(method, "forward");
         let subscription = !holder_debugger && subscriptions::command(method);
-        let added = if subscription { self.start_subscription(method, &params, session_id.unwrap_or(""), &checks)? } else { None };
+        let added = subscription && self.start_subscription(method, &params, session_id.unwrap_or(""), &checks)?;
         let coverage = coverage::command(method).then(|| self.coverage_sequence(session_id.unwrap_or("")));
         let answer = if method.ends_with(".enable") && forwarded == method {
             self.exchange_reply_code(method, sent, session_id, timeout, false, missing_method)
         } else { self.raw_call_execution(&forwarded, sent, compile_session.as_deref().or(session_id), timeout, executed) };
-        let acknowledged = answer.is_ok();
+        use subscriptions::Reply;
+        let reply = match &answer {
+            Ok(_) => Reply::Success,
+            Err(message) if message == "Debugger.resume timed out\n" => Reply::Timeout,
+            Err(_) => Reply::Failure,
+        };
         let admitted = (|| {
         let mut result = match answer {
             Ok(result) => result,
@@ -1541,8 +1544,8 @@ impl Cdp {
         Ok(result)
         })();
         if subscription {
-            let keep = if matches!(method, "Debugger.enable" | "Runtime.addBinding") { admitted.is_ok() } else { acknowledged };
-            self.finish_subscription(method, &params, session_id.unwrap_or(""), added, keep);
+            let reply = if method == "Debugger.enable" && admitted.is_err() { Reply::Failure } else { reply };
+            self.finish_subscription(method, session_id.unwrap_or(""), added, reply);
         }
         admitted
     }
@@ -1714,11 +1717,12 @@ impl Cdp {
         session_id: Option<&str>,
     ) -> Result<(), String> {
         let session_id = session_id.filter(|id| !id.is_empty());
+        if subscriptions::command(method) { return self.call(method, params, session_id).map(drop) }
         self.admit(method, &params, session_id)?;
         if matches!(method, "Target.createTarget" | "Target.attachToTarget") {
             return Err(format!("{method} must be a call, not a notify\n"));
         }
-        if subscriptions::command(method) || content_command(method, &params) == Some(true) || method == "CSS.disable" {
+        if content_command(method, &params) == Some(true) || method == "CSS.disable" {
             self.call(method, params, session_id)?;
             return Ok(());
         }
@@ -1870,7 +1874,7 @@ impl Cdp {
         }
         if method == "Browser.setWindowBounds" {
             self.admit_window(params, session_id)?;
-        } else if shield::persistent_capability(method) && debugger_lifetime(method) != Some(DebuggerLifetime::Persistent) && !subscriptions::command(method) && !self.locked_setup(method, session_id) && !self.network_state_admitted(method, params, session_id) {
+        } else if shield::persistent_capability(method) && debugger_lifetime(method) != Some(DebuggerLifetime::Persistent) && !coverage::command(method) && !self.locked_setup(method, session_id) && !self.network_state_admitted(method, params, session_id) {
             return Err(PERSISTENT.into());
         }
         if method == "Target.autoAttachRelated" || method == "Target.setAutoAttach"
@@ -2150,7 +2154,6 @@ impl Cdp {
             if !checks.iter().any(|(known, _)| known == &target) {
                 let selected_frame = params.get("frameId").and_then(Value::as_str).map(str::to_string).or_else(|| {
                     ["contextId", "executionContextId", "uniqueContextId", "executionContextUniqueId", "executionContextName"].into_iter().find_map(|key| {
-                        if method == "Runtime.addBinding" && key == "executionContextName" { return None }
                         let value = params.get(key)?;
                         let label = if matches!(key, "contextId" | "executionContextId") { "id" } else if key == "executionContextName" { "name" } else { "unique" };
                         let value = value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string());
@@ -2178,7 +2181,6 @@ impl Cdp {
                 self.runtime_prepare_probe("blocking", json!({"blocked":self.blocked.contains(session)}));
                 if self.blocked.contains(session) { return Err(self.refusal()) }
                 for key in ["frameId", "contextId", "executionContextId", "uniqueContextId", "executionContextUniqueId", "executionContextName"] {
-                    if method == "Runtime.addBinding" && key == "executionContextName" { continue }
                     if let Some(value) = params.get(key) {
                         let frame = if key == "frameId" {
                             value.as_str().map(str::to_string)
@@ -6643,10 +6645,11 @@ impl Cdp {
             }
             return;
         }
-        if value["method"] == "Profiler.preciseCoverageDeltaUpdate" { return }
+        if matches!(value["method"].as_str(), Some("Runtime.bindingCalled" | "Profiler.preciseCoverageDeltaUpdate")) { return }
         self.observe_coverage_source(&value);
         self.adopt_guard_attach(&value);
         self.observe_renderer_crash(&value);
+        if self.eval_attach_early_event(&value) { return; }
         if value["method"] == "Debugger.paused" && value["sessionId"].as_str().is_some_and(|s| self.content_blocked(s) || self.document_locked(s) || self.away_sessions.contains_key(s) || self.origin_probing && !self.client_sessions.contains(s)) {
             self.rescue_subscription_pause(&value);
             return;
@@ -6662,7 +6665,6 @@ impl Cdp {
         if self.har_event(&value) {
             return;
         }
-        if self.eval_attach_early_event(&value) { return; }
         if value.get("method").and_then(|item| item.as_str()) == Some("Fetch.authRequired")
             && (self.challenge_protected(&value) || value["sessionId"].as_str().is_some_and(|s| self.sealed_event_session(s)))
         {
@@ -7030,9 +7032,10 @@ fn content_command(method: &str, params: &Value) -> Option<bool> {
         | "Debugger.setInstrumentationBreakpoint" | "Emulation.setVirtualTimePolicy" | "Overlay.setShowPaintRects"
         | "Page.addScriptToEvaluateOnLoad" | "Security.setIgnoreCertificateErrors" | "Inspector.enable"
         | "Storage.getSharedStorageEntries" | "Storage.getSharedStorageMetadata" | "Storage.getInterestGroupDetails" | "Storage.getTrustTokens"
-        | "Storage.getAffectedUrlsForThirdPartyCookieMetadata" | "Storage.trackCacheStorageForOrigin" | "Storage.trackIndexedDBForStorageKey" => None,
+        | "Storage.getAffectedUrlsForThirdPartyCookieMetadata" | "Storage.trackCacheStorageForOrigin" | "Storage.trackIndexedDBForStorageKey"
+        | "Runtime.addBinding" => None,
         "Runtime.evaluate" | "Runtime.callFunctionOn" | "Runtime.awaitPromise" | "Runtime.compileScript" | "Runtime.runScript"
-        | "Runtime.addBinding" | "Runtime.removeBinding"
+        | "Runtime.removeBinding"
         | "Runtime.getProperties" | "Runtime.getExceptionDetails" | "Runtime.queryObjects" | "Runtime.globalLexicalScopeNames" | "Runtime.getHeapUsage" | "Runtime.discardConsoleEntries"
         | "DOM.collectClassNamesFromSubtree" | "DOM.copyTo" | "DOM.describeNode" | "DOM.focus" | "DOM.getAttributes" | "DOM.getBoxModel" | "DOM.getContentQuads"
         | "DOM.getDocument" | "DOM.getFlattenedDocument" | "DOM.getNodesForSubtreeByStyle" | "DOM.getNodeForLocation" | "DOM.getOuterHTML" | "DOM.getRelayoutBoundary" | "DOM.getSearchResults"

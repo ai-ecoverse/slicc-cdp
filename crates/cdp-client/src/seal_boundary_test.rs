@@ -176,6 +176,8 @@ fn boundary_page_and_network_notifications_are_projected_or_withheld() {
     let response = &cdp.events().last().unwrap()["params"]["response"];
     assert_eq!(response["status"], 200);
     assert!(response.get("headers").is_none());
+    cdp.publish_event(json!({"method":"Network.loadingFailed","sessionId":"S","params":{"requestId":"r","timestamp":1,"errorText":"fixture diagnostic"}}));
+    assert_eq!(cdp.events().last().unwrap()["params"], json!({"requestId":"r","timestamp":1}));
 }
 
 fn boundary_pause(cdp: &mut Cdp) {
@@ -231,13 +233,18 @@ fn boundary_navigation_to_a_protected_root_withholds_replay_before_commit() {
     let mut cdp = error_page_client();
     observe_document(&mut cdp);
     cdp.absorb(json!({"method":"Page.frameStartedNavigating","sessionId":"G","params":{"frameId":"F","loaderId":"new","url":POPUP_SEVEN}}));
+    let notifications = [
+        json!({"method":"Audits.issueAdded","sessionId":"S","params":{"issue":{"code":"MixedContentIssue"}}}),
+        json!({"method":"Runtime.executionContextCreated","sessionId":"S","params":{"context":{"id":3,"auxData":{"frameId":"F"}}}}),
+        json!({"method":"Log.entryAdded","sessionId":"S","params":{"entry":{"source":"network","text":"fixture"}}}),
+    ];
     let mark = cdp.events().len();
-    cdp.absorb(json!({"method":"Audits.issueAdded","sessionId":"S","params":{"issue":{"code":"MixedContentIssue"}}}));
+    for event in &notifications { cdp.absorb(event.clone()); }
     assert_eq!(cdp.events().len(), mark);
     cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"G","params":{"frame":{"id":"F","loaderId":"new","url":POPUP_ORDINARY,"securityOrigin":"https://example.test"}}}));
     let mark = cdp.events().len();
-    cdp.absorb(json!({"method":"Audits.issueAdded","sessionId":"S","params":{"issue":{"code":"MixedContentIssue"}}}));
-    assert_eq!(cdp.events().len(), mark + 1);
+    for event in &notifications { cdp.absorb(event.clone()); }
+    assert_eq!(&cdp.events()[mark..], &notifications);
 }
 
 #[test]
