@@ -1489,7 +1489,8 @@ fn cmd_go_back(
         Ok(session) => session,
         Err(message) => return Output::err(message),
     };
-    let result = if cdp.content_blocked(&session) {
+    let recovery = cdp.content_blocked(&session);
+    let mut result = if recovery {
         cdp.call("Page.getNavigationHistory", serde_json::json!({}), Some(&session)).and_then(|history| {
             let index = history["currentIndex"].as_u64().and_then(|i| i.checked_sub(1)).and_then(|i| usize::try_from(i).ok());
             let entry = index.and_then(|i| history["entries"][i]["id"].as_i64()).ok_or_else(|| "No previous history entry\n".to_string())?;
@@ -1498,6 +1499,7 @@ fn cmd_go_back(
     } else { browser::evaluate(cdp, &session, "history.back()", false).map(|_| ()) };
     if result.is_ok() {
         let _ = cdp.wait_load(&session);
+        if recovery { result = browser::arm_network_when_ordinary(cdp, &session, state); }
     }
     let watched = browser::watch_detach(cdp, state, &target, &session);
     match result {
@@ -1569,7 +1571,10 @@ fn cmd_reload(
         Ok(session) => session,
         Err(message) => return Output::err(message),
     };
-    let result = cdp.call("Page.reload", serde_json::json!({}), Some(&session));
+    let recovery = cdp.content_blocked(&session);
+    let result = cdp.call("Page.reload", serde_json::json!({}), Some(&session)).and_then(|_| {
+        if recovery { browser::arm_network_when_ordinary(cdp, &session, state) } else { Ok(()) }
+    });
     let watched = browser::watch_detach(cdp, state, &target, &session);
     match result {
         Ok(_) => {

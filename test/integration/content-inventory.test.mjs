@@ -157,6 +157,7 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     assert.ok(!classified.has(event), event);
   }
   const scripted = {
+    'batch_test.rs': { sent: ['DOM.describeNode'], events: ['Page.frameNavigated'] },
     'fetch.rs': {
       sent: ['Target.getTargetInfo', 'Target.attachToTarget', 'Page.getFrameTree', 'Fetch.enable'],
       events: ['Fetch.requestPaused'],
@@ -257,6 +258,7 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Page.getNavigationHistory',
         'Page.navigate',
         'Page.reload',
+        'Page.stopLoading',
       ],
       events: [
         'Page.frameNavigated',

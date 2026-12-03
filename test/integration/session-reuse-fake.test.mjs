@@ -312,14 +312,66 @@ test('CLI goes back from a sealed document without a runtime evaluation', async 
   });
   const tab = errorTab(ERROR, AFTER);
   fake.targets.push(tab);
+  const route = await run(['--cdp', fake.url, 'route', AFTER, '--status=204'], home);
+  assert.equal(route.code, 0, route.stderr);
+  const from = fake.calls.length;
   const back = await run(['--cdp', fake.url, 'go-back', '--tab', tab.targetId], home);
   assert.equal(back.code, 0, back.stderr);
+  const calls = fake.calls.slice(from);
+  const armed = calls.findIndex(
+    (call) =>
+      call.method === 'Fetch.enable' && call.params.patterns?.some((p) => p.urlPattern === AFTER)
+  );
+  assert.ok(
+    armed >= 0 && armed < calls.findIndex((call) => call.method === 'Page.navigateToHistoryEntry')
+  );
   assert.ok(
     fake.calls.some(
       (call) => call.method === 'Page.navigateToHistoryEntry' && call.params.entryId === 17
     )
   );
   assert.ok(!fake.calls.some((call) => touching.has(call.method)));
+});
+
+test('CLI restores the offline setting on an ordinary history destination, not the sealed source', async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), 'slicc-recovery-offline-'));
+  const tab = errorTab(ERROR, AFTER);
+  const watching = new Set();
+  const fake = await fakeCdp({
+    tabSessions: true,
+    intercept({ method, sessionId, params }, send) {
+      if (method === 'Page.enable') watching.add(sessionId);
+      if (method === 'Target.detachFromTarget') watching.delete(params.sessionId);
+      if (method === 'Page.navigateToHistoryEntry') {
+        tab.url = AFTER;
+        tab.frame = {
+          id: 'FRAME',
+          loaderId: 'ORDINARY',
+          url: AFTER,
+          securityOrigin: new URL(AFTER).origin,
+        };
+        for (const peer of watching)
+          send({ method: 'Page.frameNavigated', sessionId: peer, params: { frame: tab.frame } });
+        send({ method: 'Page.loadEventFired', sessionId, params: { timestamp: 1 } });
+      }
+      return false;
+    },
+  });
+  t.after(async () => {
+    await fake.close();
+    await rm(home, { recursive: true, force: true });
+  });
+  fake.targets.push(tab);
+  const pw = (...args) => run(['--cdp', fake.url, ...args], home);
+  const setting = await pw('network-state-set', 'offline');
+  assert.equal(setting.code, 0, setting.stderr);
+  const back = await pw('go-back', '--tab', tab.targetId);
+  assert.equal(back.code, 0, back.stderr);
+  const navigate = fake.calls.findIndex((call) => call.method === 'Page.navigateToHistoryEntry');
+  const apply = fake.calls.findIndex(
+    (call) => call.method === 'Network.emulateNetworkConditions' && call.params.offline
+  );
+  assert.ok(navigate >= 0 && apply > navigate);
 });
 
 for (const reported of [ERROR, new URL(VAULT).origin]) {

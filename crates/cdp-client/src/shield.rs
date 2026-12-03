@@ -1583,7 +1583,6 @@ mod tests {
         }
         let observer = raw.session(target);
         let deadline = Instant::now() + Duration::from_secs(15);
-
         loop {
             let _ = cdp.pump(Instant::now() + Duration::from_millis(100));
             let tree = raw.call("Page.getFrameTree", json!({}), Some(&observer));

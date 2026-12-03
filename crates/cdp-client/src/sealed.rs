@@ -176,8 +176,9 @@ impl Cdp {
 
     pub(super) fn sealed_method_allowed(&self, method: &str, params: &Value) -> bool {
         (matches!(method, "Page.getFrameTree" | "Page.getResourceTree") || self.guard.sealed_allowed(method))
-            && (method != "Page.navigate" || params["url"].as_str().is_some_and(|text| text.trim().eq_ignore_ascii_case("about:blank")
-                || url::Url::parse(text).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))))
+            && !(method == "Page.navigate" && params["url"].as_str().and_then(|text| url::Url::parse(text).ok()).is_some_and(|url|
+                url.scheme() == "javascript" || url.scheme() == "about" && (url.path().eq_ignore_ascii_case("srcdoc")
+                    || url.path().eq_ignore_ascii_case("blank") && (url.query().is_some() || url.fragment().is_some()))))
             && !(method == "Page.reload" && params.get("scriptToEvaluateOnLoad").is_some())
     }
 

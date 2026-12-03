@@ -12,12 +12,34 @@ fn boundary_ordinary_diagnostics_remain_specific() {
 
 #[test]
 fn boundary_only_navigation_destinations_are_admitted() {
-    let cdp = boundary_fixture();
-    for url in ["https://example.test/", "http://example.test/", "about:blank"] {
-        assert!(cdp.sealed_method_allowed("Page.navigate", &json!({"url":url})), "{url}");
+    let mut cdp = boundary_fixture();
+    let mut ordinary = error_page_client();
+    for url in ["https://example.test/", "http://example.test/", "about:blank", "data:,fixture", "blob:https://example.test/id", "file:///fixture", "about:version"] {
+        let params = json!({"url":url});
+        assert!(cdp.sealed_method_allowed("Page.navigate", &params), "{url}");
+        assert_eq!(cdp.admit("Page.navigate", &params, Some("S")), ordinary.admit("Page.navigate", &params, Some("S")), "{url}");
     }
-    for url in ["data:,fixture", "javascript:", "a", "about:srcdoc", ""] {
+    for url in ["javascript:", "  JaVa\tScRiPt:\n ", "about:srcdoc", "aBouT:sRcDoC#part", "about:blank?query", "about:blank#part"] {
         assert!(!cdp.sealed_method_allowed("Page.navigate", &json!({"url":url})), "{url}");
+    }
+}
+
+#[test]
+fn boundary_backend_diagnostic_across_commits() {
+    let method = "Page.stopLoading";
+    let error = json!({"message":"ordinary diagnostic"});
+    let ordinary = json!({"id":"F","loaderId":"L2","url":POPUP_ORDINARY,"securityOrigin":"https://example.test"});
+    for guarded in [false, true] {
+        for sealed in [false, true] {
+            let mut cdp = error_page_client();
+            if guarded { observe_document(&mut cdp); }
+            let source = cdp.reply_document(Some("S"));
+            if sealed { error_commit(&mut cdp, POPUP_SEVEN, "://"); }
+            cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":ordinary}}));
+            let message = cdp.backend_error(method, &error, Some("S"), &source);
+            let expected = if guarded || sealed { "CDP error" } else { "ordinary diagnostic" };
+            assert_eq!(message, format!("{method}: {expected}\n"), "guarded={guarded} sealed={sealed}");
+        }
     }
 }
 
@@ -92,6 +114,16 @@ fn boundary_root_assembly_matches_the_document_vectors() {
     for row in rows.targets.into_iter().chain(rows.frames) {
         let info = json!({"targetId":"T","url":row.url,"type":row.kind});
         if row.origin_read.as_deref() == Some("failed") { cdp.failed_origin_reads.insert("T".into()); } else { cdp.failed_origin_reads.clear(); }
+        let failed = cdp.failed_origin_reads.contains("T");
+        let no_doc = cdp.document_class_for(&info, None);
+        if failed && !cdp.guard.url(&row.url) {
+            assert!(no_doc.sealed, "failed read without replacement document: {row:?}");
+            let mut changed = info.clone();
+            changed["url"] = json!("https://example.test/later-listing");
+            assert_eq!(cdp.document_class_for(&changed, None), no_doc, "failed read before listing change: {row:?}");
+        } else {
+            assert_eq!(no_doc, cdp.root_class(&info, None, None, None, None), "listing without document facts: {row:?}");
+        }
         let class = cdp.root_class(&info, row.document_url.as_deref(), row.unreachable_url.as_deref(), row.security_origin.as_deref(), row.context_origin.as_deref());
         assert_eq!((class.protected, class.sealed), (row.protected, row.sealed.unwrap_or(false)), "{row:?}");
         if let Some(role) = &row.role { assert_eq!(serde_json::to_value(class.role).unwrap(), role.as_str(), "{row:?}"); }
