@@ -33,3 +33,14 @@ fn client_message_ids_already_outside_the_range_fail_before_transport_or_overflo
     }
     assert!(sent.lock().unwrap().is_empty());
 }
+
+#[test]
+fn an_exhausted_message_id_range_fails_a_target_listing_as_a_transport_failure() {
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut cdp = Cdp::from_transport(Box::new(ClientIdFixture(sent.clone())));
+    cdp.next_id = (1 << 30) - 1;
+    let message = cdp.call("Target.getTargets", json!({}), None).unwrap_err();
+    assert_eq!(message, "CDP client message ID range exhausted\n");
+    assert!(super::transport_error(&message));
+    assert!(sent.lock().unwrap().is_empty());
+}

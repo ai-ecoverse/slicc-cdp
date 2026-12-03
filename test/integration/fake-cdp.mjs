@@ -222,7 +222,8 @@ export async function fakeCdp({
     let closing = false;
     socket.on('close', () => clearInterval(noise));
     const send = (message) => {
-      if (!socket.destroyed && !closing) socket.write(encode(JSON.stringify(message)));
+      if (socket.destroyed || closing) return;
+      socket.write(Buffer.isBuffer(message) ? encode(message, 2) : encode(JSON.stringify(message)));
     };
     const close = (code, reason) => {
       if (closing || socket.destroyed) return;

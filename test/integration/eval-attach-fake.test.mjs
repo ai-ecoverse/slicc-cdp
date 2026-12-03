@@ -1631,6 +1631,8 @@ for (const [world, shape, reply] of [
   ['isolated', 'failed', { error: { code: -32000, message: 'listing unavailable' } }],
   ['main', 'malformed', { result: {} }],
   ['isolated', 'malformed', { result: {} }],
+  ['main', 'null-entry', { result: { targetInfos: [null] } }],
+  ['isolated', 'null-entry', { result: { targetInfos: [null] } }],
 ]) {
   test(`eval-attach ${world}: a ${shape} target listing keeps the installed out-of-process child and never runs it again`, async (t) => {
     const row = documentRows['out-of-process child frame'];
@@ -1687,6 +1689,7 @@ for (const [world, shape, reply] of [
 
 const pageListing = (message) =>
   message.method === 'Target.getTargets' && !message.sessionId && !message.params?.filter;
+const untypedTab = { targetId: 'TAB', url: 'https://example.test/top' };
 for (const [scope, world, shape, reply] of [
   ['host', 'main', 'failed', { error: { code: -32000, message: 'listing unavailable' } }],
   ['host', 'isolated', 'failed', { error: { code: -32000, message: 'listing unavailable' } }],
@@ -1694,6 +1697,10 @@ for (const [scope, world, shape, reply] of [
   ['host', 'isolated', 'malformed', { result: {} }],
   ['match', 'main', 'non-object', { result: [] }],
   ['match', 'isolated', 'non-object', { result: [] }],
+  ['host', 'main', 'null-entry', { result: { targetInfos: [null] } }],
+  ['match', 'isolated', 'null-entry', { result: { targetInfos: [null] } }],
+  ['host', 'isolated', 'untyped-entry', { result: { targetInfos: [untypedTab] } }],
+  ['match', 'main', 'untyped-entry', { result: { targetInfos: [untypedTab] } }],
 ]) {
   test(`eval-attach ${world} --${scope}: a ${shape} periodic tab listing keeps the installed tab and never runs it again`, async (t) => {
     const row = documentRows['first document of a new tab'];
@@ -1747,5 +1754,56 @@ for (const [scope, world, shape, reply] of [
       held.events().filter((e) => e.event === 'refused'),
       []
     );
+  });
+}
+
+for (const [world, listing] of [
+  ['main', 'periodic tab'],
+  ['isolated', 'periodic tab'],
+  ['main', 'child target'],
+  ['isolated', 'child target'],
+]) {
+  test(`eval-attach ${world}: a binary frame answering the ${listing} listing stops the holder with an error`, async (t) => {
+    const child = listing === 'child target';
+    const row = documentRows[child ? 'out-of-process child frame' : 'first document of a new tab'];
+    let armed = false;
+    let answered;
+    const binary = (message, send, calls) => {
+      if (!armed || answered !== undefined) return false;
+      if (!(child ? tickListing(message, calls, 'TAB') : pageListing(message))) return false;
+      answered = calls.length;
+      send(Buffer.from([0]));
+      return true;
+    };
+    const { backend, held, report } = await documentHolder(
+      t,
+      row,
+      world,
+      [undefined],
+      undefined,
+      binary
+    );
+    await held.event('message', (e) => e.frameId === row.frameId);
+    const { calls } = backend;
+    armed = true;
+    const later = () =>
+      answered === undefined ? 0 : calls.slice(answered).filter(pageListing).length;
+    await until(() => held.events().some((e) => e.event === 'stopped') || later() >= 3);
+    assert.deepEqual(
+      held
+        .events()
+        .filter((e) => e.event === 'stopped')
+        .map((e) => e.reason),
+      ['error']
+    );
+    assert.equal((await held.ended).code, 1);
+    assert.equal(later(), 0);
+    assert.deepEqual(report(), {
+      attempts: 1,
+      installed: [uniqueFor(row, world)],
+      ready: 1,
+      messages: 1,
+      refused: [],
+    });
   });
 }

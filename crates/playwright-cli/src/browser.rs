@@ -1929,6 +1929,9 @@ mod tests {
             (json!({ "targetInfos": null }), None),
             (json!({ "targetInfos": { "targetId": "T", "type": "page" } }), None),
             (json!([{ "targetId": "T", "type": "page" }]), None),
+            (json!({ "targetInfos": [null] }), None),
+            (json!({ "targetInfos": [{ "targetId": "T", "type": "page", "url": "https://example.test/" }, null] }), None),
+            (json!({ "targetInfos": [{ "targetId": "T", "type": "page", "url": "https://example.test/" }, { "targetId": "U", "url": "https://example.test/" }] }), None),
             (json!({ "targetInfos": [] }), Some(0)),
             (json!({ "targetInfos": [{ "targetId": "T", "type": "page", "url": "https://example.test/" }] }), Some(1)),
         ] {

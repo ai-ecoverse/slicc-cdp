@@ -225,7 +225,10 @@ impl Holder<'_> {
             return Ok(());
         }
         let infos = if self.same_origin || !self.origins.is_empty() {
-            let listed = cdp.call("Target.getTargets", json!({}), None).ok().and_then(|value| value["targetInfos"].as_array().cloned());
+            let listed = match cdp.call("Target.getTargets", json!({}), None) {
+                Err(message) if cdp::transport_error(&message) => return Err(message),
+                listed => listed.ok().and_then(|value| value["targetInfos"].as_array().cloned()),
+            };
             let Some(infos) = listed else { return self.visit(cdp, target, tab, &json!({"frame":frame}), &[], &[]) };
             infos
         } else { Vec::new() };
