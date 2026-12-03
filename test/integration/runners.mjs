@@ -45,13 +45,14 @@ async function hostSessionFile(cwd) {
   return path.join(hostConfigDir(), 'slicc', 'playwright-cli', 'sessions', `${key}.json`);
 }
 
-export function runProcess(file, args, cwd, timeoutMs = 45000) {
+export function runProcess(file, args, cwd, timeoutMs = 45000, extraEnv = {}) {
   const explicitCdp = args.some((arg) => arg === '--cdp' || arg?.startsWith('--cdp='));
   if (/chrome|chromium/i.test(path.basename(file)) || (args.includes('open') && !explicitCdp))
     requireChrome();
   return new Promise((resolve, reject) => {
     const env = { ...process.env };
     delete env.SLICC_CDP_URL;
+    Object.assign(env, extraEnv);
     const child = spawn(file, args, { cwd, env, detached: process.platform !== 'win32' });
     const out = [];
     const err = [];
@@ -82,11 +83,11 @@ export function nativeRunner(playwright, curlwright, wsUrl) {
     async fresh() {
       return mkdtemp(path.join(tmpdir(), 'slicc-cdp-cli-'));
     },
-    playwright(args, cwd) {
-      return runProcess(playwright, ['--cdp', wsUrl, ...args], cwd);
+    playwright(args, cwd, options = {}) {
+      return runProcess(playwright, ['--cdp', wsUrl, ...args], cwd, 45000, options.env);
     },
-    curl(args, cwd) {
-      return runProcess(curlwright, ['--cdp', wsUrl, ...args], cwd);
+    curl(args, cwd, options = {}) {
+      return runProcess(curlwright, ['--cdp', wsUrl, ...args], cwd, 45000, options.env);
     },
     async write(cwd, name, data) {
       const file = path.join(cwd, name);
@@ -123,8 +124,8 @@ export async function kernelRunner(playwrightWasm, curlWasm, wsUrl, options = {}
     playwright(args, cwd, options = {}) {
       return kernelRun(kernel, ['playwright-cli', ...args], cwd, options);
     },
-    curl(args, cwd) {
-      return kernelRun(kernel, ['curlwright', ...args], cwd);
+    curl(args, cwd, options = {}) {
+      return kernelRun(kernel, ['curlwright', ...args], cwd, options);
     },
     run(argv, cwd, options = {}) {
       return kernelRun(kernel, argv, cwd, options);

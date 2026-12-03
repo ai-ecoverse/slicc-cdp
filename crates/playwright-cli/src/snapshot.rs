@@ -576,7 +576,6 @@ mod tests {
     fn links_are_redacted_like_every_other_url() {
         let guard = Protected::default();
         let base = "http://127.0.0.1:1/snapshot/links.html";
-        crate::sanitize::set_full_urls(false);
         assert_eq!(link("https://seven.sliccy.ai/os/?k=SECRET#inbox", base, &guard), "https://seven.sliccy.ai");
         assert_eq!(link("//vault.sliccy.ai/v/item?x=SECRET", base, &guard), "http://vault.sliccy.ai");
         assert_eq!(link("/x?y=SECRET", "https://seven.sliccy.ai", &guard), "https://seven.sliccy.ai");
@@ -585,10 +584,6 @@ mod tests {
         assert_eq!(link("https://u:PW@example.org/a?q=1", base, &guard), "https://\u{2026}:\u{2026}@example.org/a?q=1");
         assert_eq!(link("relative", "", &guard), "relative");
         assert_eq!(link("about:blank#x", base, &guard), "about:blank#x");
-        crate::sanitize::set_full_urls(true);
-        assert_eq!(link("https://u:PW@example.org/a?q=1", base, &guard), "https://u:PW@example.org/a?q=1");
-        assert_eq!(link("https://seven.sliccy.ai/os/?k=SECRET", base, &guard), "https://seven.sliccy.ai");
-        crate::sanitize::set_full_urls(false);
         let mut nodes = vec![json!({ "role": "list", "children": ["x", { "role": "link", "url": "https://seven.sliccy.ai/os/?k=SECRET" }, { "role": "link", "url": "/a?b=1" }] })];
         redact_links(&mut nodes, base, &guard);
         assert_eq!(nodes[0]["children"][1]["url"], "https://seven.sliccy.ai");

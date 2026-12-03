@@ -82,11 +82,16 @@ if ! grep -q "#/inbox" <<<"$TAB_LIST"; then
   fail "tab-list should show the fragment"
 fi
 
-echo "=== tab-list --full-urls (accepted, same page URL) ==="
-TAB_LIST_FULL=$("$PW" --cdp "$CDP_URL" --full-urls tab-list 2>&1 || true)
-echo "$TAB_LIST_FULL"
-if ! grep -q "code=CODE_VALUE_XYZ" <<<"$TAB_LIST_FULL"; then
-  fail "--full-urls tab-list should show query values"
+echo "=== --full-urls (removed) ==="
+if "$PW" --cdp "$CDP_URL" --full-urls tab-list >/dev/null 2>&1; then
+  fail "--full-urls should be an unknown option"
+fi
+
+echo "=== tab-list with PLAYWRIGHT_MCP_REDACT_URL_PARAMS=code ==="
+TAB_LIST_REDACTED=$(PLAYWRIGHT_MCP_REDACT_URL_PARAMS=code "$PW" --cdp "$CDP_URL" tab-list 2>&1 || true)
+echo "$TAB_LIST_REDACTED"
+if ! grep -q "code=<redacted>&session_state=STATE_VALUE_ABC" <<<"$TAB_LIST_REDACTED"; then
+  fail "PLAYWRIGHT_MCP_REDACT_URL_PARAMS=code should redact only code"
 fi
 
 echo "=== eval location.href (should show the query) ==="

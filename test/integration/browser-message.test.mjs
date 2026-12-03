@@ -33,6 +33,8 @@ test('browser message and page URL display', async (t) => {
     await t.test('kernel playwright eval redacts userinfo', () => evalRedaction(kernel, site));
     await t.test('native page URLs keep their query and fragment', () => pageUrls(native, site));
     await t.test('kernel page URLs keep their query and fragment', () => pageUrls(kernel, site));
+    await t.test('native redactUrlParams and its env var', () => listedParams(native, site));
+    await t.test('kernel redactUrlParams and its env var', () => listedParams(kernel, site));
   } finally {
     await settle(kernel?.close());
     await settle(browser?.close());
@@ -72,12 +74,8 @@ async function curlRedaction(runner, site) {
   assert.ok(combined.includes('127.0.0.1'), `host should still appear:\n${combined}`);
 
   const full = await runner.curl(['--tab', tab, '--full-urls', url], cwd);
-  assert.notEqual(full.code, 0);
-  const fullCombined = full.stdout + full.stderr;
-  assert.ok(
-    fullCombined.includes('PW_LEAKED_SECRET'),
-    `--full-urls should show password:\n${fullCombined}`
-  );
+  assert.equal(full.code, 2);
+  assert.match(full.stderr, /^curlwright: unknown option --full-urls\n/);
 
   await runner.playwright(['tab-close', '--tab', tab], cwd);
 }
@@ -98,12 +96,8 @@ async function evalRedaction(runner, site) {
   assert.ok(combined.includes('127.0.0.1'), `host should still appear:\n${combined}`);
 
   const full = await runner.playwright(['--full-urls', 'eval', expr], cwd);
-  assert.notEqual(full.code, 0);
-  const fullCombined = full.stdout + full.stderr;
-  assert.ok(
-    fullCombined.includes('PW_EVAL_SECRET'),
-    `--full-urls should show password:\n${fullCombined}`
-  );
+  assert.equal(full.code, 1);
+  assert.match(full.stderr, /^Unknown option: --full-urls\n/);
 
   await runner.playwright(['tab-close', '--tab', tab], cwd);
 }
@@ -130,6 +124,69 @@ async function pageUrls(runner, site) {
   );
   assert.equal(curled.code, 0, curled.stderr);
   assert.ok(curled.stdout.includes('code=CODE_SHOWN_7&session_state=STATE_SHOWN_8'), curled.stdout);
+
+  await runner.playwright(['tab-close', '--tab', tab], cwd);
+}
+
+async function listedParams(runner, site) {
+  const cwd = await runner.fresh();
+  const url = `${site.origin}/page?code=CODE_HIDDEN_7&session_state=STATE_SHOWN_8#/inbox?filter=unread`;
+  const opened = await runner.playwright(['open', url], cwd);
+  assert.equal(opened.code, 0, opened.stderr);
+  const tab = targetOf(opened.stdout);
+  const shown = (stdout, expected) =>
+    assert.ok(stdout.includes(expected), `${expected} in\n${stdout}`);
+  const page = `${site.origin}/page`;
+
+  await runner.write(
+    cwd,
+    '.playwright/cli.config.json',
+    JSON.stringify({ redactUrlParams: ['CODE'] })
+  );
+  const listed = await runner.playwright(['tab-list'], cwd);
+  assert.equal(listed.code, 0, listed.stderr);
+  shown(listed.stdout, `${page}?code=<redacted>&session_state=STATE_SHOWN_8#/inbox?filter=unread`);
+  assert.doesNotMatch(listed.stdout, /CODE_HIDDEN_7/);
+  const href = await runner.playwright(['eval', 'location.href'], cwd);
+  assert.equal(
+    href.stdout,
+    `${page}?code=<redacted>&session_state=STATE_SHOWN_8#/inbox?filter=unread\n`
+  );
+  const curled = await runner.curl(
+    ['--tab', tab, '-w', '%{url_effective}', '-o', '/dev/null', url],
+    cwd
+  );
+  assert.equal(curled.code, 0, curled.stderr);
+  shown(curled.stdout, '?code=<redacted>&session_state=STATE_SHOWN_8');
+
+  const env = { PLAYWRIGHT_MCP_REDACT_URL_PARAMS: 'session_state, filter' };
+  const overridden = await runner.playwright(['eval', 'location.href'], cwd, { env });
+  assert.equal(
+    overridden.stdout,
+    `${page}?code=CODE_HIDDEN_7&session_state=<redacted>#/inbox?filter=<redacted>\n`
+  );
+  const curledEnv = await runner.curl(
+    ['--tab', tab, '-w', '%{url_effective}', '-o', '/dev/null', url],
+    cwd,
+    { env }
+  );
+  shown(curledEnv.stdout, '?code=CODE_HIDDEN_7&session_state=<redacted>');
+
+  await runner.write(cwd, 'other.json', JSON.stringify({ redactUrlParams: ['filter'] }));
+  const flagged = await runner.playwright(['--config', 'other.json', 'eval', 'location.href'], cwd);
+  assert.equal(
+    flagged.stdout,
+    `${page}?code=CODE_HIDDEN_7&session_state=STATE_SHOWN_8#/inbox?filter=<redacted>\n`
+  );
+
+  await runner.write(cwd, '.playwright/cli.config.json', '{');
+  const broken = await runner.playwright(['tab-list'], cwd);
+  assert.equal(broken.code, 1);
+  assert.match(broken.stderr, /^playwright-cli: config file .*cli\.config\.json: /);
+  const brokenCurl = await runner.curl(['--tab', tab, '-o', '/dev/null', url], cwd);
+  assert.equal(brokenCurl.code, 2);
+  assert.match(brokenCurl.stderr, /^curlwright: config file .*cli\.config\.json: /);
+  await runner.write(cwd, '.playwright/cli.config.json', '{}');
 
   await runner.playwright(['tab-close', '--tab', tab], cwd);
 }

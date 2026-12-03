@@ -731,11 +731,7 @@ fn is_url_header(name: &str) -> bool {
 
 fn display_header_value(name: &str, value: &str, base_url: Option<&str>) -> String {
     if is_url_header(name) {
-        if crate::sanitize::full_urls_enabled() {
-            sanitize::terminal(value)
-        } else {
-            sanitize::terminal(&cdp_client::sanitize::redact_header_url(value, base_url))
-        }
+        sanitize::terminal(&cdp_client::sanitize::redact_header_url(value, base_url))
     } else {
         sanitize::terminal(value)
     }
@@ -1210,7 +1206,6 @@ mod tests {
 
     #[test]
     fn console_keeps_the_query_and_filters_levels() {
-        crate::sanitize::set_full_urls(false);
         let (console, _) = from_events(&sample_events(), "S");
         assert_eq!(console.len(), 2);
         let listed = render_console(&console, "info").unwrap();
@@ -1231,7 +1226,6 @@ mod tests {
 
     #[test]
     fn requests_number_the_full_list_and_skip_static() {
-        crate::sanitize::set_full_urls(false);
         let items = requests_of(&sample_events());
         assert_eq!(items.len(), 2);
         assert_eq!(items[1].request_body.as_deref(), Some("{\"a\":1}"));
@@ -1262,7 +1256,6 @@ mod tests {
 
     #[test]
     fn request_parts_match_the_index_and_a_miss_is_an_error() {
-        crate::sanitize::set_full_urls(false);
         let items = requests_of(&sample_events());
         let details = render_request(&items, 2).unwrap();
         assert!(details.contains("#2 [POST]"));

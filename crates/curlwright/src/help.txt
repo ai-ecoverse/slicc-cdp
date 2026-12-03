@@ -35,9 +35,6 @@ Tab selection:
                              tab is still open, else the one open tab on the
                              URL's origin. Any other case exits 2 and lists --tab
       --frame <frameId>      Run in a child frame of that tab
-      --full-urls            Also print URL credentials (user:password@) and CDP
-                             endpoint tokens; page URLs show their query and
-                             fragment either way
       --intent <text>        What the request is for, shown in SLICC's recent
                              actions (env: SLICC_INTENT)
 
@@ -90,6 +87,11 @@ Notes:
   - upgrade (alias: update) replaces this binary with the latest release; see
     curlwright upgrade --help. As the first argument the word is always that
     command, so write ./update for a relative URL.
+  - URLs print in full; only user:password@ credentials show as ...:...@. To
+    print listed query and fragment values as <redacted>, set
+    PLAYWRIGHT_MCP_REDACT_URL_PARAMS=code,state, or redactUrlParams in
+    .playwright/cli.config.json, ~/.playwright/cli.config.json or the file
+    named by PLAYWRIGHT_MCP_CONFIG. Bodies and -D files are not changed.
   - Options a page cannot honor (--cert, --insecure, -x, --resolve, --compressed,
     -b, -A, ...) are rejected by name rather than ignored.
 
