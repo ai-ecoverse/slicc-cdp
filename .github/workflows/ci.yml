@@ -30,6 +30,10 @@ jobs:
         cargo test --locked -p slicc-cdp --lib -- har:: | Tee-Object -Variable har
         cargo test --locked -p slicc-cdp --lib -- --exact har::tests::windows_production_embed_records_metadata_only_and_withholds | Tee-Object -Variable row
         if (-not ($har -match '^test har::tests::windows_production_embed_records_metadata_only_and_withholds \.\.\. ok$') -or -not ($har -match '^test result: ok\. [1-9][0-9]* passed; 0 failed;') -or -not ($row -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) { throw 'the Windows HAR tests did not run' }
+        cargo test --locked -p slicc-cdp-client --lib -- discover::slicc_shim_test:: | Tee-Object -Variable shim
+        if (-not ($shim -match '^test discover::slicc_shim_test::a_real_npm_global_install_runs_through_its_shim_without_a_shell \.\.\. ok$') -or -not ($shim -match '^test discover::slicc_shim_test::windows_root_and_drive_relative_path_entries_are_not_searched \.\.\. ok$') -or -not ($shim -match '^test discover::slicc_shim_test::windows_path_quotes_and_unc_shares_parse_as_in_sliccy_browser \.\.\. ok$') -or -not ($shim -match '^test result: ok\. 9 passed; 0 failed; 0 ignored;')) { throw 'the Windows slicc shim tests did not run' }
+        node --test --test-reporter=tap test/integration/sliccy-browser-npm-shim.test.mjs | Tee-Object -Variable sliccy
+        if (-not ($sliccy -match '^ok \d+ - on Windows a real npm global install of @ai-ecoverse/slicc is found through its slicc\.cmd and run with node\.exe, without a shell$') -or -not ($sliccy -match '^ok \d+ - on Windows root-relative and drive-relative PATH entries are never searched$') -or -not ($sliccy -match '^ok \d+ - on Windows a semicolon inside a quoted PATH entry stays part of that directory$') -or -not ($sliccy -match '^ok \d+ - the shims this accepts are byte for byte what npm''s cmd-shim writes for @ai-ecoverse/slicc$') -or -not ($sliccy -match '^# pass 12$') -or -not ($sliccy -match '^# fail 0$')) { throw 'the Windows sliccy-browser shim tests did not run' }
       strict-tests: |
         **/*guard*.test.*
         **/*security*.test.*
