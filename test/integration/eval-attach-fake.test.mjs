@@ -1618,15 +1618,20 @@ for (const [world, fault] of [
   });
 }
 
-for (const world of ['main', 'isolated']) {
-  test(`eval-attach ${world}: a failed target listing keeps the installed out-of-process child and never runs it again`, async (t) => {
+for (const [world, shape, reply] of [
+  ['main', 'failed', { error: { code: -32000, message: 'listing unavailable' } }],
+  ['isolated', 'failed', { error: { code: -32000, message: 'listing unavailable' } }],
+  ['main', 'malformed', { result: {} }],
+  ['isolated', 'malformed', { result: {} }],
+]) {
+  test(`eval-attach ${world}: a ${shape} target listing keeps the installed out-of-process child and never runs it again`, async (t) => {
     const row = documentRows['out-of-process child frame'];
     let armed = false;
     let failed = 0;
     const failListing = (message, send, calls) => {
       if (!armed || failed >= 2 || !tickListing(message, calls, 'TAB')) return false;
       failed += 1;
-      send({ id: message.id, error: { code: -32000, message: 'listing unavailable' } });
+      send({ id: message.id, ...reply });
       return true;
     };
     const { backend, held, settle, report } = await documentHolder(

@@ -2598,6 +2598,9 @@ impl Cdp {
                     self.contexts.insert(id.to_string());
                 }
             }
+            "Target.getTargets" if !result["targetInfos"].is_array() => {
+                if let Some(fields) = result.as_object_mut() { fields.remove("targetInfos"); }
+            }
             "Target.getTargets" => {
                 let infos = result
                     .get("targetInfos")
@@ -8356,6 +8359,27 @@ mod tests {
         assert!(cdp.info_protected(&json!({
             "targetId": "UI", "type": "browser_ui", "url": "about:blank"
         })));
+    }
+
+    #[test]
+    fn a_target_listing_without_an_array_stays_distinct_from_an_empty_one() {
+        for (answer, listed) in [
+            (json!({}), None),
+            (json!({"targetInfos": {"targetId": "P", "url": "https://seven.sliccy.ai/"}}), None),
+            (json!({"targetInfos": "https://seven.sliccy.ai/"}), None),
+            (json!({"targetInfos": null}), None),
+            (json!({"targetInfos": []}), Some(json!([]))),
+        ] {
+            thread_local! { static REPLY: std::cell::RefCell<Value> = const { std::cell::RefCell::new(Value::Null) }; }
+            REPLY.with(|reply| *reply.borrow_mut() = answer.clone());
+            let mut cdp = pending(|message| {
+                let result = if message["method"] == "Target.getTargets" { REPLY.with(|reply| reply.borrow().clone()) } else { json!({}) };
+                vec![json!({"id": message["id"], "result": result})]
+            });
+            let out = cdp.call("Target.getTargets", json!({}), None).unwrap();
+            assert_eq!(out.get("targetInfos").cloned(), listed, "{answer}");
+            assert!(!out.to_string().contains("seven.sliccy.ai"), "{answer}");
+        }
     }
 
     #[test]

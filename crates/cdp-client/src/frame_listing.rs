@@ -85,6 +85,7 @@ impl Cdp {
         let withheld = self.listing_withheld.take().unwrap_or_default();
         let listing = listing?;
         if version(self) != epoch { return Err(self.page_changed()) }
+        if !listing["targetInfos"].is_array() { return Err(self.unverified()) }
         let mut remote = Vec::new();
         let mut ambiguous = BTreeSet::new();
         let mut omitted = BTreeMap::new();
