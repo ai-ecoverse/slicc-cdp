@@ -1458,7 +1458,12 @@ impl Cdp {
         let answer = if method.ends_with(".enable") && forwarded == method {
             self.exchange_reply_code(method, sent, session_id, timeout, false, missing_method)
         } else { self.raw_call_execution(&forwarded, sent, compile_session.as_deref().or(session_id), timeout, executed) };
-        let acknowledged = answer.is_ok();
+        use subscriptions::Reply;
+        let reply = match &answer {
+            Ok(_) => Reply::Success,
+            Err(message) if message == "Debugger.resume timed out\n" => Reply::Timeout,
+            Err(_) => Reply::Failure,
+        };
         let admitted = (|| {
         let result = match answer {
             Ok(result) => result,
@@ -1534,8 +1539,8 @@ impl Cdp {
         Ok(result)
         })();
         if subscription {
-            let keep = if matches!(method, "Debugger.enable" | "Runtime.addBinding") { admitted.is_ok() } else { acknowledged };
-            self.finish_subscription(method, &params, session_id.unwrap_or(""), added, keep);
+            let reply = if matches!(method, "Debugger.enable" | "Runtime.addBinding") && admitted.is_err() { Reply::Failure } else { reply };
+            self.finish_subscription(method, &params, session_id.unwrap_or(""), added, reply);
         }
         admitted
     }

@@ -1,5 +1,6 @@
 struct SubscriptionWire {
     peer: Box<dyn Transport>,
+    drop_next_resume_reply: bool,
     sent: Rc<RefCell<Vec<Value>>>,
     inbox: VecDeque<String>,
 }
@@ -8,6 +9,9 @@ impl Transport for SubscriptionWire {
     fn send_text(&mut self, text: &str) -> Result<(), String> {
         let call: Value = serde_json::from_str(text).unwrap();
         self.sent.borrow_mut().push(call.clone());
+        if call["method"] == "Debugger.resume" && std::mem::take(&mut self.drop_next_resume_reply) {
+            return Ok(());
+        }
         let result = match call["method"].as_str() {
             Some("Page.createIsolatedWorld") => Some(json!({"executionContextId":8})),
             Some("Debugger.disable") => Some(json!({"unexpected":"cleanup-witness"})),
@@ -51,6 +55,10 @@ fn subscription_binding(session: &str, name: &str) -> Value {
 }
 
 fn subscription_seed() -> (Cdp, Rc<RefCell<PopupState>>, String, Rc<RefCell<Vec<Value>>>) {
+    subscription_seed_with_resume_timeout(false)
+}
+
+fn subscription_seed_with_resume_timeout(drop_next_resume_reply: bool) -> (Cdp, Rc<RefCell<PopupState>>, String, Rc<RefCell<Vec<Value>>>) {
     let info = own_info("https://example.test/", "ordinary");
     let state = own_state(
         info.clone(),
@@ -63,7 +71,7 @@ fn subscription_seed() -> (Cdp, Rc<RefCell<PopupState>>, String, Rc<RefCell<Vec<
         .to_string();
     let sent = Rc::new(RefCell::new(Vec::new()));
     let peer = std::mem::replace(&mut cdp.ws, Box::new(Pending { inbox: VecDeque::new(), answer: |_| vec![] }));
-    cdp.ws = Box::new(SubscriptionWire { peer, sent: sent.clone(), inbox: VecDeque::new() });
+    cdp.ws = Box::new(SubscriptionWire { peer, drop_next_resume_reply, sent: sent.clone(), inbox: VecDeque::new() });
     cdp.call("Runtime.enable", json!({}), Some(&session)).unwrap();
     subscription_context(&mut cdp, &session, "ordinary", "", "https://example.test");
     (cdp, state, session, sent)
@@ -188,6 +196,26 @@ fn public_pause_resume_ack_consumes_only_the_shown_pause() {
     cdp.absorb(json!({"method":"Page.frameStartedNavigating","sessionId":guard,"params":{"frameId":"T","url":POPUP_SEVEN,"loaderId":"LP"}}));
     assert!(cdp.document_locked(&s));
     assert!(sent.borrow()[wire..].iter().all(|c| c["method"] != "Debugger.resume"));
+}
+
+#[test]
+fn timed_out_resume_refuses_client_retry_but_releases_a_stale_pause() {
+    let (mut cdp, _, s, sent) = subscription_seed_with_resume_timeout(true);
+    cdp.call("Debugger.enable", json!({}), Some(&s)).unwrap();
+    let paused = subscription_pause(&s, "replay");
+    cdp.absorb(paused.clone());
+    assert!(cdp.events.contains(&paused));
+    let resumes = || sent.borrow().iter().filter(|c| c["method"] == "Debugger.resume" && c["sessionId"] == s).count();
+    assert_eq!(cdp.call("Debugger.resume", json!({}), Some(&s)).unwrap_err(), "Debugger.resume timed out\n");
+    cdp.call("Browser.getVersion", json!({}), None).unwrap();
+    assert!(cdp.call("Debugger.resume", json!({}), Some(&s)).is_err());
+    assert_eq!(resumes(), 1);
+    let guard = cdp.guards["T"].clone();
+    cdp.absorb(json!({"method":"Page.frameStartedNavigating","sessionId":guard,"params":{"frameId":"T","url":POPUP_SEVEN,"loaderId":"LP"}}));
+    assert!(cdp.document_locked(&s));
+    assert_eq!(resumes(), 2);
+    assert!(cdp.notify("Debugger.resume", json!({}), Some(&s)).is_err());
+    assert_eq!(resumes(), 2);
 }
 
 #[test]

@@ -188,6 +188,7 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     },
     'subscriptions_test.rs': {
       sent: [
+        'Browser.getVersion',
         'Debugger.enable',
         'Debugger.disable',
         'Debugger.resume',

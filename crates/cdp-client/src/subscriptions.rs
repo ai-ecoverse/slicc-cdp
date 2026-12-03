@@ -7,10 +7,18 @@ pub(super) enum World {
     Unique(String),
 }
 
+#[derive(PartialEq)]
+pub(super) enum Reply {
+    Success,
+    Failure,
+    Timeout,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Resume {
     Available,
     Sent,
+    Unknown,
     Acknowledged,
 }
 
@@ -182,16 +190,21 @@ impl Cdp {
         params: &Value,
         session: &str,
         added: Option<World>,
-        ok: bool,
+        reply: Reply,
     ) {
         let Some(sub) = self.subscriptions.get_mut(session) else { return };
         if method == "Debugger.resume" {
             if let Some(pause) = sub.paused.as_mut().filter(|pause| pause.resume == Resume::Sent) {
-                pause.resume = if ok { Resume::Acknowledged } else { Resume::Available };
+                pause.resume = match reply {
+                    Reply::Success => Resume::Acknowledged,
+                    Reply::Failure => Resume::Available,
+                    Reply::Timeout => Resume::Unknown,
+                };
             }
             self.release_stale_subscription_pauses();
             return;
         }
+        let ok = reply == Reply::Success;
         if method == "Debugger.disable" && ok || method == "Debugger.enable" && !ok && added.is_some() {
             sub.debugger = false;
             sub.scripts.clear();
@@ -216,7 +229,7 @@ impl Cdp {
             .filter_map(|(s, sub)| {
                 let pause = sub.paused.as_ref()?;
                 (pause.resume != Resume::Sent && (!self.subscription_page(s) || pause.document != self.event_document(s)))
-                    .then(|| (s.clone(), pause.resume == Resume::Available))
+                    .then(|| (s.clone(), matches!(pause.resume, Resume::Available | Resume::Unknown)))
             })
             .collect();
         for (session, needs_resume) in stale {
