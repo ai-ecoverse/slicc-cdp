@@ -314,6 +314,7 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Network.requestWillBeSentExtraInfo',
         'Network.responseReceived',
         'Network.responseReceivedExtraInfo',
+        'Page.frameAttached',
         'Page.frameNavigated',
         'Page.frameStartedNavigating',
         'Page.frameStoppedLoading',

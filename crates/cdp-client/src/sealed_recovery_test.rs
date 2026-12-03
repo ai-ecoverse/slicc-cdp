@@ -22,7 +22,7 @@ fn recovery_audit(cdp: &mut Cdp, session: &str, visible: bool) {
 
 #[test]
 fn aborted_protected_navigation_restores_only_its_still_committed_ordinary_loader() {
-    for outcome in ["abort", "204", "205", "lagging protected", "lagging sealed", "sealed child in tree", "commit during proof", "private read failed"] {
+    for outcome in ["abort", "204", "205", "lagging protected", "lagging sealed", "different ordinary loader", "sealed child in tree", "commit during proof", "child attached during proof", "private read failed", "blocked reason"] {
         let (mut cdp, state, client, guard) = recovery_fixture();
         let start = |loader| json!({"frameId":"T","loaderId":loader,"url":POPUP_SEVEN});
         let aborted = |id| json!({"requestId":id,"type":"Document","errorText":"net::ERR_ABORTED","canceled":true});
@@ -37,6 +37,10 @@ fn aborted_protected_navigation_restores_only_its_still_committed_ordinary_loade
         let frame = if outcome == "lagging sealed" { own_error_frame("ERROR", POPUP_SEVEN) }
             else { json!({"id":"T","loaderId":"PENDING","url":POPUP_SEVEN,"securityOrigin":"https://seven.sliccy.ai"}) };
         if outcome.starts_with("lagging") { state.borrow_mut().frame = PopupFrame::Frame(frame.clone()); }
+        if outcome == "different ordinary loader" {
+            let PopupFrame::Frame(root) = &mut state.borrow_mut().frame else { panic!("expected the ordinary root") };
+            root["loaderId"] = json!("NEW");
+        }
         if outcome == "sealed child in tree" {
             let mut child = own_error_frame("CHILD", POPUP_SEVEN);
             child["id"] = json!("C");
@@ -44,24 +48,53 @@ fn aborted_protected_navigation_restores_only_its_still_committed_ordinary_loade
             state.borrow_mut().frame = PopupFrame::Tree(json!({"frameTree":{"frame":{"id":"T","loaderId":"OLD","url":"https://example.test/","securityOrigin":"https://example.test"},"childFrames":[{"frame":child}]}}));
         }
         if outcome == "private read failed" { state.borrow_mut().frame = PopupFrame::Error; }
-        if outcome == "commit during proof" {
-            cdp.ws = Box::new(Pending { inbox:VecDeque::new(), answer:|call| vec![
-                json!({"sessionId":call["sessionId"],"method":"Page.frameNavigated","params":{"frame":own_error_frame("ERROR", POPUP_SEVEN)}}),
+        if matches!(outcome, "commit during proof" | "child attached during proof") {
+            let event = if outcome == "commit during proof" {
+                json!({"sessionId":guard,"method":"Page.frameNavigated","params":{"frame":own_error_frame("ERROR", POPUP_SEVEN)}})
+            } else {
+                json!({"sessionId":guard,"method":"Page.frameAttached","params":{"frameId":"C","parentFrameId":"T"}})
+            };
+            cdp.ws = Box::new(Pending { inbox:VecDeque::from([event.to_string()]), answer:|call| vec![
                 json!({"id":call["id"],"result":{"frameTree":{"frame":{"id":"T","loaderId":"OLD","url":"https://example.test/","securityOrigin":"https://example.test"}}}}),
             ] });
         }
         if let Ok(status) = outcome.parse::<u16>() {
             recovery_event(&mut cdp, &guard, "Network.responseReceived", json!({"frameId":"T","loaderId":"PENDING","requestId":"PENDING","type":"Document","response":{"status":status,"url":POPUP_SEVEN}}));
-        } else { recovery_event(&mut cdp, &guard, "Network.loadingFailed", aborted("PENDING")); }
+        } else {
+            let mut receipt = aborted("PENDING");
+            if outcome == "blocked reason" { receipt["blockedReason"] = json!("inspector"); }
+            recovery_event(&mut cdp, &guard, "Network.loadingFailed", receipt);
+        }
         let ordinary = matches!(outcome, "abort" | "204" | "205");
         recovery_audit(&mut cdp, &client, ordinary);
         if ordinary {
             assert_eq!(cdp.documents["T"].loader_id, "OLD");
             assert_eq!(cdp.document_versions[&("T".into(), "T".into())], "OLD");
+        } else if matches!(outcome, "different ordinary loader" | "child attached during proof" | "blocked reason") {
+            assert!(cdp.documents["T"].navigating, "{outcome}");
+            assert_eq!(cdp.documents["T"].loader_id, "PENDING", "{outcome}");
         } else if outcome.starts_with("lagging") {
             recovery_event(&mut cdp, &guard, "Page.frameNavigated", json!({"frame":frame}));
             recovery_audit(&mut cdp, &client, false);
         }
+    }
+}
+
+#[test]
+fn abort_recovery_requires_a_committed_ordinary_source_at_start() {
+    for source in ["previous", "probed", "unreachable", "non-http"] {
+        let (mut cdp, _, _, guard) = recovery_fixture();
+        let doc = cdp.documents.get_mut("T").unwrap();
+        match source {
+            "previous" => doc.previous = true,
+            "probed" => doc.probed = true,
+            "unreachable" => doc.unreachable_url = "https://example.test/missing".into(),
+            "non-http" => doc.url = "about:blank".into(),
+            _ => unreachable!(),
+        }
+        recovery_event(&mut cdp, &guard, "Page.frameStartedNavigating", json!({"frameId":"T","loaderId":"PENDING","url":POPUP_SEVEN}));
+        assert!(cdp.documents["T"].navigating, "{source}");
+        assert!(!cdp.abortable_loaders.contains_key(&guard), "{source}");
     }
 }
 
