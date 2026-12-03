@@ -2598,9 +2598,7 @@ impl Cdp {
                     self.contexts.insert(id.to_string());
                 }
             }
-            "Target.getTargets" if !result["targetInfos"].is_array() => {
-                if let Some(fields) = result.as_object_mut() { fields.remove("targetInfos"); }
-            }
+            "Target.getTargets" if !result["targetInfos"].is_array() => result = json!({}),
             "Target.getTargets" => {
                 let infos = result
                     .get("targetInfos")
@@ -2636,14 +2634,16 @@ impl Cdp {
                         out.push(self.scrub_error(redacted));
                     }
                 }
-                result["targetInfos"] = Value::Array(out);
+                result = json!({ "targetInfos": out });
             }
             "Target.getTargetInfo" => {
                 if params["targetId"].as_str().is_some_and(|id| self.abandoned.contains(id))
                     && !(result["targetInfo"]["targetId"] == params["targetId"] && self.extension_iframe(&result["targetInfo"])) {
                     return Err(UNGUARDED.into());
                 }
-                if let Some(info) = result.get("targetInfo").cloned() {
+                let found = result.get("targetInfo").filter(|info| info.is_object()).cloned();
+                result = json!({});
+                if let Some(info) = found {
                     let target = info.get("targetId").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     self.targets.insert(target.clone(), info.clone());
                     let lifetime = self.targets.lifetime(&target);
@@ -8379,6 +8379,42 @@ mod tests {
             let out = cdp.call("Target.getTargets", json!({}), None).unwrap();
             assert_eq!(out.get("targetInfos").cloned(), listed, "{answer}");
             assert!(!out.to_string().contains("seven.sliccy.ai"), "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_target_metadata_reply_that_is_not_the_expected_object_reaches_callers_without_fields() {
+        let ui = json!({"targetId": "UI", "type": "browser_ui", "url": "https://example.test/"});
+        let page = json!({"targetId": "P", "type": "page", "url": "https://example.test/"});
+        for (method, answer, kept) in [
+            ("Target.getTargets", json!([ui]), None),
+            ("Target.getTargets", json!([[ui]]), None),
+            ("Target.getTargets", json!("UI"), None),
+            ("Target.getTargets", json!(7), None),
+            ("Target.getTargets", json!(true), None),
+            ("Target.getTargets", Value::Null, None),
+            ("Target.getTargets", json!({"targetInfos": {"UI": ui}, "listed": [ui]}), None),
+            ("Target.getTargets", json!({"targetInfos": [ui, page], "listed": [ui]}), Some("targetInfos")),
+            ("Target.getTargetInfo", json!([ui]), None),
+            ("Target.getTargetInfo", json!("UI"), None),
+            ("Target.getTargetInfo", Value::Null, None),
+            ("Target.getTargetInfo", json!({"targetInfo": [ui]}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": "UI", "listed": [ui]}), None),
+            ("Target.getTargetInfo", json!({"listed": [ui]}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": page, "listed": [ui]}), Some("targetInfo")),
+        ] {
+            thread_local! { static REPLY: std::cell::RefCell<Value> = const { std::cell::RefCell::new(Value::Null) }; }
+            REPLY.with(|reply| *reply.borrow_mut() = answer.clone());
+            let mut cdp = pending(|message| {
+                let result = if matches!(message["method"].as_str(), Some("Target.getTargets" | "Target.getTargetInfo")) { REPLY.with(|reply| reply.borrow().clone()) } else { json!({}) };
+                vec![json!({"id": message["id"], "result": result})]
+            });
+            let params = if method == "Target.getTargetInfo" { json!({"targetId": "P"}) } else { json!({}) };
+            let out = cdp.call(method, params, None).unwrap();
+            let fields: Vec<_> = out.as_object().map(|fields| fields.keys().cloned().collect()).unwrap_or_else(|| vec![out.to_string()]);
+            assert_eq!(fields, kept.into_iter().map(str::to_string).collect::<Vec<_>>(), "{method} {answer}");
+            assert!(!out.to_string().contains("\"UI\""), "{method} {answer}");
+            assert!(!out.to_string().contains("browser_ui"), "{method} {answer}");
         }
     }
 
