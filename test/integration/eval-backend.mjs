@@ -125,8 +125,8 @@ export async function evalBackend(options = {}) {
       return true;
     },
   });
-  const navigate = (target, url, loaderId) => {
-    target.url = url;
+  const navigate = (target, url, loaderId, { unreachableUrl, sessions = emitters.keys() } = {}) => {
+    target.url = unreachableUrl ?? url;
     target.loaderId = loaderId;
     target.worlds = [];
     for (const frame of localFrames(target)) frame.loaderId = `${frame.id}:${loaderId}`;
@@ -134,10 +134,12 @@ export async function evalBackend(options = {}) {
       id: target.targetId,
       url,
       loaderId,
-      securityOrigin: new URL(url).origin,
+      securityOrigin: unreachableUrl ? '://' : new URL(url).origin,
+      ...(unreachableUrl ? { unreachableUrl } : {}),
       ...(target.parentFrameId ? { parentId: target.parentFrameId } : {}),
     };
-    for (const [session, { emit, target: id }] of emitters) {
+    for (const session of sessions) {
+      const { emit, target: id } = emitters.get(session);
       if (id !== target.targetId) continue;
       emit('Runtime.executionContextsCleared', {});
       emit('Page.frameNavigated', { frame: target.frame });

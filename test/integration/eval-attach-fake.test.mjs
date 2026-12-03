@@ -924,18 +924,14 @@ const until = async (check, ms = 30000) => {
   }
 };
 
-async function recoveryHolder(t, tab, options, world) {
+async function recoveryHolder(t, tab, options, world, scope = ['--tab', 'TAB']) {
   const home = await mkdtemp(path.join(tmpdir(), 'slicc-holder-budget-'));
   t.after(() => rm(home, { recursive: true, force: true }));
   const backend = await evalBackend(options);
   t.after(() => backend.close());
   backend.targets.push(tab);
   await writeFile(path.join(home, 'shim.js'), 'send("installed");');
-  const held = holder(
-    backend.url,
-    ['eval-attach', 'shim.js', '--tab', 'TAB', '--world', world],
-    home
-  );
+  const held = holder(backend.url, ['eval-attach', 'shim.js', ...scope, '--world', world], home);
   t.after(() => held.child.kill('SIGKILL'));
   return { backend, held };
 }
@@ -1126,4 +1122,114 @@ for (const [runtime, start] of Object.entries(runtimes)) {
       }
     });
   }
+}
+
+for (const world of ['main', 'isolated']) {
+  test(`eval-attach fake ${world}: the holder reinstalls after a blocked top-level protected navigation`, async (t) => {
+    const tab = { targetId: 'TAB', url: 'http://example.test/', loaderId: 'INITIAL' };
+    const failed = 'https://seven.sliccy.ai/private';
+    let wire;
+    const { backend, held } = await recoveryHolder(
+      t,
+      tab,
+      {
+        intercept(_message, send) {
+          wire = send;
+          return false;
+        },
+      },
+      world,
+      ['--match', '*://*/*']
+    );
+    await held.event('message', (e) => e.loaderId === 'INITIAL');
+    const client = backend.calls.find(installs).sessionId;
+    const guard = backend.calls.find(
+      (c) => c.method === 'Fetch.enable' && c.target === 'TAB'
+    ).sessionId;
+    const sessions = [client, guard];
+    const broadcast = (method, params) => {
+      for (const sessionId of sessions) wire({ method, params, sessionId });
+    };
+    const announce = () =>
+      wire({
+        method: 'Target.targetInfoChanged',
+        params: {
+          targetInfo: { type: 'page', targetId: tab.targetId, url: tab.url, attached: true },
+        },
+      });
+    const start = (url, loaderId) =>
+      broadcast('Page.frameStartedNavigating', {
+        frameId: 'TAB',
+        url,
+        loaderId,
+        navigationType: 'differentDocument',
+      });
+    start(failed, 'BLOCKED');
+    const request = { url: failed, method: 'GET', headers: {} };
+    broadcast('Network.requestWillBeSent', {
+      frameId: 'TAB',
+      loaderId: 'BLOCKED',
+      requestId: 'BLOCKED',
+      type: 'Document',
+      documentURL: failed,
+      request,
+      initiator: { type: 'other' },
+      timestamp: 1,
+      wallTime: 1,
+    });
+    wire({
+      method: 'Fetch.requestPaused',
+      sessionId: guard,
+      params: {
+        requestId: 'PAUSE',
+        networkId: 'BLOCKED',
+        resourceType: 'Document',
+        frameId: 'TAB',
+        request,
+      },
+    });
+    const decision = await until(() =>
+      backend.calls.find((c) => c.sessionId === guard && c.params?.requestId === 'PAUSE')
+    );
+    assert.equal(decision.method, 'Fetch.failRequest');
+    assert.equal(decision.params.errorReason, 'BlockedByClient');
+    broadcast('Network.loadingFailed', {
+      requestId: 'BLOCKED',
+      type: 'Document',
+      timestamp: 1,
+      errorText: 'net::ERR_BLOCKED_BY_CLIENT',
+    });
+    const sealed = backend.calls.length;
+    backend.navigate(tab, 'chrome-error://chromewebdata/', 'SEALED', { unreachableUrl: failed });
+    announce();
+    await held.event('refused', (e) => e.reason === 'guard' && e.tab === 'TAB');
+    await until(() =>
+      backend.calls
+        .slice(sealed)
+        .some((c) => c.method === 'Page.getFrameTree' && c.sessionId === client)
+    );
+    assert.equal(worldCalls(backend.calls.slice(sealed)).length, 0);
+    for (const loader of ['x', 'y', 'z']) {
+      const url = `http://example.test/?${loader}`;
+      start(url, loader);
+      backend.navigate(tab, url, loader, { sessions });
+      announce();
+      const ready = await held.event('document-ready', (e) => e.loaderId === loader);
+      assert.equal(ready.url, tab.url);
+      assert.equal(
+        (await held.event('message', (e) => e.loaderId === loader)).payload,
+        'installed'
+      );
+    }
+    held.child.stdin.end();
+    assert.equal((await held.ended).code, 0);
+    assert.deepEqual(
+      backend.calls.filter(installs).map((c) => c.params.uniqueContextId),
+      ['INITIAL', 'x', 'y', 'z'].map(
+        (loader) => `${world === 'main' ? 'default' : 'world'}:TAB:${loader}`
+      )
+    );
+    assert.ok(!backend.calls.some((c) => c.params?.uniqueContextId?.endsWith(':SEALED')));
+    assert.ok(!held.events().some((e) => e.loaderId === 'SEALED' || e.reason === 'installation'));
+  });
 }
