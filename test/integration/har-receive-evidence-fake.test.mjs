@@ -37,10 +37,9 @@ tls.connect = (...args) => {
 const { default: assert } = await import('node:assert/strict');
 const { EventEmitter } = await import('node:events');
 const { after, default: test } = await import('node:test');
-const { forcedEvidence, forcedEvidenceLine, holderEvents } = await import(
-  './har-receive-evidence.mjs'
-);
-const { receiveProxy, textFrame } = await import('./receive-proxy.mjs');
+const { forcedEvidence, forcedEvidenceLine, forcedInjection, frameTreeRead, holderEvents } =
+  await import('./har-receive-evidence.mjs');
+const { OVERSIZED, receiveProxy, textFrame } = await import('./receive-proxy.mjs');
 await import('./watchdog.mjs');
 
 after(() => {
@@ -97,6 +96,7 @@ function upgraded(socket, onOpen) {
 
 async function fakeBrowser() {
   const sockets = new Set();
+  const seen = [];
   let hang = () => false;
   const server = net.createServer((socket) => {
     sockets.add(socket);
@@ -107,6 +107,7 @@ async function fakeBrowser() {
         'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n'
       );
       const read = frames((message) => {
+        seen.push(message);
         if (hang(message)) return;
         const reply = { id: message.id, result: {} };
         if (message.sessionId) reply.sessionId = message.sessionId;
@@ -119,6 +120,7 @@ async function fakeBrowser() {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   return {
     port: server.address().port,
+    seen,
     hang(when) {
       hang = when;
     },
@@ -136,6 +138,8 @@ async function fakeBrowser() {
 async function fakeHolder(port) {
   const socket = net.connect(port, '127.0.0.1');
   socket.on('error', () => {});
+  const raw = [];
+  socket.on('data', (chunk) => raw.push(chunk));
   const replies = new Map();
   let next = 0;
   await new Promise((resolve) => {
@@ -162,6 +166,7 @@ async function fakeHolder(port) {
       );
       return reply;
     },
+    received: () => Buffer.concat(raw),
     destroy: () => socket.destroy(),
   };
 }
@@ -406,4 +411,145 @@ test('forced evidence before the rule uses the failure time as zero, and a broke
   assert.equal(found.lastFrameTreeBeforeRule, null);
   assert.equal(found.unansweredCount, 0);
   assert.match(forcedEvidenceLine({}), /^forced evidence unavailable: /);
+});
+
+const OLD_ROW = (proxy) => proxy.injectOn(frameTreeRead);
+const ROWS = [
+  ['old', OLD_ROW],
+  ['new', forcedInjection],
+];
+
+async function rig() {
+  const browser = await fakeBrowser();
+  allowed.add(browser.port);
+  const proxy = await receiveProxy(`ws://127.0.0.1:${browser.port}/devtools/browser/fake`);
+  allowed.add(proxy.port);
+  const holder = await fakeHolder(proxy.port);
+  const close = async () => {
+    holder.destroy();
+    await proxy.close();
+    await browser.close();
+  };
+  return { browser, proxy, holder, close };
+}
+
+async function documentPause(browser, proxy) {
+  browser.emit({
+    method: 'Fetch.requestPaused',
+    sessionId: GUARD,
+    params: {
+      requestId: 'interception-3',
+      resourceType: 'Document',
+      request: { url: 'http://seven.sliccy.ai:1/doc' },
+    },
+  });
+  await within(
+    'the document pause',
+    5000,
+    proxy.withheldMatching((message) => message.params?.resourceType === 'Document')
+  );
+}
+
+const reads = (browser) => browser.seen.filter(frameTreeRead).map((message) => message.id);
+const endsOversized = (bytes) => bytes.subarray(-OVERSIZED.length).equals(OVERSIZED);
+
+async function outstandingOrdering(arm) {
+  const { browser, proxy, holder, close } = await rig();
+  try {
+    await holder.send('Page.getFrameTree', RECORDING);
+    proxy.withhold((message) => typeof message.method === 'string');
+    browser.hang(frameTreeRead);
+    holder.send('Page.getFrameTree', RECORDING);
+    const [connection] = proxy.connections;
+    await recorded(connection, 2);
+    await documentPause(browser, proxy);
+    await delay(10);
+    const outcome = await within('the injection', 200, arm(proxy)).then(
+      (found) => found,
+      (error) => error
+    );
+    await delay(25);
+    const received = holder.received().length;
+    browser.emit({ id: 2, sessionId: RECORDING, result: {} });
+    await delay(25);
+    return {
+      outcome,
+      connection,
+      reads: reads(browser),
+      oversized: endsOversized(holder.received()),
+      lateReplyForwarded: holder.received().length !== received,
+    };
+  } finally {
+    await close();
+  }
+}
+
+async function sentOrdering(arm) {
+  const { browser, proxy, holder, close } = await rig();
+  try {
+    await holder.send('Page.getFrameTree', RECORDING);
+    proxy.withhold((message) => typeof message.method === 'string');
+    const [connection] = proxy.connections;
+    await documentPause(browser, proxy);
+    let fired = false;
+    const injection = arm(proxy);
+    injection.then(() => {
+      fired = true;
+    });
+    await delay(25);
+    const firedBeforeRead = fired || Boolean(connection.injected);
+    holder.send('Page.getFrameTree', RECORDING);
+    const outcome = await within('the injection', 1000, injection).then(
+      (found) => found,
+      (error) => error
+    );
+    await delay(25);
+    return {
+      firedBeforeRead,
+      outcome,
+      connection,
+      reads: reads(browser),
+      oversized: endsOversized(holder.received()),
+    };
+  } finally {
+    await close();
+  }
+}
+
+test('the old forced row misses a frame-tree read outstanding at registration and the new row injects on it', async () => {
+  const results = {};
+  for (const [name, arm] of ROWS) results[name] = await outstandingOrdering(arm);
+  const { old, new: fixed } = results;
+  assert.equal(old.outcome?.message, 'the injection timed out after 200ms');
+  assert.equal(old.connection.injected, null);
+  assert.equal(old.connection.frozen, false);
+  assert.equal(old.oversized, false);
+  assert.deepEqual(old.reads, [1, 2]);
+  assert.ok(!(fixed.outcome instanceof Error), String(fixed.outcome?.message));
+  assert.equal(fixed.outcome.outstanding, true);
+  assert.equal(fixed.outcome.connection, fixed.connection);
+  assert.equal(fixed.outcome.message.id, 2);
+  assert.equal(fixed.outcome.message.method, 'Page.getFrameTree');
+  assert.equal(fixed.outcome.message.sessionId, RECORDING);
+  assert.equal(fixed.connection.frozen, true);
+  assert.equal(fixed.connection.injected.bytes, OVERSIZED.length);
+  assert.equal(fixed.connection.fromHolder.after, 0);
+  assert.equal(fixed.oversized, true);
+  assert.equal(fixed.lateReplyForwarded, false);
+  assert.deepEqual(fixed.reads, [1, 2]);
+});
+
+test('both forced rows wait past an answered frame-tree read and inject on a read sent after registration without forwarding it', async () => {
+  for (const [name, arm] of ROWS) {
+    const found = await sentOrdering(arm);
+    assert.equal(found.firedBeforeRead, false, name);
+    assert.ok(!(found.outcome instanceof Error), `${name}: ${found.outcome?.message}`);
+    assert.equal(found.outcome.outstanding, false, name);
+    assert.equal(found.outcome.message.id, 2, name);
+    assert.equal(found.outcome.connection, found.connection, name);
+    assert.equal(found.connection.frozen, true, name);
+    assert.equal(found.connection.fromHolder.after, 0, name);
+    assert.equal(found.oversized, true, name);
+    assert.deepEqual(found.reads, [1], name);
+  }
 });

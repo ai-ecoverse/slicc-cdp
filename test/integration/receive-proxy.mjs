@@ -194,6 +194,7 @@ export async function receiveProxy(upstreamUrl) {
               at: Date.now(),
               reply: null,
               err: false,
+              message,
             };
             connection.timeline.push(entry);
             pending.set(id, entry);
@@ -296,13 +297,32 @@ export async function receiveProxy(upstreamUrl) {
         clearTimeout(timer);
       }
     },
-    injectOn(when, bytes = OVERSIZED) {
+    injectOn(when, bytes = OVERSIZED, { outstanding = false } = {}) {
+      const open = outstanding
+        ? connections
+            .filter((connection) => !connection.frozen && !connection.closed)
+            .flatMap((connection) =>
+              connection.timeline
+                .filter((entry) => entry.reply === null && when(entry.message, connection))
+                .map((entry) => ({ connection, message: entry.message, at: entry.at }))
+            )
+            .sort((a, b) => a.at - b.at)
+            .at(-1)
+        : undefined;
+      if (open) {
+        inject(open.connection, bytes);
+        return Promise.resolve({
+          connection: open.connection,
+          message: open.message,
+          outstanding: true,
+        });
+      }
       return settled((resolve) => {
         rules.push({
           when,
           act: (found) => {
             inject(found.connection, bytes);
-            resolve(found);
+            resolve({ ...found, outstanding: false });
           },
         });
       });

@@ -8,6 +8,7 @@ import { chromeTest as test } from './chrome-policy.mjs';
 import {
   counts,
   forcedEvidenceLine,
+  forcedInjection,
   holderEvents,
   holderTimeline,
 } from './har-receive-evidence.mjs';
@@ -166,6 +167,7 @@ function line(report) {
     `checkpointEntries=${report.checkpointEntries}`,
     `archiveEntries=${report.archiveEntries}`,
     `stoppedEntries=${report.stoppedEntries}`,
+    `injectionTrigger=${report.injectionTrigger}`,
     `bytesFromHolderAfterInjection=${report.after}`,
     `settleMs=${report.settleMs}`,
   ].join(' ');
@@ -330,11 +332,8 @@ async function scenario(mode) {
     const started = Date.now();
     if (mode === 'forced') {
       evidence.marks.rule = Date.now();
-      await within(
-        'the injection',
-        30000,
-        proxy.injectOn((message) => message.method === 'Page.getFrameTree')
-      );
+      const injected = await within('the injection', 30000, forcedInjection(proxy));
+      report.injectionTrigger = injected.outstanding ? 'outstanding' : 'sent';
     } else {
       stopRequestedAt = Date.now();
       const stop = await harCommand(browser.wsUrl, ['har-stop'], home);
