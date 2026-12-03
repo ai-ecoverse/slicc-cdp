@@ -791,7 +791,8 @@ row(
         .filter(
           (line) =>
             !line.startsWith('crates/cdp-client/src/receive_limit_test.rs:') &&
-            !line.startsWith('crates/cdp-client/src/recording_close_test.rs:')
+            !line.startsWith('crates/cdp-client/src/recording_close_test.rs:') &&
+            !line.startsWith('crates/cdp-client/src/transport_error_test.rs:')
         )
         .sort(),
       [
