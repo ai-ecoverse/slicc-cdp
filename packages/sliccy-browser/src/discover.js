@@ -1,4 +1,4 @@
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { open, readdir, readFile, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -7,6 +7,12 @@ const CLI_MAX_STDOUT = 1_000_000;
 const PROBE_TIMEOUT_MS = 500;
 const PROFILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 const FALLBACK_PORT = 9222;
+const NPM_SHIM_TARGETS = [
+  'node_modules\\@ai-ecoverse\\slicc\\bin\\slicc.js',
+  '..\\@ai-ecoverse\\slicc\\bin\\slicc.js',
+];
+const NPM_SHIM_MAX_BYTES = 4096;
+const ABSOLUTE_DIR = { '/': /^\//u, '\\': /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/u };
 
 function nonempty(value) {
   if (typeof value !== 'string') return undefined;
@@ -146,6 +152,93 @@ export async function loadSpawn() {
   return mod.spawn;
 }
 
+function npmShimBody(target) {
+  return [
+    '@ECHO off',
+    'GOTO start',
+    ':find_dp0',
+    'SET dp0=%~dp0',
+    'EXIT /b',
+    ':start',
+    'SETLOCAL',
+    'CALL :find_dp0',
+    '',
+    'IF EXIST "%dp0%\\node.exe" (',
+    '  SET "_prog=%dp0%\\node.exe"',
+    ') ELSE (',
+    '  SET "_prog=node"',
+    '  SET PATHEXT=%PATHEXT:;.JS;=;%',
+    ')',
+    '',
+    `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\${target}" %*`,
+    '',
+  ].join('\r\n');
+}
+
+function absolutePathDirs(env) {
+  const key = Object.keys(env)
+    .sort()
+    .find((name) => name.toUpperCase() === 'PATH');
+  return String((key && env[key]) ?? '')
+    .split(path.delimiter)
+    .map((entry) => entry.replaceAll('"', ''))
+    .filter((entry) => ABSOLUTE_DIR[path.sep].test(entry));
+}
+
+async function isFile(file) {
+  try {
+    return (await stat(file)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function readShim(file) {
+  try {
+    const handle = await open(file, 'r');
+    try {
+      const buffer = Buffer.alloc(NPM_SHIM_MAX_BYTES);
+      const { bytesRead } = await handle.read(buffer, 0, NPM_SHIM_MAX_BYTES, 0);
+      return buffer.subarray(0, bytesRead);
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+async function npmShimCommand(dir, shim, dirs) {
+  const body = await readShim(shim);
+  const target = NPM_SHIM_TARGETS.find((name) => body?.equals(Buffer.from(npmShimBody(name))));
+  if (target === undefined) {
+    return { ok: false, reason: 'slicc.cmd is not the npm shim of @ai-ecoverse/slicc' };
+  }
+  const script = path.join(dir, ...target.split('\\'));
+  if (!(await isFile(script))) {
+    return { ok: false, reason: 'slicc.cmd names a missing @ai-ecoverse/slicc bin/slicc.js' };
+  }
+  for (const where of [dir, ...dirs]) {
+    const node = path.join(where, 'node.exe');
+    if (await isFile(node)) return { ok: true, command: node, args: [script] };
+  }
+  return { ok: false, reason: 'slicc.cmd needs node.exe, and none is on PATH' };
+}
+
+export async function resolveSliccCommand(options = {}) {
+  if ((options.platform ?? process.platform) !== 'win32') {
+    return { ok: true, command: 'slicc', args: [] };
+  }
+  const dirs = absolutePathDirs(options.env ?? process.env);
+  for (const dir of dirs) {
+    const program = path.join(dir, 'slicc.exe');
+    if (await isFile(program)) return { ok: true, command: program, args: [] };
+    const shim = path.join(dir, 'slicc.cmd');
+    if (await isFile(shim)) return npmShimCommand(dir, shim, dirs);
+  }
+  return { ok: false, reason: 'slicc not on PATH' };
+}
+
 async function runSliccBrowsers(options) {
   let spawnImpl = options.spawn;
   if (spawnImpl === undefined) {
@@ -159,10 +252,12 @@ async function runSliccBrowsers(options) {
   const timeoutMs = options.cliTimeoutMs ?? CLI_TIMEOUT_MS;
   const maxBytes = options.cliMaxStdout ?? CLI_MAX_STDOUT;
   const env = options.env ?? process.env;
+  const launch = await resolveSliccCommand({ env, platform: options.platform });
+  if (!launch.ok) return launch;
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawnImpl('slicc', ['browsers', '--json'], {
+      child = spawnImpl(launch.command, [...launch.args, 'browsers', '--json'], {
         stdio: ['ignore', 'pipe', 'ignore'],
         env,
         shell: false,
