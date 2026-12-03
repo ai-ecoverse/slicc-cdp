@@ -105,6 +105,55 @@ impl Drop for EnvGuard {
     }
 }
 
+#[cfg(unix)]
+static CHILDREN_ENDED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(unix)]
+extern "C" fn child_ended(_: libc::c_int) {
+    CHILDREN_ENDED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+struct ChildEnds {
+    previous: libc::sigaction,
+}
+
+#[cfg(unix)]
+impl ChildEnds {
+    fn count() -> Self {
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = child_ended as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART | libc::SA_NOCLDSTOP;
+        let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+            assert_eq!(libc::sigaction(libc::SIGCHLD, &action, &mut previous), 0);
+        }
+        Self { previous }
+    }
+
+    fn seen(&self) -> usize {
+        CHILDREN_ENDED.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn reach(&self, want: usize) -> usize {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while self.seen() < want && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        self.seen()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ChildEnds {
+    fn drop(&mut self) {
+        unsafe {
+            libc::sigaction(libc::SIGCHLD, &self.previous, std::ptr::null_mut());
+        }
+    }
+}
+
 #[test]
 fn two_commands_within_ttl_spawn_slicc_once() {
     let _lock = env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -165,6 +214,7 @@ fn two_commands_within_ttl_spawn_slicc_once() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
 #[test]
 fn hanging_slicc_costs_timeout_once_across_commands() {
     let _lock = env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -173,14 +223,9 @@ fn hanging_slicc_costs_timeout_once_across_commands() {
     std::fs::create_dir_all(&home).unwrap();
     let _env = EnvGuard::isolate(&home);
     let cache = root.join("browsers-discovery.json");
-    let count = root.join("count");
-    let slicc = fake_slicc(
-        &root,
-        &format!(
-            "#!/bin/sh\nprintf . >> '{}' || true\n/bin/sleep 5\n",
-            count.display()
-        ),
-    );
+    let slicc = fake_slicc(&root, "#!/bin/sh\n/bin/sleep 5\n");
+    let ends = ChildEnds::count();
+    let before = ends.seen();
     let timeout = Duration::from_millis(200);
     let started = std::time::Instant::now();
     let first =
@@ -196,6 +241,7 @@ fn hanging_slicc_costs_timeout_once_across_commands() {
         read_browsers_cache(&cache, std::time::SystemTime::now()),
         BrowsersCache::Negative
     );
+    assert_eq!(ends.reach(before + 1), before + 1, "the first command did not end exactly one slicc");
     let started = std::time::Instant::now();
     let second =
         attached_with(Some(&slicc), Some(&cache), timeout, CLI_MAX_STDOUT, &mut |_| {
@@ -208,7 +254,7 @@ fn hanging_slicc_costs_timeout_once_across_commands() {
         "second command still paid for slicc: {:?}",
         started.elapsed()
     );
-    assert_eq!(std::fs::read_to_string(&count).unwrap().len(), 1);
+    assert_eq!(ends.seen(), before + 1, "the second command ran slicc");
     let _ = std::fs::remove_dir_all(&root);
 }
 
