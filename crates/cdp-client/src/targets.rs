@@ -1,7 +1,8 @@
 use crate::protected::{Opener, Protected};
 use serde_json::Value;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{btree_map, BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 fn id_of(info: &Value) -> Option<&str> {
     info.get("targetId").and_then(Value::as_str)
@@ -32,9 +33,16 @@ impl Verdicts {
     }
 }
 
+struct AbsenceCheck {
+    page: String,
+    target: String,
+    confirmed: Rc<Cell<bool>>,
+}
+
 #[derive(Default)]
 pub(super) struct Targets {
     infos: BTreeMap<String, Value>,
+    absence_checks: BTreeMap<String, AbsenceCheck>,
     changed: BTreeSet<String>,
     lifetimes: BTreeMap<String, u64>,
     next_lifetime: u64,
@@ -52,7 +60,26 @@ impl Targets {
         self.infos.values()
     }
 
+    pub(super) fn check_absence(&mut self, id: &str, target: &str, page: &str) -> Rc<Cell<bool>> {
+        let new = || AbsenceCheck { page:page.into(), target:target.into(), confirmed:Rc::default() };
+        let check = self.absence_checks.entry(id.into()).or_insert_with(new);
+        if check.page != page || check.target != target { *check = new(); }
+        check.confirmed.clone()
+    }
+
+    pub(super) fn absent_from(&self, id: &str, page: &str) -> bool {
+        let confirmed = |id: &str| self.absence_checks.get(id).filter(|check| check.page == page && check.confirmed.get());
+        confirmed(id).is_some_and(|check| check.target == id || confirmed(&check.target).is_some())
+    }
+
+    pub(super) fn seen(&mut self, id: &str) {
+        if let Some(check) = self.absence_checks.remove(id) {
+            if check.target != id { self.absence_checks.remove(&check.target); }
+        }
+    }
+
     pub(super) fn insert(&mut self, key: String, info: Value) -> Option<Value> {
+        self.seen(&key);
         if !self.lifetimes.contains_key(&key) {
             self.next_lifetime += 1;
             self.lifetimes.insert(key.clone(), self.next_lifetime);
@@ -65,6 +92,7 @@ impl Targets {
     }
 
     pub(super) fn remove(&mut self, key: &str) -> Option<Value> {
+        self.absence_checks.retain(|id, check| id != key && check.page != key && check.target != key);
         self.lifetimes.remove(key);
         self.revisions.remove(key);
         self.verdicts.get_mut().remove(key);
@@ -179,6 +207,30 @@ impl FrameOwners {
             }
         }
         self.bound = documents;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Targets;
+
+    #[test]
+    fn a_new_frame_or_target_observation_invalidates_even_an_in_flight_absence_check() {
+        for seen in ["IFRAME", "FRAME"] {
+            let mut targets = Targets::default();
+            let target = targets.check_absence("IFRAME", "IFRAME", "PAGE");
+            let alias = targets.check_absence("FRAME", "IFRAME", "PAGE");
+            alias.set(true);
+            assert!(!targets.absent_from("FRAME", "PAGE"));
+            target.set(true);
+            assert!(targets.absent_from("FRAME", "PAGE"));
+            assert!(!targets.absent_from("FRAME", "OTHER"));
+            targets.seen(seen);
+            target.set(true);
+            alias.set(true);
+            assert!(!targets.absent_from("FRAME", "PAGE"));
+            assert!(!targets.absent_from("IFRAME", "PAGE"));
+        }
     }
 }
 

@@ -57,6 +57,7 @@ impl Cdp {
     }
 
     pub(super) fn note_child_seal(&mut self, id: &str, frame: &Value, child: bool) {
+        self.targets.seen(id);
         if let Some(class) = self.sealed_frame(frame, child).filter(|_| child) {
             self.sealed_children.insert(id.to_string(), class.class.origin.unwrap_or_default());
         } else { self.sealed_children.remove(id); }
@@ -113,8 +114,7 @@ impl Cdp {
 
     pub(super) fn sealed_event_session(&self, session: &str) -> bool {
         self.session_target(session).is_some_and(|target| self.sealed_session(session) || self.pending_seals(&target).next().is_some()
-            || self.sealed_children.keys().any(|frame| self.page_scope_owner(frame).as_deref() == Some(&target)
-                || self.frame_sessions.iter().any(|(peer, ids)| ids.contains(frame) && self.session_target(peer).as_deref() == Some(&target))))
+            || self.sealed_children.keys().any(|frame| !self.targets.absent_from(frame, &target) && self.lock_frame_owned(frame, &target)))
     }
 
     pub(super) fn mixed_control(&self, method: &str, session: &str, params: &Value) -> bool {
@@ -133,7 +133,42 @@ impl Cdp {
             && self.frame_verified(id) && !self.sealed_children.contains_key(id) && !self.pending_seals(&target).any(|(_, frame, _)| frame == id))
     }
 
-    pub(super) fn document_locked(&self, session: &str) -> bool {
+    fn lock_frame_owned(&self, id: &str, page: &str) -> bool {
+        self.documents.get(page).is_some_and(|doc| doc.frame_id == id) || self.page_scope_owner(id).as_deref() == Some(page)
+            || self.frame_sessions.iter().any(|(peer, ids)| ids.contains(id) && self.session_target(peer).as_deref() == Some(page))
+    }
+
+    fn lock_frame(&self, id: &str, page: &str) -> bool {
+        self.frame_protected(id) && !self.targets.get(id).is_some_and(|i| self.extension_iframe(i)) && self.lock_frame_owned(id, page)
+    }
+
+    fn lock_iframe(&self, id: &str, child: &Value, page: &str) -> bool {
+        child["type"] == "iframe" && !self.extension_iframe(child)
+            && child["parentFrameId"].as_str().is_some_and(|parent| self.lock_frame_owned(parent, page))
+            && (self.protected_targets.contains(id) || self.info_protected(child))
+    }
+
+    pub(super) fn remote_lock_members(&self, page: &str) -> BTreeMap<String, String> {
+        let mut members = BTreeMap::new();
+        let remote: BTreeSet<_> = (&self.targets).into_iter().filter(|(id, info)| info["type"] == "iframe"
+            && (self.lock_frame_owned(id, page) || info["parentFrameId"].as_str().is_some_and(|parent| self.lock_frame_owned(parent, page))))
+            .map(|(id, _)| id).collect();
+        for target in &remote { members.insert((*target).clone(), (*target).clone()); }
+        for (frame, target) in &self.iframe_own_frames {
+            if remote.contains(target) { members.insert(frame.clone(), target.clone()); }
+        }
+        for ((owner, frame), removal) in &self.removed_frames {
+            if owner == page {
+                if let document_order::FrameRemoval::IframeGone { target, .. } = removal {
+                    members.entry(target.clone()).or_insert_with(|| target.clone());
+                    members.entry(frame.clone()).or_insert_with(|| target.clone());
+                }
+            }
+        }
+        members
+    }
+
+    pub fn document_locked(&self, session: &str) -> bool {
         let Some(target) = self.session_target(session) else { return false };
         if self.sealed_event_session(session) || self.protected_root_navigation(session) { return true }
         let Some(info) = self.targets.get(&target) else { return false };
@@ -152,11 +187,8 @@ impl Cdp {
             || self.guard.data_document(&doc.url) && self.frames.get(&doc.frame_id).is_some_and(|known|
                 known.first() == Some(&doc.url) && known.iter().skip(2).any(|origin| matches!(origin.as_str(), "" | "null")))
         )) { return true }
-        let owned = |id: &str| root.is_some_and(|doc| doc.frame_id == id) || self.page_scope_owner(id).as_deref() == Some(&page)
-            || self.frame_sessions.iter().any(|(peer, ids)| ids.contains(id) && self.session_target(peer).as_deref() == Some(&page));
-        self.frame_parents.keys().any(|id| self.frame_protected(id) && owned(id) && !self.targets.get(id).is_some_and(|i| self.extension_iframe(i)))
-            || (&self.targets).into_iter().any(|(id, child)| child["type"] == "iframe" && !self.extension_iframe(child)
-                && child["parentFrameId"].as_str().is_some_and(owned) && (self.protected_targets.contains(id) || self.info_protected(child)))
+        self.frame_parents.keys().any(|id| !self.targets.absent_from(id, &page) && self.lock_frame(id, &page))
+            || (&self.targets).into_iter().any(|(id, child)| !self.targets.absent_from(id, &page) && self.lock_iframe(id, child, &page))
     }
 
     pub(super) fn lock_refuses_content(&self, method: &str, params: &Value, session: Option<&str>) -> bool {

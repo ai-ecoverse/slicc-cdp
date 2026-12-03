@@ -69,12 +69,12 @@ impl Cdp {
         if self.eval_attach_committed_root(session, loader).is_none() { return false }
         let Ok((_, state)) = self.page_scope_state(Some(session), false, true, None) else { return false };
         self.eval_attach_committed_root(session, loader).and_then(|id| state.frames.get(id)).is_some_and(|f| f[0] == loader && f[4].is_empty())
-            && !state.frames.keys().any(|id| self.sealed_children.contains_key(id))
+            && !self.document_locked(session) && !state.frames.keys().any(|id| self.sealed_children.contains_key(id))
     }
 
     pub fn eval_attach_replay_contexts(&mut self, session: &str, loader: &str) -> Result<Option<usize>, String> {
         let Some(root) = self.eval_attach_committed_root(session, loader) else { return Ok(None) };
-        if self.sealed_event_session(session) && (!self.frame_verified(root)
+        if self.document_locked(session) && (!self.frame_verified(root)
             || !self.eval_attach_recovered_root(session, loader)) { return Ok(None) }
         self.call("Runtime.disable", json!({}), Some(session))?;
         let from = self.events().len();

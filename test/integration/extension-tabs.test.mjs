@@ -231,6 +231,7 @@ for (const [label, start] of [
       async (run, fake) => {
         const opened = await run(['open', 'about:blank']);
         assert.equal(opened.code, 0, opened.stderr);
+        assert.ok(!fake.calls.some((call) => call.method === 'Runtime.evaluate'));
         const went = await run(['goto', driven]);
         assert.equal(went.code, 0, went.stderr);
         const shot = await run(['snapshot']);

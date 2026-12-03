@@ -145,7 +145,10 @@ test('page scope stops and discards unadmitted cast events', async () => {
     false,
     async (client, session, fake) => {
       const from = client.events.length;
-      await client.send('Runtime.evaluate', { expression: '0' }, session);
+      await assert.rejects(
+        client.send('Runtime.evaluate', { expression: '0' }, session),
+        /slicc: refused:/
+      );
       await until(
         () =>
           fake.calls.some(

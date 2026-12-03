@@ -4898,6 +4898,7 @@ impl Cdp {
     }
 
     fn note_parent(&mut self, frame_id: &str, parent: &str) {
+        self.targets.seen(frame_id);
         if parent.is_empty() { self.frame_parents.remove(frame_id); } else { self.frame_parents.insert(frame_id.to_string(), parent.to_string()); }
     }
 
@@ -5074,6 +5075,9 @@ impl Cdp {
         let mut params = value.get("params").cloned().unwrap_or(Value::Null);
         self.observe_document_order(&method, &params, session.as_deref());
         self.page_scope_changed(&method, &params, session.as_deref());
+        if method.starts_with("Page.") {
+            if let Some(id) = params["frameId"].as_str() { self.targets.seen(id); }
+        }
         if method == "Page.frameNavigated" {
             let frame = &mut params["frame"];
             self.record_frame_loader(frame);
@@ -5122,6 +5126,7 @@ impl Cdp {
             }
         }
         if method == "Runtime.executionContextCreated" {
+            if let Some(id) = params.pointer("/context/auxData/frameId").and_then(Value::as_str) { self.targets.seen(id); }
             if let (Some(session), Some(unique), Some(id)) = (session.as_ref(), params.pointer("/context/uniqueId").and_then(Value::as_str), params.pointer("/context/id").and_then(Value::as_i64)) {
                 let frame = params.pointer("/context/auxData/frameId").and_then(Value::as_str).unwrap_or("").to_string();
                 let loader = self.session_target(session).and_then(|target| self.document_versions.get(&(target, frame.clone())).cloned());
@@ -5428,11 +5433,8 @@ impl Cdp {
                         self.abandoned.remove(target);
                         self.cached_documents.remove(target);
                         self.crashed_targets.remove(target);
-                        let page = self.page_scope_owner(target).filter(|_| self.seal_epochs.contains_key(target) || self.failed_origin_reads.contains(target));
+                        self.note_destroyed_iframe(target);
                         for frame in self.own_frame_ids(target).map(str::to_string).collect::<Vec<_>>() {
-                            if let (Some(owner), Some(loader)) = (page.as_ref().filter(|owner| owner.as_str() != target), self.document_versions.get(&(target.to_string(), frame.clone()))) {
-                                self.removed_frames.insert((owner.clone(), frame.clone()), document_order::FrameRemoval::IframeGone { target:target.into(), loader:loader.clone() });
-                            }
                             self.frames.remove(&frame);
                             self.frame_loaders.remove(&frame);
                             self.frame_decisions.remove(&frame);

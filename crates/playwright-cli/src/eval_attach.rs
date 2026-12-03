@@ -206,7 +206,7 @@ impl Holder<'_> {
         let origin = text(frame, "securityOrigin");
         let requested = !child || self.same_origin && origin == chain[0].text("securityOrigin") || self.origins.iter().any(|wanted| wanted == origin);
         let withheld_here = child && crate::eval_frames::positive_origin(cdp, &frame["securityOrigin"]);
-        let reason = if child && (withheld_here || crate::eval_frames::verify(cdp, &chain).is_err()) { Some("guard") }
+        let reason = if child && (withheld_here || cdp.document_locked(&tab.session) || crate::eval_frames::verify(cdp, &chain).is_err()) { Some("guard") }
             else if !requested { Some("origin-not-requested") }
             else if child && origin != chain[0].text("securityOrigin") && !self.cross_origin { Some(crate::eval_frames::UNAVAILABLE) }
             else { None };
