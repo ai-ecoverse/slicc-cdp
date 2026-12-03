@@ -2,7 +2,7 @@ use super::*;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum FrameRemoval {
-    Remove((String, String)),
+    Remove { root: (String, String), epoch: u64 },
     IframeGone { target: String, loader: String },
 }
 
@@ -100,7 +100,7 @@ impl Cdp {
     pub(super) fn note_frame_removal(&mut self, target: &str, id: &str) {
         let Some(root) = self.documents.get(target).map(|doc| doc.frame_id.clone()) else { return };
         let Some(loader) = self.document_versions.get(&(target.to_string(), root.clone())).filter(|loader| frame_text_known(loader)).cloned() else { return };
-        self.removed_frames.insert((target.to_string(), id.to_string()), FrameRemoval::Remove((root, loader)));
+        self.removed_frames.insert((target.to_string(), id.to_string()), FrameRemoval::Remove { root: (root, loader), epoch: self.frame_epoch });
     }
 
     pub(super) fn note_destroyed_iframe(&mut self, target: &str) {
@@ -139,9 +139,10 @@ impl Cdp {
         let Some(target) = self.session_target(session) else { return };
         let main = &tree["frameTree"]["frame"];
         let Some(root) = root_loader(main).filter(|_| ordinary_document(&self.guard, main)) else { return };
+        let no_iframe_owner = |id: &str| self.targets.get(id).is_none() && self.iframe_own_frames.get(id).is_none();
         let removed = |owner: &str, peer: &str, id: &str, doc: &ObservedDocument| owner == target && peer == session && doc.frame.get("parentId").is_some()
             && match self.removed_frames.get(&(target.clone(), id.to_string())) {
-                Some(FrameRemoval::Remove(removed)) => removed == &root && self.targets.get(id).is_none() && self.iframe_own_frames.get(id).is_none(),
+                Some(FrameRemoval::Remove { root: removed, epoch }) => doc.epoch < *epoch && removed == &root && no_iframe_owner(id),
                 Some(FrameRemoval::IframeGone { loader, .. }) => doc.frame["loaderId"].as_str() == Some(loader),
                 None => false,
             };
@@ -150,10 +151,17 @@ impl Cdp {
         if !self.unchecked_documents.iter().any(|((owner, peer, id), doc)| private && owner == &target && doc.retirement.is_some() || removed(owner, peer, id, doc)) { return }
         let Some(frames) = tree_frames(tree) else { return };
         self.unchecked_documents.retain(|(owner, peer, id), doc| {
-            if owner != &target || frames.contains_key(id.as_str()) { return true }
+            if owner != &target { return true }
+            if let Some(frame) = frames.get(id.as_str()) {
+                if private && frame["loaderId"] == doc.frame["loaderId"] { doc.retirement = None; }
+                return true
+            }
             let receipt = self.removed_frames.get(&(owner.clone(), id.clone()));
             if removed(owner, peer, id, doc) { doc.retirement = Some(ChildRetirement { root:root.clone(), removal:receipt.cloned() }); }
-            !(private && doc.retirement.as_ref().is_some_and(|end| end.root == root && end.removal.as_ref().is_none_or(|proof| receipt == Some(proof))))
+            !(private && doc.retirement.as_ref().is_some_and(|end| end.root == root && match &end.removal {
+                Some(proof @ FrameRemoval::IframeGone { .. }) => receipt == Some(proof),
+                proof => no_iframe_owner(id) && proof.as_ref().is_none_or(|proof| receipt == Some(proof)),
+            }))
         });
     }
 
@@ -237,7 +245,7 @@ impl Cdp {
             let removed = &self.removed_frames;
             self.unchecked_documents.retain(|(owner, peer, id), observed| {
                 if owner == &target && !frames.contains_key(id.as_str()) && ordinary_document(guard, main) && ordinary_document(guard, &observed.frame)
-                    && matches!(removed.get(&(owner.clone(), id.clone())), Some(FrameRemoval::Remove(root)) if observed.root.as_ref() == Some(root) && root.0 == main_id && root.1 == main_loader) { return false }
+                    && matches!(removed.get(&(owner.clone(), id.clone())), Some(FrameRemoval::Remove { root, .. }) if observed.root.as_ref() == Some(root) && root.0 == main_id && root.1 == main_loader) { return false }
                 if owner == &target && !frames.contains_key(id.as_str()) && ordinary_document(guard, &observed.frame)
                     && main_epoch.is_some_and(|epoch| epoch > observed.epoch)
                     && observed.root.as_ref().is_some_and(|(root, loader)| root == main_id && loader != main_loader) { return false }

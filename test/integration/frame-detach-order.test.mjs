@@ -105,3 +105,62 @@ for (const shape of ['ordinary', 'opaque', 'error', 'reattached', 'present', 'ro
     });
   }
 }
+
+for (const repeated of [false, true]) {
+  test(`removal covers an opaque guard observation only until its next copy (repeated: ${repeated})`, async () => {
+    const page = { targetId: 'PAGE', url: 'https://ordinary.test/' };
+    const child = {
+      id: 'CHILD',
+      parentId: 'PAGE',
+      loaderId: 'LC',
+      url: 'https://ordinary.test/child',
+      securityOrigin: '://',
+    };
+    let guard;
+    let armed = false;
+    const fake = await fakeCdp({
+      intercept(message, send) {
+        if (message.method === 'Page.getFrameTree') guard = message.sessionId;
+        if (armed && message.method === 'Page.getNavigationHistory') {
+          armed = false;
+          const copy = () =>
+            send({ method: 'Page.frameNavigated', sessionId: guard, params: { frame: child } });
+          copy();
+          send({
+            method: 'Page.frameDetached',
+            sessionId: message.sessionId,
+            params: { frameId: 'CHILD', reason: 'remove' },
+          });
+          if (repeated) copy();
+        }
+        return false;
+      },
+    });
+    fake.targets.push(page);
+    const client = await guarded(fake.url, 'https://private.test', {
+      variant: 'prompt',
+      detachDelay: 0,
+    });
+    try {
+      const { sessionId } = await client.send('Target.attachToTarget', {
+        targetId: 'PAGE',
+        flatten: true,
+      });
+      await client.send('DOM.getDocument', {}, sessionId);
+      assert.ok(guard && guard !== sessionId);
+      armed = true;
+      await client.send('Page.getNavigationHistory', {}, sessionId);
+      const before = fake.calls.length;
+      const read = client.send('DOM.getDocument', {}, sessionId);
+      if (repeated) await assert.rejects(read, /slicc: refused:/);
+      else await read;
+      assert.equal(
+        fake.calls.slice(before).some((call) => call.method === 'DOM.getDocument'),
+        !repeated
+      );
+    } finally {
+      await client.close();
+      await fake.close();
+    }
+  });
+}
