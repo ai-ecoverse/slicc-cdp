@@ -106,6 +106,11 @@ impl Cdp {
         })
     }
 
+    pub(super) fn protected_root_navigation(&self, session: &str) -> bool {
+        self.session_target(session).and_then(|target| self.documents.get(&target))
+            .is_some_and(|doc| doc.navigating && self.guard.url(&doc.navigation_url))
+    }
+
     pub(super) fn sealed_event_session(&self, session: &str) -> bool {
         self.session_target(session).is_some_and(|target| self.sealed_session(session) || self.pending_seals(&target).next().is_some()
             || self.sealed_children.keys().any(|frame| self.page_scope_owner(frame).as_deref() == Some(&target)

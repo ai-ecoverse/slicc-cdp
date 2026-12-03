@@ -311,8 +311,8 @@ fn frame_carrier_event_data_text_plain_payload_is_forwarded_like_main() {
             "request": { "url": plain, "method": "GET", "headers": {} },
         }
     }));
-    assert!(!Cdp::params_carrier_protected(
-        &cdp.guard,
+    assert!(!crate::shield::event_urls_protected(
+        &cdp.guard, "Network.requestWillBeSent",
         &json!({
             "requestId": "R-DATA",
             "type": "Other",

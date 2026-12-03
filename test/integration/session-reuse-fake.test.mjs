@@ -162,7 +162,10 @@ test('a fresh sealed subscription delivers the recovery request and ordinary eve
     ],
     ['Log.entryAdded', { entry: { text: 'fixture-log' } }],
     ['DOM.documentUpdated', {}],
-    ['CSS.styleSheetAdded', { header: { styleSheetId: 'sheet', sourceURL: AFTER } }],
+    [
+      'CSS.styleSheetAdded',
+      { header: { styleSheetId: 'sheet', frameId: 'FRAME', origin: 'regular', sourceURL: '' } },
+    ],
     ['Audits.issueAdded', { issue: { code: 'ContentSecurityPolicyIssue' } }],
   ];
   const { client, emit } = await fixture(t, [tab], {
@@ -222,6 +225,25 @@ test('a fresh sealed subscription delivers the recovery request and ordinary eve
     )
   );
   assert.ok(!JSON.stringify(delivered).includes('not-for-delivery'));
+  const sheet = delivered.find((e) => e.method === 'CSS.styleSheetAdded');
+  assert.equal(sheet.params.header.origin, 'regular');
+  for (const fields of [
+    { origin: 'not-a-css-origin' },
+    { sourceURL: VAULT },
+    { sourceMapURL: VAULT },
+    { nested: { origin: VAULT } },
+  ]) {
+    const from = client.events.length;
+    emit({
+      method: sheet.method,
+      sessionId,
+      params: { header: { ...sheet.params.header, ...fields } },
+    });
+    await client.send('Page.getFrameTree', {}, sessionId);
+    assert.ok(
+      !client.events.slice(from).some((e) => e.method === sheet.method && e.sessionId === sessionId)
+    );
+  }
 });
 
 for (const detachEvent of [false, true]) {

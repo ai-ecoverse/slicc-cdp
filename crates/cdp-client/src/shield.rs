@@ -658,6 +658,8 @@ const SCT_ORIGINS: &[&str] = &["Embedded in certificate", "TLS extension", "OCSP
 #[derive(Clone, Copy)]
 enum LoadedScope {
     Any,
+    StyleSheetAdded,
+    StyleSheetHeader,
     SecurityDetails,
     Timestamps,
     Timestamp,
@@ -665,6 +667,11 @@ enum LoadedScope {
 
 pub fn loaded_urls_protected(guard: &Protected, value: &Value) -> bool {
     loaded_urls_in(guard, value, LoadedScope::Any)
+}
+
+pub fn event_urls_protected(guard: &Protected, method: &str, params: &Value) -> bool {
+    let scope = if method == "CSS.styleSheetAdded" { LoadedScope::StyleSheetAdded } else { LoadedScope::Any };
+    loaded_urls_in(guard, params, scope)
 }
 
 fn loaded_urls_in(guard: &Protected, value: &Value, scope: LoadedScope) -> bool {
@@ -677,6 +684,12 @@ fn loaded_urls_in(guard: &Protected, value: &Value, scope: LoadedScope) -> bool 
             if FREE_FORM.contains(&key.as_str()) {
                 return false;
             }
+            if matches!(scope, LoadedScope::StyleSheetHeader) {
+                if key == "origin" { return !matches!(item.as_str(), Some("regular" | "user-agent" | "injected" | "inspector")) }
+                if matches!(key.as_str(), "sourceURL" | "sourceMapURL") {
+                    return item.as_str().is_none_or(|url| !url.is_empty() && (guard.url(url) || guard.url(&web_socket_as_http(url))));
+                }
+            }
             if matches!(scope, LoadedScope::Timestamp) && key == "origin" && item.as_str().is_some_and(|text| SCT_ORIGINS.contains(&text)) {
                 return false;
             }
@@ -686,6 +699,7 @@ fn loaded_urls_in(guard: &Protected, value: &Value, scope: LoadedScope) -> bool 
                 }
             }
             let next = match (scope, key.as_str()) {
+                (LoadedScope::StyleSheetAdded, "header") => LoadedScope::StyleSheetHeader,
                 (_, "securityDetails") => LoadedScope::SecurityDetails,
                 (LoadedScope::SecurityDetails, "signedCertificateTimestampList") => LoadedScope::Timestamps,
                 _ => LoadedScope::Any,

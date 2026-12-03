@@ -1082,10 +1082,6 @@ impl Cdp {
         })
     }
 
-    fn params_carrier_protected(guard: &Protected, value: &Value) -> bool {
-        shield::loaded_urls_protected(guard, value)
-    }
-
     fn scrub_protected_child_frames(guard: &Protected, node: &mut Value, own: &BTreeMap<String, String>) {
         let Some(children) = node.get_mut("childFrames").and_then(Value::as_array_mut) else {
             return;
@@ -5507,13 +5503,13 @@ impl Cdp {
             }
             return false;
         }
-        let params = value.get("params").cloned().unwrap_or(Value::Null);
+        let params = &value["params"];
         if let Some(id) = params.get("requestId").and_then(|v| v.as_str()) {
             if self.requests.get(id) == Some(&true) || self.redirect_page_protected(value) {
                 return true;
             }
         }
-        shield::loaded_urls_protected(&self.guard, &params)
+        shield::event_urls_protected(&self.guard, method, params)
     }
 
     fn fail_seen_network(&mut self, value: &Value) {
@@ -5981,7 +5977,8 @@ impl Cdp {
             }
             return;
         }
-        if self.sealed_event_session(session) && self.guard.sealed_event(method) && !ordinary_destroy && !self.mixed_control(method, session, &value["params"]) { return }
+        if self.guard.sealed_event(method) && (self.protected_root_navigation(session)
+            || self.sealed_event_session(session) && !ordinary_destroy && !self.mixed_control(method, session, &value["params"])) { return }
         if value.get("method").and_then(Value::as_str).is_some_and(page_scope::content_event) {
             let session = value.get("sessionId").and_then(Value::as_str);
             if session.is_some_and(|session| self.guard_sessions.contains(session)) { return }
@@ -5989,13 +5986,13 @@ impl Cdp {
             self.checking_page_events = true;
             let verified = self.verify_page_scope(session).is_ok();
             self.checking_page_events = false;
-            if !verified || self.sealed_event_session(session.unwrap_or("")) { return }
+            if !verified || self.sealed_event_session(session.unwrap_or("")) || self.protected_root_navigation(session.unwrap_or("")) { return }
         }
         let key = (value.get("sessionId").and_then(Value::as_str).unwrap_or("").to_string(), value.pointer("/params/requestId").and_then(Value::as_str).unwrap_or("").to_string());
         let terminal = self.terminal_network.contains(&key);
         let late_ordinary = terminal && matches!(value["method"].as_str(), Some("Network.responseReceivedExtraInfo" | "Network.requestWillBeSentExtraInfo")) && self.ordinary_late_extra_info(&value);
         if value.get("method").and_then(Value::as_str).is_some_and(|method| method.starts_with("Network.") && method != "Network.responseReceivedExtraInfo") && terminal && !late_ordinary { return }
-        let guarded = self.blocked.contains(&key.0) || Self::params_carrier_protected(&self.guard, &value["params"]) || self.hidden(&value) || self.redirects.contains(&key.1);
+        let guarded = self.hidden(&value) || self.redirects.contains(&key.1);
         let sealed_urls = (method.starts_with("Page.") || method.starts_with("Network.")) && self.sealed_event_session(session)
             && !self.mixed_control(method, session, &value["params"]);
         let payload = self.failed_read_session(session) && (method.starts_with("Network.") || matches!(method, "Page.javascriptDialogOpening" | "Page.javascriptDialogClosed"))
@@ -6025,10 +6022,7 @@ impl Cdp {
             self.fail_seen_network(&value);
             return;
         }
-        if self.blocked.contains(value.get("sessionId").and_then(Value::as_str).unwrap_or(""))
-            || !value.get("method").and_then(Value::as_str).unwrap_or("").starts_with("Target.")
-                && Self::params_carrier_protected(&self.guard, &value["params"])
-        {
+        if self.blocked.contains(value.get("sessionId").and_then(Value::as_str).unwrap_or("")) {
             self.fail_seen_network(&value);
             return;
         }

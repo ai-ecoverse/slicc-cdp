@@ -283,6 +283,7 @@ async function guardBrowser(
     target,
     slot,
     siteIsolationOff,
+    sealedChild,
     ignoreCertificateErrors,
     signal,
     deadlineAt,
@@ -296,6 +297,7 @@ async function guardBrowser(
           ...browserArgs({
             privileged: privileged || extension,
             siteIsolationOff,
+            sealedChild,
             ignoreCertificateErrors,
           }),
           ...(extension ? ['--enable-unsafe-extension-debugging'] : []),
@@ -447,7 +449,8 @@ export async function runPartition(t, id) {
             return {};
           }
           const siteIsolationOff = vector.requires?.includes('siteIsolationOff') === true;
-          const key = `${slot}/${siteIsolationOff ? 'shared' : 'isolated'}`;
+          const sealedChild = vector.trigger.some((step) => step.sealedAttach === 'child');
+          const key = `${slot}/${sealedChild ? 'sealed-child' : siteIsolationOff ? 'shared' : 'isolated'}`;
           if (!browsers.has(key))
             browsers.set(
               key,
@@ -457,6 +460,7 @@ export async function runPartition(t, id) {
                 target,
                 slot,
                 siteIsolationOff,
+                sealedChild,
                 ignoreCertificateErrors: secure,
                 signal: t.signal,
                 deadlineAt: setupDeadline,
@@ -488,6 +492,7 @@ export async function runPartition(t, id) {
             'C5.continue-request',
             'C8.iframe-error',
             'C8.sealed-attach.burst',
+            'C8.protected-error-page',
             'C9.page-drivable',
           ].includes(vector.id)
             ? await guardDiagnostics(browser.wsUrl, { id: vector.id, target, variant, slot })

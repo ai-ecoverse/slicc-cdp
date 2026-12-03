@@ -211,6 +211,36 @@ fn boundary_pending_root_applies_to_target_peers() {
 }
 
 #[test]
+fn boundary_same_document_notice_cannot_replace_a_lagging_sealed_commit() {
+    let mut cdp = error_page_client();
+    observe_document(&mut cdp);
+    cdp.session_targets.insert("P".into(), "T".into());
+    let mut failed = own_error_frame("error-loader", POPUP_SEVEN);
+    failed["id"] = json!("F");
+    cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":failed}}));
+    cdp.absorb(json!({"method":"Page.navigatedWithinDocument","sessionId":"P","params":{"frameId":"F","url":"https://example.test/#fragment"}}));
+    for peer in ["S", "P"] {
+        let mark = cdp.events().len();
+        cdp.absorb(json!({"method":"Log.entryAdded","sessionId":peer,"params":{"entry":{"text":"replay"}}}));
+        assert_eq!(cdp.events().len(), mark, "{peer}");
+    }
+}
+
+#[test]
+fn boundary_navigation_to_a_protected_root_withholds_replay_before_commit() {
+    let mut cdp = error_page_client();
+    observe_document(&mut cdp);
+    cdp.absorb(json!({"method":"Page.frameStartedNavigating","sessionId":"G","params":{"frameId":"F","loaderId":"new","url":POPUP_SEVEN}}));
+    let mark = cdp.events().len();
+    cdp.absorb(json!({"method":"Audits.issueAdded","sessionId":"S","params":{"issue":{"code":"MixedContentIssue"}}}));
+    assert_eq!(cdp.events().len(), mark);
+    cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"G","params":{"frame":{"id":"F","loaderId":"new","url":POPUP_ORDINARY,"securityOrigin":"https://example.test"}}}));
+    let mark = cdp.events().len();
+    cdp.absorb(json!({"method":"Audits.issueAdded","sessionId":"S","params":{"issue":{"code":"MixedContentIssue"}}}));
+    assert_eq!(cdp.events().len(), mark + 1);
+}
+
+#[test]
 fn boundary_origin_failure_survives_unrelated_changes_and_incomplete_reads() {
     let mut cdp = Cdp::from_transport(Box::new(Pending { inbox:VecDeque::new(), answer: |call| if call["id"] != 1 { vec![json!({"id":call["id"],"result":{"frameTree":{"frame":{"id":"F","loaderId":"L","url":"about:blank","securityOrigin":""}}}})] } else { vec![
         json!({"method":"Page.frameAttached","sessionId":"OTHER","params":{"frameId":"other-child"}}),

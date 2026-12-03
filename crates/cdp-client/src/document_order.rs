@@ -35,7 +35,7 @@ impl Cdp {
             let url = params.get("url").and_then(Value::as_str).unwrap_or("");
             let (url, fragment) = url.split_once('#').map_or((url, String::new()), |(url, fragment)| (url, format!("#{fragment}")));
             for ((owner, _, frame), observed) in &mut self.unchecked_documents {
-                if owner == &target && frame == id {
+                if owner == &target && frame == id && !self.guard.error_page_url(observed.frame["url"].as_str().unwrap_or("")) {
                     observed.frame["url"] = json!(url);
                     observed.frame["urlFragment"] = json!(fragment);
                 }

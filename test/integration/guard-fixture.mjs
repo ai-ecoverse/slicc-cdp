@@ -52,6 +52,7 @@ export function browserStartup(launch, report = () => {}) {
 export function browserArgs({
   privileged = false,
   siteIsolationOff = false,
+  sealedChild = false,
   ignoreCertificateErrors = false,
 } = {}) {
   const hosts = [
@@ -85,7 +86,11 @@ export function browserArgs({
     '--disable-sync',
     '--password-store=basic',
     '--use-mock-keychain',
-    ...(siteIsolationOff ? ['--disable-site-isolation-trials'] : []),
-    `--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable${privileged ? '' : ',WebUIOmniboxPopup,WebUIOmniboxFullPopup,WebUIOmniboxAimPopup'}${siteIsolationOff ? ',IsolateOrigins,site-per-process' : ''}`,
+    ...(siteIsolationOff
+      ? ['--disable-site-isolation-trials']
+      : sealedChild
+        ? ['--site-per-process']
+        : []),
+    `--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable${sealedChild ? ',LocalNetworkAccessChecks,LocalNetworkAccessRestrictions,LocalNetworkAccessChecksWebRTC,PrivateNetworkAccessSendPreflights,PrivateNetworkAccessRespectPreflightResults' : ''}${privileged ? '' : ',WebUIOmniboxPopup,WebUIOmniboxFullPopup,WebUIOmniboxAimPopup'}${siteIsolationOff ? ',IsolateOrigins,site-per-process' : ''}`,
   ];
 }
