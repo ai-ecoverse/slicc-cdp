@@ -70,6 +70,7 @@ const DOCUMENT_CHAIN_DEPTH: usize = 8;
 const WAITER_SLICE: Duration = Duration::from_millis(5);
 const AUTO_ATTACH: &str = "slicc: refused: auto-attach is not supported by slicc-cdp\n";
 const FLATTEN: &str = "slicc: refused: attach with flatten: true\n";
+pub(crate) const BINDING_SCOPE: &str = "slicc: refused: Runtime.addBinding requires a non-empty name and a numeric executionContextId only\n";
 const PERSISTENT: &str = "slicc: refused: persistent page capabilities are not supported by slicc-cdp\n";
 pub const COOKIES: &str = "slicc: refused: cookies on seven's origin\n";
 pub const UNPLACEABLE: &str = "slicc: refused: a frame on this page is on an origin slicc can't place\n";
@@ -1423,6 +1424,7 @@ impl Cdp {
             self.check_recording()?;
             return result;
         }
+        let binding_context = session_id.filter(|_| method == "Runtime.addBinding").and_then(|s| self.subscription_context(s, &params));
         let mut checks = self.page_scope_admit_prepare(method, std::slice::from_ref(&params), &params, session_id, timeout, holder_debugger, retry_opt_in)?;
         #[cfg(test)]
         self.runtime_stage(method, "pin");
@@ -1454,7 +1456,7 @@ impl Cdp {
         #[cfg(test)]
         self.runtime_stage(method, "forward");
         let subscription = !holder_debugger && subscriptions::command(method);
-        let added = if subscription { self.start_subscription(method, &params, session_id.unwrap_or(""), &checks)? } else { None };
+        let added = if subscription { self.start_subscription(method, &params, session_id.unwrap_or(""), &checks, binding_context)? } else { None };
         let answer = if method.ends_with(".enable") && forwarded == method {
             self.exchange_reply_code(method, sent, session_id, timeout, false, missing_method)
         } else { self.raw_call_execution(&forwarded, sent, compile_session.as_deref().or(session_id), timeout, executed) };
@@ -1712,11 +1714,12 @@ impl Cdp {
         session_id: Option<&str>,
     ) -> Result<(), String> {
         let session_id = session_id.filter(|id| !id.is_empty());
+        if subscriptions::command(method) { return self.call(method, params, session_id).map(drop) }
         self.admit(method, &params, session_id)?;
         if matches!(method, "Target.createTarget" | "Target.attachToTarget") {
             return Err(format!("{method} must be a call, not a notify\n"));
         }
-        if subscriptions::command(method) || content_command(method, &params) == Some(true) {
+        if content_command(method, &params) == Some(true) {
             self.call(method, params, session_id)?;
             return Ok(());
         }
@@ -2148,7 +2151,6 @@ impl Cdp {
             if !checks.iter().any(|(known, _)| known == &target) {
                 let selected_frame = params.get("frameId").and_then(Value::as_str).map(str::to_string).or_else(|| {
                     ["contextId", "executionContextId", "uniqueContextId", "executionContextUniqueId", "executionContextName"].into_iter().find_map(|key| {
-                        if method == "Runtime.addBinding" && key == "executionContextName" { return None }
                         let value = params.get(key)?;
                         let label = if matches!(key, "contextId" | "executionContextId") { "id" } else if key == "executionContextName" { "name" } else { "unique" };
                         let value = value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string());
@@ -2176,7 +2178,6 @@ impl Cdp {
                 self.runtime_prepare_probe("blocking", json!({"blocked":self.blocked.contains(session)}));
                 if self.blocked.contains(session) { return Err(self.refusal()) }
                 for key in ["frameId", "contextId", "executionContextId", "uniqueContextId", "executionContextUniqueId", "executionContextName"] {
-                    if method == "Runtime.addBinding" && key == "executionContextName" { continue }
                     if let Some(value) = params.get(key) {
                         let frame = if key == "frameId" {
                             value.as_str().map(str::to_string)

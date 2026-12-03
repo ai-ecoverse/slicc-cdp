@@ -195,6 +195,7 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Debugger.getScriptSource',
         'Runtime.addBinding',
         'Runtime.removeBinding',
+        'Page.navigate',
         'Page.createIsolatedWorld',
         'Profiler.startPreciseCoverage',
         'Debugger.setSkipAllPauses',
@@ -203,7 +204,9 @@ test('every Rust CLI and client method has an explicit content policy', async ()
       events: [
         'Runtime.bindingCalled',
         'Runtime.executionContextCreated',
+        'Runtime.executionContextDestroyed',
         'Runtime.executionContextsCleared',
+        'Network.requestWillBeSent',
         'Debugger.scriptParsed',
         'Debugger.paused',
         'Debugger.resumed',
@@ -215,6 +218,10 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Page.frameStartedNavigating',
         'Target.attachedToTarget',
       ],
+    },
+    'worlds_test.rs': {
+      sent: ['Runtime.addBinding'],
+      events: ['Runtime.executionContextCreated', 'Runtime.executionContextDestroyed'],
     },
     'batch_test.rs': { sent: ['DOM.describeNode'], events: ['Page.frameNavigated'] },
     'fetch.rs': {

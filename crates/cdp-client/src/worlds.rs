@@ -82,13 +82,6 @@ impl Worlds {
         if Self::sensitive(method) && self.has_hidden(session) && method != "Runtime.addBinding" {
             return Some(REFUSAL);
         }
-        if method == "Runtime.addBinding" {
-            if !Self::selectors(params) && self.has_hidden(session) { return Some(REFUSAL) }
-            if let Some(name) = params["executionContextName"].as_str() {
-                if self.labels.iter().any(|(key, (_, label))| key.0 == session && label.as_deref() == Some(name) && self.ids.get(key) == Some(&true)) { return Some(REFUSAL) }
-                if !self.has_hidden(session) && !name.is_empty() { return None }
-            }
-        }
         if walk(params, &mut |key, value| {
             self.status(session, key, value) == Some(Some(true))
         }) {

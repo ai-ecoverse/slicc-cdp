@@ -199,6 +199,7 @@ fn extension_context_selectors_and_objects_never_reach_the_backend() {
             json!({"name":"extensionBinding","executionContextName":"world-7"}),
         ),
         ("Runtime.addBinding", json!({"name":"unscopedBinding"})),
+        ("Runtime.addBinding", json!({"name":"extensionBinding","executionContextId":7})),
         (
             "Runtime.queryObjects",
             json!({"prototypeObjectId":"extension-object"}),
@@ -255,9 +256,14 @@ fn extension_context_selectors_and_objects_never_reach_the_backend() {
         ),
     ] {
         let count = sent.borrow().len();
+        let reason = if method.starts_with("Debugger.") {
+            "slicc: refused: persistent page capabilities are not supported by slicc-cdp\n"
+        } else if method == "Runtime.addBinding" && params.get("executionContextId").is_none() {
+            crate::cdp::BINDING_SCOPE
+        } else { REFUSAL };
         assert_eq!(
             cdp.call(method, params, Some("S")).unwrap_err(),
-            if method.starts_with("Debugger.") { "slicc: refused: persistent page capabilities are not supported by slicc-cdp\n" } else { REFUSAL },
+            reason,
             "{method}"
         );
         assert_eq!(sent.borrow().len(), count, "{method} reached backend");
@@ -396,7 +402,7 @@ fn destroying_a_hidden_world_keeps_page_handles_but_not_stale_selectors() {
     assert_eq!(
         cdp.call(
             "Runtime.addBinding",
-            json!({"name":"late","executionContextName":"world-7"}),
+            json!({"name":"late","executionContextId":7}),
             Some("S")
         )
         .unwrap_err(),
