@@ -114,11 +114,16 @@ fn ordinary_subscriptions_deliver_replay_bindings_pauses_and_cleanup() {
 fn script_metadata_controls_both_parse_and_later_pause_delivery() {
     let ordinary = "https://example.test/resource.js";
     let mut observed = Vec::new();
-    for (embedder, symbols) in [(ordinary, ordinary), (POPUP_SEVEN, ordinary), (ordinary, POPUP_SEVEN)] {
+    for (alias, embedder, symbols) in [
+        (false, ordinary, ordinary),
+        (false, POPUP_SEVEN, ordinary),
+        (false, ordinary, POPUP_SEVEN),
+        (true, ordinary, ordinary),
+    ] {
         let (mut cdp, _, s, sent) = subscription_seed();
         cdp.call("Debugger.enable", json!({}), Some(&s)).unwrap();
         let mut parsed = subscription_script(&s, "replay", "https://example.test/display.js");
-        parsed["params"]["hasSourceURL"] = json!(true);
+        parsed["params"]["hasSourceURL"] = json!(alias);
         parsed["params"]["embedderName"] = json!(embedder);
         parsed["params"]["debugSymbols"] = json!([
             {"type":"EmbeddedDWARF"}, {"type":"ExternalDWARF","externalURL":symbols}
@@ -135,7 +140,7 @@ fn script_metadata_controls_both_parse_and_later_pause_delivery() {
             sent.borrow()[wire..].iter().filter(|c| c["sessionId"] == s && c["method"] == "Debugger.resume").count(),
         ));
     }
-    assert_eq!(observed, [(true, true, 0), (false, false, 1), (false, false, 1)]);
+    assert_eq!(observed, [(true, true, 0), (false, false, 1), (false, false, 1), (false, false, 1)]);
 }
 
 #[test]

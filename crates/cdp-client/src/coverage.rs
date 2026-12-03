@@ -59,6 +59,10 @@ pub(super) fn source(method: &str, params: &Value) -> Option<(Kind, String)> {
 
 impl Cdp {
     fn coverage_owner(&self, kind: Kind, session: &str, params: &Value) -> Option<Owner> {
+        let metadata = match kind { Kind::Script => params, Kind::Sheet => &params["header"] };
+        if metadata.get("hasSourceURL").is_some_and(|flag| flag.as_bool() != Some(false)) {
+            return None;
+        }
         let mut embedder = None;
         let mut symbol_urls = Vec::new();
         let (frame, world, url, map) = match kind {

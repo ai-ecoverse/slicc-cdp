@@ -4,8 +4,15 @@ fn coverage_sheet(s: &str, id: &str, frame: &str) -> Value {
     json!({"method":"CSS.styleSheetAdded","sessionId":s,"params":{"header":{"frameId":frame,"styleSheetId":id,"sourceURL":COVERAGE_URL,"origin":"regular"}}})
 }
 
+fn coverage_profiles(s: &str) -> [Value; 2] {
+    ["Profiler.consoleProfileStarted", "Profiler.consoleProfileFinished"].map(|method| {
+        json!({"method":method,"sessionId":s,"params":{"id":"profile","title":"ordinary profile","location":{"scriptId":"replay","lineNumber":0}}})
+    })
+}
+
 struct CoverageWire {
     peer: Box<dyn Transport>,
+    before_reply: fn(&Value) -> Option<Value>,
     inbox: VecDeque<String>,
 }
 
@@ -39,6 +46,7 @@ impl Transport for CoverageWire {
             }
             _ => return self.peer.send_text(text),
         };
+        if let Some(event) = (self.before_reply)(&msg) { self.inbox.push_back(event.to_string()); }
         self.inbox.push_back(json!({"sessionId":s,"id":msg["id"],"result":result}).to_string());
         Ok(())
     }
@@ -53,9 +61,13 @@ impl Transport for CoverageWire {
 }
 
 fn coverage_seed() -> (Cdp, Rc<RefCell<PopupState>>, String) {
+    coverage_seed_with(|_| None)
+}
+
+fn coverage_seed_with(before_reply: fn(&Value) -> Option<Value>) -> (Cdp, Rc<RefCell<PopupState>>, String) {
     let (mut cdp, state, s, _) = subscription_seed();
     let peer = std::mem::replace(&mut cdp.ws, Box::new(Pending { inbox: VecDeque::new(), answer: |_| vec![] }));
-    cdp.ws = Box::new(CoverageWire { peer, inbox: VecDeque::new() });
+    cdp.ws = Box::new(CoverageWire { peer, before_reply, inbox: VecDeque::new() });
     (cdp, state, s)
 }
 
@@ -117,6 +129,10 @@ fn css_coverage_does_not_need_a_client_debugger_or_binding() {
     assert_eq!(text["text"], "ordinary sheet");
     let css = cdp.call("CSS.stopRuleUsageTracking", json!({}), Some(&s)).unwrap();
     assert_eq!(css["ruleUsage"], json!([{"styleSheetId":"replay","startOffset":0,"endOffset":8,"used":true}]));
+    cdp.notify("CSS.disable", json!({}), Some(&s)).unwrap();
+    assert!(cdp.call("CSS.getStyleSheetText", json!({"styleSheetId":"replay"}), Some(&s)).is_err());
+    cdp.call("CSS.enable", json!({}), Some(&s)).unwrap();
+    assert_eq!(cdp.call("CSS.getStyleSheetText", json!({"styleSheetId":"replay"}), Some(&s)).unwrap(), text);
     assert!(!cdp.subscriptions.contains_key(&s));
 }
 
@@ -137,6 +153,53 @@ fn coverage_ordinary_stock_commands_read_only_published_sources_and_ranges() {
     for method in ["Profiler.stopPreciseCoverage", "Profiler.disable", "Debugger.disable", "CSS.disable", "DOM.disable"]
     {
         cdp.notify(method, json!({}), Some(&s)).unwrap();
+    }
+}
+
+#[test]
+fn coverage_requires_an_unaliased_script_or_sheet_even_with_an_ordinary_display_url() {
+    let (mut cdp, _, s) = coverage_seed_with(|msg| {
+        assert!(!matches!(msg["method"].as_str(), Some("Debugger.getScriptSource" | "CSS.getStyleSheetText")),
+            "unpublished source read forwarded: {msg}");
+        None
+    });
+    coverage_setup(&mut cdp, &s);
+    let mut script = subscription_script(&s, "current", COVERAGE_URL);
+    script["params"]["hasSourceURL"] = json!(true);
+    script["params"]["embedderName"] = json!(COVERAGE_URL);
+    let mut sheet = coverage_sheet(&s, "current", "T");
+    sheet["params"]["header"]["hasSourceURL"] = json!(true);
+    for (event, method, key) in [
+        (script, "Debugger.getScriptSource", "scriptId"),
+        (sheet, "CSS.getStyleSheetText", "styleSheetId"),
+    ] {
+        let mark = cdp.events.len();
+        cdp.absorb(event);
+        assert_eq!(cdp.events.len(), mark, "{method}");
+        assert!(cdp.call(method, json!({key:"current"}), Some(&s)).is_err());
+    }
+    coverage_sample(&mut cdp, &s, "replay");
+    let best = cdp.call("Profiler.getBestEffortCoverage", json!({}), Some(&s)).unwrap();
+    assert!(!best["result"].as_array().unwrap().iter().any(|row| row["scriptId"] == "current"));
+}
+
+#[test]
+fn coverage_source_reads_refuse_a_resource_protected_between_request_and_reply() {
+    for (method, key, resource_type) in [
+        ("Debugger.getScriptSource", "scriptId", "Script"),
+        ("CSS.getStyleSheetText", "styleSheetId", "Stylesheet"),
+    ] {
+        let (mut cdp, _, s) = coverage_seed_with(|msg| {
+            matches!(msg["method"].as_str(), Some("Debugger.getScriptSource" | "CSS.getStyleSheetText")).then(|| {
+                json!({"method":"Network.responseReceivedExtraInfo","sessionId":msg["sessionId"],"params":{"requestId":"source","statusCode":302,"headers":{"Location":POPUP_SEVEN}}})
+            })
+        });
+        coverage_setup(&mut cdp, &s);
+        cdp.absorb(json!({"method":"Network.requestWillBeSent","sessionId":s,"params":{"requestId":"source","frameId":"T","type":resource_type,"request":{"url":COVERAGE_URL,"method":"GET"}}}));
+        assert!(!cdp.resource_protected(&s, COVERAGE_URL));
+        let answer = cdp.call(method, json!({key:"replay"}), Some(&s));
+        assert!(cdp.resource_protected(&s, COVERAGE_URL), "{method} was not forwarded");
+        assert_eq!(answer.unwrap_err(), cdp.refusal(), "{method}");
     }
 }
 
@@ -199,6 +262,14 @@ fn coverage_replay_does_not_assign_a_retired_numeric_context_to_the_new_document
 fn coverage_mixed_page_withholds_same_process_child_and_stale_accumulated_entries() {
     let (mut cdp, state, s) = coverage_seed();
     coverage_setup(&mut cdp, &s);
+    let mark = cdp.events.len();
+    let profiles = coverage_profiles(&s);
+    for profile in &profiles { cdp.absorb(profile.clone()); }
+    assert_eq!(&cdp.events[mark..], &profiles);
+    let delta = json!({"method":"Profiler.preciseCoverageDeltaUpdate","sessionId":s,"params":{"result":[{"scriptId":"replay"}]}});
+    let mark = cdp.events.len();
+    cdp.absorb(delta);
+    assert_eq!(cdp.events.len(), mark);
     let guard = cdp.guards["T"].clone();
     let child =
         json!({"id":"C","parentId":"T","loaderId":"LC","url":POPUP_SEVEN,"securityOrigin":"https://seven.sliccy.ai"});
@@ -213,6 +284,7 @@ fn coverage_mixed_page_withholds_same_process_child_and_stale_accumulated_entrie
     cdp.absorb(script);
     cdp.absorb(coverage_sheet(&s, "child", "C"));
     cdp.absorb(json!({"method":"Profiler.preciseCoverageDeltaUpdate","sessionId":s,"params":{"result":[{"scriptId":"child"}]}}));
+    for profile in profiles { cdp.absorb(profile); }
     assert_eq!(cdp.events.len(), mark);
     for (method, params) in [
         ("CSS.stopRuleUsageTracking", json!({})),
