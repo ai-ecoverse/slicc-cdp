@@ -6,6 +6,8 @@ import path from 'node:path';
 import { launchBrowser, rawSocket } from './browser.mjs';
 import { chromeTest as test } from './chrome-policy.mjs';
 import { evalCommand as command, evalHolder as holder } from './eval-support.mjs';
+import { observer } from './guard-client.mjs';
+import { startServer } from './server.mjs';
 import './watchdog.mjs';
 
 for (const world of ['main', 'isolated']) {
@@ -144,6 +146,93 @@ for (const world of ['main', 'isolated']) {
 }
 
 for (const world of ['main', 'isolated']) {
+  test(`eval-attach Chrome ${world}: the same holder reinstalls after a blocked Seven navigation`, {
+    timeout: 180000,
+  }, async () => {
+    const home = await mkdtemp(path.join(tmpdir(), 'slicc-eval-recovery-'));
+    const site = await startServer();
+    const initial = `${site.origin}/`;
+    const seven = 'https://seven.sliccy.ai/';
+    let browser;
+    let raw;
+    let held;
+    try {
+      browser = await launchBrowser([
+        `--host-resolver-rules=MAP seven.sliccy.ai 127.0.0.1:${site.port}`,
+        '--no-proxy-server',
+      ]);
+      raw = await observer(browser.wsUrl);
+      const { targetId: tab } = await raw.send('Target.createTarget', { url: initial });
+      const { sessionId } = await raw.send('Target.attachToTarget', {
+        targetId: tab,
+        flatten: true,
+      });
+      await raw.send('Page.enable', {}, sessionId);
+      await raw.send('Network.enable', {}, sessionId);
+      await writeFile(path.join(home, 'shim.js'), 'send(location.href);');
+      held = holder(
+        browser.wsUrl,
+        ['eval-attach', 'shim.js', '--match', '*://*/*', '--world', world],
+        home
+      );
+      const { attachmentId } = await held.event('ready');
+      const relay = async (url) => {
+        const ready = await held.event('document-ready', (e) => e.tab === tab && e.url === url);
+        assert.equal(ready.attachmentId, attachmentId);
+        assert.equal(ready.world, world);
+        const message = await held.event(
+          'message',
+          (e) => e.tab === tab && e.loaderId === ready.loaderId
+        );
+        assert.equal(message.attachmentId, attachmentId);
+        assert.equal(message.payload, url);
+        return ready;
+      };
+      const { frameId } = await relay(initial);
+      const wait = (method, matches) =>
+        raw.waitEvent(
+          (e) => e.sessionId === sessionId && e.method === method && matches(e.params),
+          15000
+        );
+      const [request, failure] = await Promise.all([
+        wait('Network.requestWillBeSent', (p) => p.frameId === frameId && p.request.url === seven),
+        wait(
+          'Network.loadingFailed',
+          (p) => p.type === 'Document' && p.errorText === 'net::ERR_BLOCKED_BY_CLIENT'
+        ),
+        wait(
+          'Page.frameNavigated',
+          (p) => p.frame.id === frameId && p.frame.unreachableUrl === seven
+        ),
+        raw.send(
+          'Runtime.evaluate',
+          { expression: `location.assign(${JSON.stringify(seven)})` },
+          sessionId
+        ),
+      ]);
+      assert.equal(failure.params.requestId, request.params.requestId);
+      for (const query of ['x', 'y', 'z']) {
+        const url = `${initial}?${query}`;
+        const navigation = await raw.send('Page.navigate', { url }, sessionId);
+        assert.equal(navigation.errorText, undefined);
+        assert.equal((await relay(url)).loaderId, navigation.loaderId);
+      }
+      held.child.stdin.end();
+      assert.equal((await held.ended).code, 0);
+    } catch (error) {
+      const { stdout = '', stderr = '' } = held?.output() ?? {};
+      throw new Error(`${error.message}\nholder events:\n${stdout}\nholder stderr:\n${stderr}`, {
+        cause: error,
+      });
+    } finally {
+      held?.child.kill('SIGKILL');
+      await raw?.close();
+      await browser?.close();
+      await site.close();
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
   test(`eval-attach Chrome ${world}: installs on navigation and new matching tabs, sends and detaches`, {
     timeout: 180000,
   }, async () => {
