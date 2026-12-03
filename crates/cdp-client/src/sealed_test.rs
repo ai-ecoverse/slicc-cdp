@@ -24,6 +24,72 @@ fn sealed_after_restore_is_attachable_listed_and_closable() {
 }
 
 #[test]
+fn locked_tree_reads_project_the_measured_root_and_each_descendant() {
+    for sealed in [true, false] {
+        let mut root = frame("MAIN", ORDINARY, ORDINARY_ORIGIN, CARRIER_MARK, "L0");
+        if sealed {
+            root["url"] = json!(POPUP_ERROR);
+            root["securityOrigin"] = json!("://");
+            root["unreachableUrl"] = json!(VAULT);
+        }
+        let child = |id: &str, parent: &str, url: &str, origin: &str, name: &str| {
+            let mut f = frame(id, url, origin, name, id);
+            f["parentId"] = json!(parent);
+            f
+        };
+        let public = json!({"type":"Script","url":"https://ordinary.example/app.js"});
+        let mut resources = vec![public.clone()];
+        for kind in ["Document", "Image", "Script", "Other"] { resources.push(json!({"type":kind,"url":VAULT})); }
+        let tree = json!({"frame":root,"resources":[public],"childFrames":[
+            {"frame":child("PLAIN", "MAIN", ORDINARY, ORDINARY_ORIGIN, CARRIER_MARK),"resources":resources,
+             "childFrames":[{"frame":child("GRAND", "PLAIN", ORDINARY, ORDINARY_ORIGIN, "ordinary name"),"resources":[]}]},
+            {"frame":child("PROT", "MAIN", VAULT, VAULT_ORIGIN, CARRIER_MARK),"resources":[public]}]});
+        let (mut cdp, state) = measured_carrier_cdp(tree.clone());
+        cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"G","params":{"frame":root}}));
+        cdp.record_frames(&json!({"frameTree":tree}), "G");
+        assert!(cdp.document_locked("S"));
+        for method in ["Page.getFrameTree", "Page.getResourceTree"] {
+            let before = state.borrow().tree_serves;
+            assert_refused(cdp.call(method, json!({"depth":1}), Some("S")));
+            assert_eq!(state.borrow().tree_serves, before);
+            let result = cdp.call(method, json!({}), Some("S")).unwrap();
+            let tree = &result["frameTree"];
+            let mut expected = json!({"id":"MAIN","loaderId":"L0","url":ORDINARY_ORIGIN,"securityOrigin":""});
+            if sealed { expected["url"] = json!(VAULT_ORIGIN); expected["unreachableUrl"] = json!(VAULT_ORIGIN); }
+            assert_eq!(tree["frame"], expected);
+            assert_eq!(tree["childFrames"][1]["frame"], json!({"id":"PROT","parentId":"MAIN","loaderId":"PROT","url":VAULT_ORIGIN,"securityOrigin":VAULT_ORIGIN}));
+            let plain = &tree["childFrames"][0];
+            assert_eq!(plain["frame"]["url"], ORDINARY);
+            assert!(plain["frame"].get("name").is_none());
+            assert_eq!(plain["childFrames"][0]["frame"]["name"], "ordinary name");
+            assert!(!result.to_string().contains(CARRIER_MARK));
+            if method == "Page.getResourceTree" {
+                assert_eq!(tree["resources"], json!([]));
+                assert_eq!(tree["childFrames"][1]["resources"], json!([]));
+                assert_eq!(plain["resources"], json!([public]));
+            }
+        }
+        for method in ["Page.getFrameTree", "Page.getResourceTree"] {
+            let (_, observed) = cdp.tree_proof(method, &json!({}), "S").unwrap();
+            let mut changed = tree.clone();
+            changed["childFrames"][0]["frame"]["loaderId"] = json!("next");
+            state.borrow_mut().tree = changed.clone();
+            assert_refused(cdp.project_tree_reply(method, &json!({}), "S", json!({"frameTree":changed}), Some(observed)));
+            state.borrow_mut().tree = tree.clone();
+        }
+        for key in ["id", "loaderId", "parentId"] {
+            let mut unplaced = tree.clone();
+            unplaced["childFrames"][0]["frame"][key] = json!("WRONG");
+            state.borrow_mut().client_tree = Some(unplaced.clone());
+            state.borrow_mut().resources = unplaced;
+            for method in ["Page.getFrameTree", "Page.getResourceTree"] {
+                assert_refused(cdp.call(method, json!({}), Some("S")));
+            }
+        }
+    }
+}
+
+#[test]
 fn sealed_child_is_withheld_and_reclassified_by_its_next_read() {
     let info = json!({"targetId":"P","type":"iframe","url":POPUP_ERROR,"parentFrameId":"O"});
     let state = own_state(info.clone(), PopupFrame::Frame(popup_error_frame(POPUP_SEVEN)));

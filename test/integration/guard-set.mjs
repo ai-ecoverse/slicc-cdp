@@ -103,6 +103,7 @@ export function rowsFor(targets) {
 
 export const mandatory = (id) =>
   protectedBfcacheRows.has(id) ||
+  id === 'C8.sealed-attach.trees' ||
   id === 'X1.after-exit' ||
   id.startsWith('C2.redirect-') ||
   /^C4\.iframe-preattach\.(?:blank|srcdoc|.*\.shared)$/.test(id);

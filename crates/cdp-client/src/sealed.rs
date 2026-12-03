@@ -63,17 +63,6 @@ impl Cdp {
         } else { self.sealed_children.remove(id); }
     }
 
-    pub(super) fn project_sealed_tree(&self, method: &str, session: Option<&str>, result: &mut Value) {
-        if self.sealed_frame(&result["frameTree"]["frame"], false).is_none() && !session.is_some_and(|s| self.document_locked(s)) { return }
-        if let Some(fields) = result.pointer_mut("/frameTree/frame").and_then(Value::as_object_mut) {
-            fields.retain(|key, _| matches!(key.as_str(), "id" | "parentId" | "loaderId" | "url" | "unreachableUrl"));
-            fields.insert("securityOrigin".into(), json!(""));
-            fields.insert("name".into(), json!(""));
-        }
-        if method == "Page.getResourceTree" { result["frameTree"]["resources"] = json!([]); }
-        self.sealed_urls(result);
-    }
-
     pub(super) fn history_origins(&self, target: Option<&str>, result: &Value) -> Result<Vec<Option<String>>, String> {
         let sealed = target.and_then(|t| if self.stale_probe(t) { Some("about:blank".into()) }
             else { self.sealed_class(t).map(|c| c.origin.clone().unwrap_or_else(|| "about:blank".into())) });
@@ -269,7 +258,8 @@ impl Cdp {
     }
 
     pub(super) fn sealed_method_allowed(&self, method: &str, params: &Value) -> bool {
-        (matches!(method, "Page.getFrameTree" | "Page.getResourceTree") || self.guard.sealed_allowed(method))
+        self.guard.sealed_allowed(method)
+            && (!self.guard.projected_tree_read(method) || params.as_object().is_some_and(|p| p.is_empty()))
             && !(method == "Page.navigate" && params["url"].as_str().and_then(|text| url::Url::parse(text).ok()).is_some_and(|url|
                 url.scheme() == "javascript" || url.scheme() == "about" && (url.path().eq_ignore_ascii_case("srcdoc")
                     || url.path().eq_ignore_ascii_case("blank") && (url.query().is_some() || url.fragment().is_some()))))

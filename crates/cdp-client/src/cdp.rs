@@ -20,6 +20,8 @@ mod page_scope;
 mod subscriptions;
 #[path = "sealed.rs"]
 mod sealed;
+#[path = "projected_trees.rs"]
+mod projected_trees;
 #[path = "document_order.rs"]
 mod document_order;
 #[path = "navigation_away.rs"]
@@ -1447,6 +1449,12 @@ impl Cdp {
         } else { None };
         if let Some(target) = interception { self.confirm_interception_target(target)?; }
         let frame_epoch = self.frame_epoch;
+        let tree_read = self.guard.projected_tree_read(method);
+        let tree_session = session_id.filter(|_| tree_read);
+        let tree_stamp = tree_session.and_then(|s| self.document_stamp(s));
+        let observed_tree = tree_session.filter(|s| self.document_locked(s)).map(|session| {
+            self.tree_proof(method, &params, session).map(|(_, observed)| observed)
+        }).transpose()?;
         let error_document = self.reply_document(session_id);
         if self.lock_refuses_content(method, &params, session_id) { return Err(self.refusal()) }
         let locked_setup = self.locked_setup(method, session_id);
@@ -1456,6 +1464,8 @@ impl Cdp {
         let added = subscription && self.start_subscription(method, &params, session_id.unwrap_or(""))?;
         let answer = if method.ends_with(".enable") && forwarded == method {
             self.exchange_reply_code(method, sent, session_id, timeout, false, missing_method)
+        } else if observed_tree.is_some() {
+            self.exchange_reply(method, sent, session_id, timeout, false)
         } else { self.raw_call_execution(&forwarded, sent, compile_session.as_deref().or(session_id), timeout, executed) };
         use subscriptions::Reply;
         let reply = match &answer {
@@ -1531,6 +1541,11 @@ impl Cdp {
         #[cfg(test)]
         self.runtime_stage(method, "reply-admission");
         let setup_ack = method == "Debugger.disable" || locked_setup || self.locked_setup(method, session_id);
+        if tree_read && (observed_tree.is_some() || self.needs_tree_projection(session_id.unwrap_or(""), &result)) {
+            let session = tree_session.ok_or_else(|| self.refusal())?;
+            if self.frame_epoch != frame_epoch || self.document_stamp(session) != tree_stamp { return Err(self.refusal()) }
+            return self.project_tree_reply(method, &params, session, result, observed_tree);
+        }
         let result = self.after(method, &params, session_id, if setup_ack { json!({}) } else { result })?;
         self.bind_streams(method, session_id, &result, &checks);
         #[cfg(test)]
@@ -1711,7 +1726,9 @@ impl Cdp {
         session_id: Option<&str>,
     ) -> Result<(), String> {
         let session_id = session_id.filter(|id| !id.is_empty());
-        if subscriptions::command(method) { return self.call(method, params, session_id).map(drop) }
+        if subscriptions::command(method) || self.guard.projected_tree_read(method) {
+            return self.call(method, params, session_id).map(drop);
+        }
         self.admit(method, &params, session_id)?;
         if matches!(method, "Target.createTarget" | "Target.attachToTarget") {
             return Err(format!("{method} must be a call, not a notify\n"));
@@ -1780,6 +1797,7 @@ impl Cdp {
 
     fn admit_for(&mut self, method: &str, params: &Value, session_id: Option<&str>, holder_debugger: bool, refresh_left: Duration) -> Result<(), String> {
         if let Some(error) = self.guard.configuration_error() { return Err(format!("{error}\n")) }
+        if self.guard.projected_tree_read(method) && !params.as_object().is_some_and(|p| p.is_empty()) { return Err(self.refusal()) }
         if !holder_debugger && subscriptions::command(method) {
             self.release_stale_subscription_pauses();
             if session_id.is_some_and(|s| self.subscription_dialog_open(s)) { return Err(self.refusal()) }
@@ -2703,7 +2721,6 @@ impl Cdp {
         }
         if matches!(method, "Page.getFrameTree" | "Page.getResourceTree") {
             self.admit_frame_carrier_reply(session_id, &mut result)?;
-            self.project_sealed_tree(method, session_id, &mut result);
         }
         let history_flags = if method == "Page.getNavigationHistory" {
             let flags = self.history_protected_flags(&result);
