@@ -388,6 +388,16 @@ fn a_peer_remove_receipt_cannot_retire_a_sealed_child_that_is_still_present() {
 }
 
 #[test]
+fn private_child_commit_after_peer_removal_survives_a_private_omission() {
+    let (mut cdp, fresh, child) = missing_sealed_child_after_root_change();
+    cdp.absorb(json!({"sessionId":"S","method":"Page.frameDetached","params":{"frameId":"CHILD","reason":"remove"}}));
+    commit_frame(&mut cdp, "G", &child);
+    assert!(private_tree(&mut cdp, &fresh).is_err());
+    assert!(cdp.unchecked_documents.contains_key(&("PAGE".into(), "G".into(), "CHILD".into())));
+    assert!(cdp.document_locked("S"));
+}
+
+#[test]
 fn a_private_listing_of_another_child_loader_does_not_cancel_the_root_change() {
     let (mut cdp, fresh, mut child) = missing_sealed_child_after_root_change();
     child["loaderId"] = json!("REPLACED");

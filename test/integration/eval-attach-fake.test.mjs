@@ -5,7 +5,6 @@ import path from 'node:path';
 import test from 'node:test';
 import { evalBackend } from './eval-backend.mjs';
 import { evalCommand as command, evalHolder as holder } from './eval-support.mjs';
-import { kernelRunner } from './runners.mjs';
 import './watchdog.mjs';
 
 for (const world of ['main', 'isolated']) {
@@ -871,6 +870,7 @@ const runtimes = {
     };
   },
   async wasi(backend, args) {
+    const { kernelRunner } = await import('./runners.mjs');
     const runner = await kernelRunner(
       path.resolve(process.env.SLICC_EVAL_WASM || 'target/wasm32-wasip1/debug/playwright-cli.wasm'),
       path.resolve('target/wasm32-wasip1/debug/curlwright.wasm'),
@@ -967,6 +967,7 @@ test('eval-attach recovery: missing defaults stop replaying and a later context 
         .filter((c) => c.method === 'Page.getFrameTree' && c.sessionId === fourth.sessionId)
         .length >= 6
   );
+  await held.event('refused', (e) => e.reason === 'replay-exhausted');
   assert.equal(disables().length, 4);
   missing = false;
   wire({
@@ -989,6 +990,7 @@ test('eval-attach recovery: missing defaults stop replaying and a later context 
     backend.calls.filter(installs).map((c) => c.params.uniqueContextId),
     ['default:TAB:L']
   );
+  assert.equal(held.events().filter((e) => e.reason === 'replay-exhausted').length, 1);
 });
 
 for (const faults of [
@@ -997,7 +999,9 @@ for (const faults of [
   ['tree-read-failed'],
   ['pre-dispatch'],
   ['create-world-failed', 'context-not-absorbed', 'tree-read-failed', 'pre-dispatch'],
-  ['pre-dispatch', 'pre-dispatch', 'pre-dispatch', 'pre-dispatch'],
+  ...['create-world-failed', 'context-not-absorbed', 'tree-read-failed', 'pre-dispatch'].map(
+    (site) => Array(4).fill(site)
+  ),
   ['dispatched'],
 ]) {
   test(`eval-attach recovery: ${faults.join(' then ')}`, async (t) => {
@@ -1051,7 +1055,12 @@ for (const faults of [
     backend.navigate(tab, 'https://example.test/next', 'NEXT');
     const terminal = faults.length === 4 || faults.includes('dispatched');
     if (terminal) {
-      await held.event('refused', (e) => e.reason === 'installation');
+      const last = faults.at(-1);
+      await held.event('refused', (e) =>
+        ['pre-dispatch', 'dispatched'].includes(last)
+          ? e.reason === 'installation'
+          : e.reason === 'unverified-context' && e.site === last
+      );
       const count = calls.length;
       await until(
         () => calls.slice(count).filter((c) => c.method === 'Page.getFrameTree').length >= 6
@@ -1499,13 +1508,18 @@ const tickListing = (message, calls, target) => {
   return Boolean(client) && own(read) && !own(before);
 };
 
-test('eval-attach retry isolated: a same-process child keeps its four attempts while moving frames defer the top document', async (t) => {
+test('eval-attach retry isolated: a same-process child keeps its four attempts while a root navigation defers the top document', async (t) => {
   const row = documentRows['same-process child frame'];
   let deferred = false;
   const defer = (message, send, calls) => {
     if (deferred || worldCalls(calls).length || !tickListing(message, calls, 'TAB')) return false;
     deferred = true;
-    return moveFrames({ sessionId: clientSession(calls, 'TAB') }, send);
+    send({
+      method: 'Page.navigatedWithinDocument',
+      sessionId: clientSession(calls, 'TAB'),
+      params: { frameId: 'TAB', url: 'https://example.test/top' },
+    });
+    return false;
   };
   const { backend, held, settle, report } = await documentHolder(
     t,
@@ -1760,6 +1774,67 @@ for (const [scope, world, shape, reply] of [
       []
     );
   });
+}
+
+for (const scope of ['host', 'match']) {
+  for (const world of ['main', 'isolated']) {
+    test(`eval-attach ${world} --${scope}: an ordinary tab retitled Omnibox Popup stays listed and never runs again`, async (t) => {
+      const row = documentRows['first document of a new tab'];
+      let armed = false;
+      let retitled = 0;
+      const retitle = (message, send) => {
+        if (!armed || retitled >= 2 || !pageListing(message)) return false;
+        retitled += 1;
+        const infos = [
+          {
+            targetId: 'TAB',
+            type: 'page',
+            url: 'https://example.test/top',
+            title: 'Omnibox Popup',
+            attached: true,
+            canAccessOpener: false,
+            browserContextId: 'CTX',
+          },
+        ];
+        send({ id: message.id, result: { targetInfos: infos } });
+        return true;
+      };
+      const { backend, held, settle, report } = await documentHolder(
+        t,
+        row,
+        world,
+        [undefined],
+        undefined,
+        retitle,
+        scope === 'host' ? ['--host', 'example.test'] : ['--match', 'https://example.test/*']
+      );
+      await held.event('message', (e) => e.frameId === row.frameId);
+      const { calls } = backend;
+      const session = clientSession(calls, 'TAB');
+      const attaches = () =>
+        calls.filter((c) => c.method === 'Target.attachToTarget' && c.params.targetId === 'TAB')
+          .length;
+      const attached = attaches();
+      armed = true;
+      await until(() => retitled === 2 || held.events().some((e) => e.event === 'stopped'));
+      const stopped = await settle();
+      assert.deepEqual(report(), {
+        attempts: 1,
+        installed: [uniqueFor(row, world)],
+        ready: 1,
+        messages: 1,
+        refused: [],
+      });
+      assert.equal(
+        calls
+          .slice(0, stopped)
+          .filter((c) => c.method === 'Target.detachFromTarget' && c.params.sessionId === session)
+          .length,
+        0
+      );
+      assert.equal(attaches(), attached);
+    });
+  }
 }
 
 for (const [world, listing] of [

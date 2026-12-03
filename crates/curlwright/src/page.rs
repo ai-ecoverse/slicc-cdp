@@ -117,7 +117,6 @@ pub fn evaluate(
     expression: &str,
     context_id: Option<i64>,
     timeout: Duration,
-    full_urls: bool,
 ) -> Result<Value, String> {
     let mut params = serde_json::Map::new();
     params.insert("expression".into(), json!(expression));
@@ -133,7 +132,7 @@ pub fn evaluate(
             .and_then(|value| value.as_str())
             .or_else(|| details.get("text").and_then(|value| value.as_str()))
             .unwrap_or("evaluation failed");
-        return Err(format!("{}\n", crate::sanitize::browser_message(description, full_urls)));
+        return Err(format!("{}\n", crate::sanitize::browser_message(description)));
     }
     Ok(result.pointer("/result/value").cloned().unwrap_or(Value::Null))
 }
@@ -168,7 +167,6 @@ pub fn run_fetch(
     session: &str,
     request: &PreparedRequest,
     context_id: Option<i64>,
-    full_urls: bool,
     signer: Option<&crate::sign::Signer>,
 ) -> Result<FetchResult, String> {
     cdp.call("Network.enable", json!({}), Some(session))?;
@@ -183,7 +181,7 @@ pub fn run_fetch(
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() { return Err("Runtime.evaluate timed out\n".into()) }
         let from = cdp.events().len();
-        let value = evaluate(cdp, session, &fetch_script(&request), context_id, left, full_urls)?;
+        let value = evaluate(cdp, session, &fetch_script(&request), context_id, left)?;
         if value["manualRedirect"] != true {
             let mut result = parse_fetch_result(&value)?;
             result.redirected = hop > 0;

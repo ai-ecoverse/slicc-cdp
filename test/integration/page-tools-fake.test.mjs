@@ -370,11 +370,11 @@ test('fetch runs in the tab, lists ordinary Link entries and drops protected one
     const payload = JSON.parse(result.stdout);
     assert.equal(payload.status, 200);
     assert.equal(payload.redirected, false);
-    assert.equal(payload.url, 'https://example.test/app/data?id=\u2026');
+    assert.equal(payload.url, 'https://example.test/app/data?id=QUERYSECRET');
     assert.deepEqual(
       payload.links.map((link) => [link.href, link.rel]),
       [
-        ['https://example.test/next?token=\u2026', 'next'],
+        ['https://example.test/next?token=LINKSECRET', 'next'],
         ['https://example.test/skills/demo', 'https://www.sliccy.ai/rel/upskill'],
       ]
     );
@@ -383,7 +383,7 @@ test('fetch runs in the tab, lists ordinary Link entries and drops protected one
       target: 'https://example.test/skills/demo',
       instruction: 'Install the demo',
     });
-    assert.doesNotMatch(result.stdout, /SECRET|sliccy\.ai\/os|vault/);
+    assert.doesNotMatch(result.stdout, /SEVENSECRET|sliccy\.ai\/os|vault/);
     assert.equal(seen.length, 1);
     assert.equal(seen[0].awaitPromise, true);
     assert.ok(seen[0].expression.includes('"https://example.test/app/data?id=QUERYSECRET"'));

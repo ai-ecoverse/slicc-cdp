@@ -371,7 +371,7 @@ impl Holder {
 
 fn emit(event: Value) -> Result<(), String> {
     let mut stdout = io::stdout();
-    writeln!(stdout, "{event}").and_then(|_| stdout.flush()).map_err(|_| "recording-start: failed to write status\n".to_string())
+    writeln!(stdout, "{}", cdp_client::url_params::apply(&event.to_string())).and_then(|_| stdout.flush()).map_err(|_| "recording-start: failed to write status\n".to_string())
 }
 
 fn install_expression() -> Result<String, String> {

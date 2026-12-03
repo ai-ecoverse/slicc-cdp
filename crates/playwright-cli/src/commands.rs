@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn run_command(invocation: &Invocation, env_url: Option<&str>) -> Output {
-    let mut picked = Picked { verbose: invocation.verbose, full_urls: invocation.full_urls, choice: None, buffered: String::new() };
+    let mut picked = Picked { verbose: invocation.verbose, choice: None, buffered: String::new() };
     let mut output = run_picked(invocation, env_url, &mut picked);
     output.stderr.insert_str(0, &picked.buffered);
     output
@@ -24,7 +24,6 @@ pub fn run_command(invocation: &Invocation, env_url: Option<&str>) -> Output {
 
 struct Picked {
     verbose: bool,
-    full_urls: bool,
     choice: Option<resolve::Choice>,
     buffered: String,
 }
@@ -32,7 +31,7 @@ struct Picked {
 impl Picked {
     fn set(&mut self, choice: resolve::Choice) {
         if self.verbose {
-            if let Some(line) = resolve::announce(&choice, self.full_urls) {
+            if let Some(line) = resolve::announce(&choice) {
                 self.buffered.push_str(&line);
             }
         }
