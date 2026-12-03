@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { globSync, writeFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -45,7 +46,7 @@ async function workerFixture(body, options = {}) {
       home
     );
     await held.event('ready');
-    await body({ home, backend, tab, file, held, emitters, pageEmitters });
+    return await body({ home, backend, tab, file, held, emitters, pageEmitters });
   } finally {
     held?.child.kill('SIGKILL');
     await backend.close();
@@ -413,6 +414,31 @@ test('after har-stop a newly created worker is never paused or stranded', async 
   });
 });
 
+function pageFetch(pageEmit, requestId, url) {
+  pageEmit('Network.requestWillBeSent', {
+    requestId,
+    loaderId: 'L',
+    timestamp: 1,
+    wallTime: 1700000000,
+    documentURL: 'https://example.test/',
+    type: 'Fetch',
+    request: { url, method: 'GET', headers: {} },
+  });
+  pageEmit('Network.responseReceived', {
+    requestId,
+    timestamp: 1.1,
+    response: {
+      url,
+      headers: {},
+      status: 200,
+      statusText: 'OK',
+      mimeType: 'text/plain',
+      encodedDataLength: 13,
+    },
+  });
+  pageEmit('Network.loadingFinished', { requestId, timestamp: 1.2 });
+}
+
 test('extension-style setAutoAttach refusal prints one notice and keeps page recording', async () => {
   await workerFixture(
     async ({ home, backend, file, held, emitters }) => {
@@ -429,28 +455,7 @@ test('extension-style setAutoAttach refusal prints one notice and keeps page rec
       )?.sessionId;
       const pageEmit = emitters.get(pageSession);
       assert.ok(pageEmit, `missing emitter for ${pageSession}`);
-      pageEmit('Network.requestWillBeSent', {
-        requestId: 'P1',
-        loaderId: 'L',
-        timestamp: 1,
-        wallTime: 1700000000,
-        documentURL: 'https://example.test/',
-        type: 'Fetch',
-        request: { url: 'https://example.test/page-api', method: 'GET', headers: {} },
-      });
-      pageEmit('Network.responseReceived', {
-        requestId: 'P1',
-        timestamp: 1.1,
-        response: {
-          url: 'https://example.test/page-api',
-          headers: {},
-          status: 200,
-          statusText: 'OK',
-          mimeType: 'text/plain',
-          encodedDataLength: 13,
-        },
-      });
-      pageEmit('Network.loadingFinished', { requestId: 'P1', timestamp: 1.2 });
+      pageFetch(pageEmit, 'P1', 'https://example.test/page-api');
       pageEmit('Page.frameNavigated', {
         frame: {
           id: 'TAB',
@@ -931,6 +936,171 @@ async function staleRow(plan, check) {
     },
     { flags: plan.flags ?? ['--content', 'embed'], intercept }
   );
+}
+
+async function onePeriodicPass(reply, { paused = true } = {}) {
+  let intercept;
+  return workerFixture(
+    async ({ home, backend, file, held, emitters, tab }) => {
+      const { pageSession, pageEmit, workerEmit } = await admitWorker(backend, emitters, held);
+      if (paused) {
+        tab.url = BLANK.url;
+        tab.loaderId = BLANK.loaderId;
+        pageEmit('Page.frameNavigated', { frame: BLANK, type: 'Navigation' });
+        await held.event('paused');
+      }
+      const since = held.events().length;
+      const [record] = globSync(`${home}/**/*.har.json`);
+      const { recordingId } = await held.event('ready');
+      let trees = 0;
+      intercept = (message, send) => {
+        if (message.method !== 'Page.getFrameTree' || message.sessionId !== pageSession)
+          return false;
+        if (!trees) writeFileSync(record.replace(/\.json$/, '.stop'), recordingId);
+        const frame = reply(++trees, pageEmit, workerEmit);
+        send({ id: message.id, sessionId: pageSession, result: { frameTree: { frame } } });
+        return true;
+      };
+      const end = await held.ended;
+      assert.equal(end.code, 0, end.stderr);
+      assert.equal((await held.event('stopped')).reason, 'stop');
+      const har = JSON.parse(await readFile(file, 'utf8'));
+      return {
+        trees,
+        states: statesSince(held, since),
+        entries: har.log.entries.map((entry) => [entry.request.url, entry.response.content.text]),
+        bodies: backend.calls
+          .filter((call) => call.method === 'Network.getResponseBody')
+          .map((call) => call.params.requestId),
+      };
+    },
+    { flags: ['--content', 'embed'], intercept: (...args) => intercept?.(...args) }
+  );
+}
+
+for (const ordinary of [false, true]) {
+  test(`a successful page check crossed by navigation leaves the paused worker fetch out when the navigation ${ordinary ? 'verifies' : 'does not verify'}`, async () => {
+    const frame = frameOf(...PAGE);
+    const result = await onePeriodicPass((tree, pageEmit, workerEmit) => {
+      if (tree === 1) {
+        workerNetwork(workerEmit, 'BODY', 'https://example.test/body');
+        pageEmit('Page.frameNavigated', { frame, type: 'Navigation' });
+        return frame;
+      }
+      return tree === 2 && ordinary ? frame : BLANK;
+    });
+    assert.deepEqual(result, {
+      trees: 3,
+      states: ordinary ? ['resumed', 'paused'] : [],
+      entries: [],
+      bodies: [],
+    });
+  });
+}
+
+for (const [field, previous] of [
+  ['id', 'PREVIOUS-FRAME'],
+  ['loaderId', 'OLD'],
+]) {
+  test(`a successful page check superseded only by a different document ${field} does not release it`, async () => {
+    const frame = frameOf(...PAGE);
+    const result = await onePeriodicPass((tree, pageEmit) => {
+      if (tree === 1) {
+        const doc = pageDocument(pageEmit, ...PAGE);
+        doc.start();
+        doc.finish();
+        return { ...frame, [field]: previous };
+      }
+      return tree === 2 ? frame : BLANK;
+    });
+    assert.deepEqual(result, { trees: 3, states: [], entries: [], bodies: [] });
+  });
+}
+
+test('a fresher failed page check keeps the holder paused and drops the worker fetch', async () => {
+  const result = await onePeriodicPass((tree, pageEmit, workerEmit) => {
+    if (tree === 1) {
+      const doc = pageDocument(pageEmit, ...PAGE);
+      doc.start();
+      doc.finish();
+      return frameOf(...PAGE);
+    }
+    if (tree === 3) workerNetwork(workerEmit, 'BODY', 'https://example.test/body');
+    return BLANK;
+  });
+  assert.deepEqual(result, { trees: 3, states: [], entries: [], bodies: [] });
+});
+
+test('traffic-only page checks never pause and record every fetch with its body', async () => {
+  const ids = Array.from({ length: 30 }, (_, i) => `r${i + 1}`);
+  const url = (id) => `https://example.test/${id}`;
+  let session;
+  let sent = 0;
+  await workerFixture(
+    async ({ backend, file, held }) => {
+      session = backend.calls.find(
+        (call) => call.method === 'Target.setAutoAttach' && call.params.autoAttach
+      ).sessionId;
+      await waitFor(
+        () =>
+          held.events().some((event) => event.event === 'paused') ||
+          backend.calls.some(
+            (call) =>
+              call.method === 'Network.getResponseBody' && call.params.requestId === ids.at(-1)
+          ),
+        'last response body or an unexpected pause'
+      );
+      held.child.stdin.end();
+      const end = await held.ended;
+      assert.equal(end.code, 0, end.stderr);
+      const har = JSON.parse(await readFile(file, 'utf8'));
+      assert.deepEqual(statesSince(held, 0), []);
+      assert.deepEqual(
+        har.log.entries.map((entry) => [entry.request.url, entry.response.content.text]),
+        ids.map((id) => [url(id), 'ordinary-body'])
+      );
+      assert.deepEqual(
+        backend.calls
+          .filter((call) => call.method === 'Network.getResponseBody')
+          .map((call) => call.params.requestId),
+        ids
+      );
+    },
+    {
+      flags: ['--content', 'embed'],
+      intercept(message, send, close, { emitters }) {
+        if (
+          message.method === 'Page.getFrameTree' &&
+          message.sessionId === session &&
+          sent < ids.length
+        ) {
+          const id = ids[sent++];
+          pageFetch(emitters.get(session), id, url(id));
+        }
+        return false;
+      },
+    }
+  );
+});
+
+for (const staleRounds of [ROUNDS - 1, ROUNDS]) {
+  test(`successful page checks crossed by ${staleRounds} verified navigations pause only on exhaustion`, async () => {
+    const frame = frameOf(...PAGE);
+    const result = await onePeriodicPass(
+      (tree, pageEmit) => {
+        if (tree % 2 && tree <= 2 * staleRounds)
+          pageEmit('Page.frameNavigated', { frame, type: 'Navigation' });
+        return frame;
+      },
+      { paused: false }
+    );
+    assert.deepEqual(result, {
+      trees: staleRounds + ROUNDS,
+      states: staleRounds === ROUNDS ? ['paused'] : [],
+      entries: [],
+      bodies: [],
+    });
+  });
 }
 
 test('a stale failed page check does not pause the holder or drop the worker fetch that follows the resume', async () => {
