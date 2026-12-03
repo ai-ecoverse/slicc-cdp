@@ -246,8 +246,16 @@ fn eval_attach_replays_only_for_a_committed_ordinary_root_with_the_requested_loa
     assert!(sent.borrow().iter().all(|call| call["sessionId"] == "S"));
 }
 
-#[test]
-fn missing_sealed_child_needs_a_replacement_on_its_own_stream_and_the_current_private_tree() {
+fn commit_frame(cdp: &mut Cdp, session: &str, frame: &Value) {
+    cdp.absorb(json!({"sessionId":session,"method":"Page.frameNavigated","params":{"frame":frame}}));
+}
+
+fn private_tree(cdp: &mut Cdp, tree: &Value) -> Result<(), String> {
+    cdp.confirm_child_retirements("G", tree);
+    cdp.verify_document_order(tree, Some("G"))
+}
+
+fn missing_sealed_child_after_root_change() -> (Cdp, Value, Value) {
     let (mut cdp, _) = client_with_events("", Vec::new());
     cdp.session_targets.insert("S".into(), "PAGE".into());
     cdp.guards.insert("PAGE".into(), "G".into());
@@ -256,29 +264,52 @@ fn missing_sealed_child_needs_a_replacement_on_its_own_stream_and_the_current_pr
     let mut next = root.clone();
     next["loaderId"] = json!("NEXT");
     let child = json!({"id":"CHILD","parentId":"ROOT","loaderId":"ERR","url":"chrome-error://chromewebdata/","securityOrigin":"://","unreachableUrl":"https://vault.sliccy.ai/"});
-    let commit = |cdp: &mut Cdp, session: &str, f: &Value| cdp.absorb(json!({"sessionId":session,"method":"Page.frameNavigated","params":{"frame":f}}));
     let fresh = json!({"frameTree":{"frame":next}});
+    commit_frame(&mut cdp, "S", &root);
+    commit_frame(&mut cdp, "G", &next);
+    commit_frame(&mut cdp, "S", &child);
+    assert!(private_tree(&mut cdp, &fresh).is_err());
+    commit_frame(&mut cdp, "S", &next);
+    (cdp, fresh, child)
+}
+
+#[test]
+fn missing_sealed_child_needs_a_replacement_on_its_own_stream_and_the_current_private_tree() {
+    let (mut cdp, fresh, child) = missing_sealed_child_after_root_change();
     let key = ("PAGE".into(), "S".into(), "CHILD".into());
-    let private_read = |cdp: &mut Cdp, tree: &Value| {
-        cdp.confirm_child_retirements("G", tree);
-        cdp.verify_document_order(tree, Some("G"))
-    };
-    commit(&mut cdp, "S", &root);
-    commit(&mut cdp, "G", &next);
-    commit(&mut cdp, "S", &child);
-    assert!(private_read(&mut cdp, &fresh).is_err());
-    commit(&mut cdp, "S", &next);
     let mut present = fresh.clone();
     present["frameTree"]["childFrames"] = json!([{"frame":child}]);
-    private_read(&mut cdp, &present).unwrap();
+    private_tree(&mut cdp, &present).unwrap();
     assert!(cdp.unchecked_documents.contains_key(&key));
-    private_read(&mut cdp, &fresh).unwrap();
-    assert!(!cdp.unchecked_documents.contains_key(&key));
-    commit(&mut cdp, "S", &child);
-    commit(&mut cdp, "S", &next);
-    assert!(private_read(&mut cdp, &fresh).is_err());
+    assert!(private_tree(&mut cdp, &fresh).is_err());
+    assert!(cdp.unchecked_documents.contains_key(&key));
+    commit_frame(&mut cdp, "S", &child);
+    commit_frame(&mut cdp, "S", &fresh["frameTree"]["frame"]);
+    assert!(private_tree(&mut cdp, &fresh).is_err());
     cdp.absorb(json!({"sessionId":"S","method":"Page.frameDetached","params":{"frameId":"CHILD","reason":"remove"}}));
-    private_read(&mut cdp, &fresh).unwrap();
+    private_tree(&mut cdp, &fresh).unwrap();
+}
+
+#[test]
+fn missing_sealed_child_with_a_live_iframe_owner_is_not_retired_on_root_change() {
+    for target in ["CHILD", "IFRAME"] {
+        let (mut cdp, fresh, _) = missing_sealed_child_after_root_change();
+        cdp.absorb(json!({"method":"Target.targetCreated","params":{"targetInfo":{"targetId":target,"type":"iframe","parentFrameId":"ROOT","url":"https://ordinary.test/"}}}));
+        if target != "CHILD" { cdp.iframe_own_frames.insert("CHILD".into(), target.into()); }
+        assert!(private_tree(&mut cdp, &fresh).is_err(), "live {target}");
+        cdp.absorb(json!({"method":"Target.targetDestroyed","params":{"targetId":target}}));
+        private_tree(&mut cdp, &fresh).unwrap();
+    }
+}
+
+#[test]
+fn a_private_listing_of_another_child_loader_does_not_cancel_the_root_change() {
+    let (mut cdp, fresh, mut child) = missing_sealed_child_after_root_change();
+    child["loaderId"] = json!("REPLACED");
+    let mut present = fresh.clone();
+    present["frameTree"]["childFrames"] = json!([{"frame":child}]);
+    assert!(private_tree(&mut cdp, &present).is_err());
+    private_tree(&mut cdp, &fresh).unwrap();
 }
 
 #[test]

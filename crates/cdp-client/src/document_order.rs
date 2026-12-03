@@ -123,9 +123,10 @@ impl Cdp {
         let Some(target) = self.session_target(session) else { return };
         let main = &tree["frameTree"]["frame"];
         let Some(root) = root_loader(main).filter(|_| ordinary_document(&self.guard, main)) else { return };
+        let no_iframe_owner = |id: &str| self.targets.get(id).is_none() && self.iframe_own_frames.get(id).is_none();
         let removed = |owner: &str, peer: &str, id: &str, doc: &ObservedDocument| owner == target && peer == session && doc.frame.get("parentId").is_some()
             && match self.removed_frames.get(&(target.clone(), id.to_string())) {
-                Some(FrameRemoval::Remove { root: removed, epoch }) => doc.epoch < *epoch && removed == &root && self.targets.get(id).is_none() && self.iframe_own_frames.get(id).is_none(),
+                Some(FrameRemoval::Remove { root: removed, epoch }) => doc.epoch < *epoch && removed == &root && no_iframe_owner(id),
                 Some(FrameRemoval::IframeGone { loader, .. }) => doc.frame["loaderId"].as_str() == Some(loader),
                 None => false,
             };
@@ -134,10 +135,17 @@ impl Cdp {
         if !self.unchecked_documents.iter().any(|((owner, peer, id), doc)| private && owner == &target && doc.retirement.is_some() || removed(owner, peer, id, doc)) { return }
         let Some(frames) = tree_frames(tree) else { return };
         self.unchecked_documents.retain(|(owner, peer, id), doc| {
-            if owner != &target || frames.contains_key(id.as_str()) { return true }
+            if owner != &target { return true }
+            if let Some(frame) = frames.get(id.as_str()) {
+                if private && frame["loaderId"] == doc.frame["loaderId"] { doc.retirement = None; }
+                return true
+            }
             let receipt = self.removed_frames.get(&(owner.clone(), id.clone()));
             if removed(owner, peer, id, doc) { doc.retirement = Some(ChildRetirement { root:root.clone(), removal:receipt.cloned() }); }
-            !(private && doc.retirement.as_ref().is_some_and(|end| end.root == root && end.removal.as_ref().is_none_or(|proof| receipt == Some(proof))))
+            !(private && doc.retirement.as_ref().is_some_and(|end| end.root == root && match &end.removal {
+                Some(proof) => receipt == Some(proof),
+                None => no_iframe_owner(id),
+            }))
         });
     }
 
