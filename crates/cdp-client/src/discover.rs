@@ -524,8 +524,111 @@ fn cached_endpoint_live(
 }
 
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "wasi")))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SliccLaunch {
+    Program(std::path::PathBuf),
+    #[cfg(any(windows, test))]
+    NpmShim {
+        node: std::path::PathBuf,
+        script: std::path::PathBuf,
+    },
+}
+
+#[cfg(any(windows, all(test, not(target_arch = "wasm32"), not(target_os = "wasi"))))]
+const NPM_SHIM_TARGETS: [&str; 2] = [
+    "node_modules\\@ai-ecoverse\\slicc\\bin\\slicc.js",
+    "..\\@ai-ecoverse\\slicc\\bin\\slicc.js",
+];
+
+#[cfg(any(windows, all(test, not(target_arch = "wasm32"), not(target_os = "wasi"))))]
+const NPM_SHIM_MAX_BYTES: u64 = 4096;
+
+#[cfg(any(windows, all(test, not(target_arch = "wasm32"), not(target_os = "wasi"))))]
+fn npm_shim_body(target: &str) -> String {
+    format!(
+        "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\{target}\" %*\r\n"
+    )
+}
+
+#[cfg(any(windows, all(test, not(target_arch = "wasm32"), not(target_os = "wasi"))))]
+fn absolute_path_dirs(path: &std::ffi::OsStr) -> Vec<std::path::PathBuf> {
+    std::env::split_paths(path).filter(|dir| dir.is_absolute()).collect()
+}
+
+#[cfg(any(windows, all(test, not(target_arch = "wasm32"), not(target_os = "wasi"))))]
+fn windows_slicc_launch(path: &std::ffi::OsStr) -> Option<SliccLaunch> {
+    let dirs = absolute_path_dirs(path);
+    for dir in &dirs {
+        let program = dir.join("slicc.exe");
+        if program.is_file() {
+            return Some(SliccLaunch::Program(program));
+        }
+        let shim = dir.join("slicc.cmd");
+        if shim.is_file() {
+            return npm_shim_launch(dir, &shim, &dirs);
+        }
+    }
+    None
+}
+
+#[cfg(any(windows, all(test, not(target_arch = "wasm32"), not(target_os = "wasi"))))]
+fn npm_shim_launch(
+    dir: &std::path::Path,
+    shim: &std::path::Path,
+    dirs: &[std::path::PathBuf],
+) -> Option<SliccLaunch> {
+    use std::io::Read;
+    let mut body = Vec::new();
+    std::fs::File::open(shim)
+        .ok()?
+        .take(NPM_SHIM_MAX_BYTES)
+        .read_to_end(&mut body)
+        .ok()?;
+    let target = NPM_SHIM_TARGETS
+        .into_iter()
+        .find(|target| npm_shim_body(target).as_bytes() == body.as_slice())?;
+    let script = target
+        .split('\\')
+        .fold(dir.to_path_buf(), |path, part| path.join(part));
+    if !script.is_file() {
+        return None;
+    }
+    let node = std::iter::once(dir)
+        .chain(dirs.iter().map(std::path::PathBuf::as_path))
+        .map(|dir| dir.join("node.exe"))
+        .find(|node| node.is_file())?;
+    Some(SliccLaunch::NpmShim { node, script })
+}
+
+#[cfg(windows)]
+fn host_slicc_launch() -> Option<SliccLaunch> {
+    windows_slicc_launch(&std::env::var_os("PATH")?)
+}
+
+#[cfg(all(not(windows), not(target_arch = "wasm32"), not(target_os = "wasi")))]
+fn host_slicc_launch() -> Option<SliccLaunch> {
+    Some(SliccLaunch::Program(std::path::PathBuf::from("slicc")))
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "wasi")))]
 pub fn run_slicc_browsers(
     program: Option<&std::path::Path>,
+    timeout: Duration,
+    max_stdout: usize,
+) -> SliccBrowsersOutcome {
+    let launch = match program {
+        Some(path) => SliccLaunch::Program(path.to_path_buf()),
+        None => match host_slicc_launch() {
+            Some(launch) => launch,
+            None => return SliccBrowsersOutcome::Failed,
+        },
+    };
+    run_slicc_launch(&launch, timeout, max_stdout)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "wasi")))]
+fn run_slicc_launch(
+    launch: &SliccLaunch,
     timeout: Duration,
     max_stdout: usize,
 ) -> SliccBrowsersOutcome {
@@ -556,9 +659,14 @@ pub fn run_slicc_browsers(
         }
     }
 
-    let mut command = match program {
-        Some(path) => Command::new(path),
-        None => Command::new("slicc"),
+    let mut command = match launch {
+        SliccLaunch::Program(path) => Command::new(path),
+        #[cfg(any(windows, test))]
+        SliccLaunch::NpmShim { node, script } => {
+            let mut command = Command::new(node);
+            command.arg(script);
+            command
+        }
     };
     command
         .args(["browsers", "--json"])
@@ -999,6 +1107,10 @@ impl ScanFs for DiskFs {
         i64::try_from(micros).ok()
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32"), not(target_os = "wasi")))]
+#[path = "slicc_shim_test.rs"]
+mod slicc_shim_test;
 
 #[cfg(test)]
 mod tests {
