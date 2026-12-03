@@ -677,8 +677,25 @@ async function readSessionTree(client, targetId, sessionId, onlyUnknown = false)
   const gen = documentGens.get(targetId);
   const prior = documents.get(targetId);
   const candidates = new Map(childFrames.get(targetId));
-  const result = await client.send('Page.getFrameTree', {}, sessionId).catch(() => undefined);
-  if (sessions.get(targetId) !== sessionId || documentGens.get(targetId) !== gen) return;
+  const apply = (result) => {
+    if (sessions.get(targetId) === sessionId && documentGens.get(targetId) === gen)
+      applySessionTree(targetId, prior, candidates, result, onlyUnknown);
+  };
+  let received = false;
+  let replyError;
+  try {
+    await client.send('Page.getFrameTree', {}, sessionId, undefined, (error, result) => {
+      received = true;
+      replyError = error;
+      apply(error ? undefined : result);
+    });
+  } catch (error) {
+    if (!received) apply(undefined);
+    else if (error !== replyError) throw error;
+  }
+}
+
+function applySessionTree(targetId, prior, candidates, result, onlyUnknown) {
   if (result === undefined) {
     const known = documents.get(targetId);
     applyDocumentUrl(

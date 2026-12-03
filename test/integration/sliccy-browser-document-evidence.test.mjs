@@ -94,6 +94,7 @@ test('a failed blank child read suppresses delivery; a recovery read must classi
   const failure = Promise.withResolvers();
   page.read((reply) => {
     reply(error);
+    page.tick('main');
     failure.resolve();
   });
   const child = {
@@ -105,7 +106,6 @@ test('a failed blank child read suppresses delivery; a recovery read must classi
   };
   page.emit('Page.frameNavigated', { frame: child });
   await failure.promise;
-  page.tick('main');
   await page.drain();
   assert.deepEqual(page.lines, ['main']);
   assert.equal(await browser.eval(page.tab, '1'), 'fake-eval');

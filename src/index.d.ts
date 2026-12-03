@@ -25,7 +25,13 @@ export declare function connect(options?: CdpConnectOptions): Promise<CDPClient>
 export declare class CDPClient {
   constructor(socket?: typeof WebSocket);
   open(url: string, options?: { timeout?: number }): Promise<void>;
-  send(method: string, params?: CdpParams, sessionId?: string, timeout?: number): Promise<unknown>;
+  send(
+    method: string,
+    params?: CdpParams,
+    sessionId?: string,
+    timeout?: number,
+    onReply?: (error: Error | undefined, result: unknown) => void
+  ): Promise<unknown>;
   on(event: string, listener: CdpListener): () => void;
   off(event: string, listener: CdpListener): void;
   attach(targetId: string): Promise<string>;
