@@ -12,7 +12,7 @@ const frame = (id, url = `${origin}/`, securityOrigin = origin) => ({
 });
 
 for (const layout of ['local', 'remote']) {
-  for (const context of ['ordinary', 'protected', 'missing']) {
+  for (const context of ['ordinary', 'opaque', 'protected', 'missing']) {
     test(`page scope ${layout} inherited context ${context}`, async () => {
       const trees = { P: { frame: frame('P') } };
       const owner = layout === 'local' ? 'P' : 'M';
@@ -47,7 +47,7 @@ for (const layout of ['local', 'remote']) {
                 id: 99,
                 uniqueId: 'inherited-context',
                 name: '',
-                origin: context === 'ordinary' ? origin : 'https://protected.test',
+                origin: { ordinary: origin, opaque: '://' }[context] ?? 'https://protected.test',
                 auxData: { isDefault: true, frameId: 'INHERITED' },
               },
             });
@@ -68,10 +68,10 @@ for (const layout of ['local', 'remote']) {
             (result) => ({ result }),
             (error) => ({ error })
           );
-        if (context === 'ordinary') {
+        if (context === 'ordinary' || context === 'opaque') {
           assert.equal(attached.error, undefined, attached.error?.message);
           const session = attached.result.sessionId;
-          if (layout === 'local')
+          if (layout === 'local' && context === 'ordinary')
             await client.send('Page.createIsolatedWorld', { frameId: 'INHERITED' }, session);
           for (const method of [
             'Page.captureScreenshot',
