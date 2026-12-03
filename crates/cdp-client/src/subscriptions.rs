@@ -1,10 +1,5 @@
 use super::*;
 
-pub(super) enum Added {
-    Debugger,
-    Binding(String),
-}
-
 #[derive(PartialEq)]
 pub(super) enum Reply {
     Success,
@@ -28,7 +23,6 @@ struct ShownPause {
 #[derive(Default)]
 pub(super) struct Subscriptions {
     pub(super) debugger: bool,
-    bindings: BTreeMap<String, BTreeSet<String>>,
     scripts: BTreeMap<String, String>,
     paused: Option<ShownPause>,
     generation: u64,
@@ -37,12 +31,12 @@ pub(super) struct Subscriptions {
 pub(super) fn command(method: &str) -> bool {
     matches!(
         method,
-        "Debugger.enable" | "Debugger.disable" | "Debugger.resume" | "Runtime.addBinding" | "Runtime.removeBinding"
+        "Debugger.enable" | "Debugger.disable" | "Debugger.resume" | "Runtime.removeBinding"
     )
 }
 
 pub(super) fn event(method: &str) -> bool {
-    method.starts_with("Debugger.") || method == "Runtime.bindingCalled"
+    method.starts_with("Debugger.")
 }
 
 impl Cdp {
@@ -71,7 +65,7 @@ impl Cdp {
             })
     }
 
-    pub(super) fn subscription_context(&self, session: &str, params: &Value) -> Option<String> {
+    fn subscription_context(&self, session: &str, params: &Value) -> Option<String> {
         let id = params["executionContextId"].as_i64()?;
         let mut found = self.context_proofs.iter().filter(|((peer, _), proof)| peer == session && proof.id == id);
         let ((_, unique), _) = found.next()?;
@@ -108,23 +102,9 @@ impl Cdp {
                         pause.resume == Resume::Available && pause.document == self.event_document(session)
                     })
             }
-            "Runtime.addBinding" => valid_name && fields.len() == 2 && params["executionContextId"].is_i64(),
             "Runtime.removeBinding" => valid_name && fields.len() == 1,
             _ => false,
         };
-        if method == "Runtime.addBinding" && !valid {
-            return Err(BINDING_SCOPE.into());
-        }
-        if method == "Runtime.addBinding"
-            && self.context_proofs.iter().any(|((peer, _), p)| {
-                peer == session
-                    && !p.origin.is_empty()
-                    && self.guard.url(&p.origin)
-                    && params["executionContextId"].as_i64() == Some(p.id)
-            })
-        {
-            return Err(crate::worlds::REFUSAL.into());
-        }
         let locked_disable = method == "Debugger.disable" && self.subscription_client(session)
             && self.locked_setup(method, Some(session));
         if !valid
@@ -141,26 +121,10 @@ impl Cdp {
         method: &str,
         params: &Value,
         session: &str,
-        checks: &[(String, DocumentState)],
-        binding_context: Option<String>,
-    ) -> Result<Option<Added>, String> {
+    ) -> Result<bool, String> {
         self.admit_subscription(method, params, session)?;
         if let Some(reason) = self.worlds.reason(session, method, params) {
             return Err(reason.into());
-        }
-        if method == "Runtime.addBinding" {
-            let unique = binding_context.filter(|u| self.subscription_context(session, params).as_ref() == Some(u))
-                .ok_or_else(|| self.unverified())?;
-            let target = self.session_target(session).ok_or_else(|| self.refusal())?;
-            if !checks
-                .iter()
-                .any(|(page, state)| page == &target && self.subscription_world(session, &unique, state).is_some())
-            {
-                return Err(self.refusal());
-            }
-            let bindings = &mut self.subscriptions.entry(session.into()).or_default().bindings;
-            let added = bindings.entry(params["name"].as_str().unwrap().into()).or_default().insert(unique.clone());
-            return Ok(added.then_some(Added::Binding(unique)));
         }
         let sub = self.subscriptions.entry(session.into()).or_default();
         let added = match method {
@@ -171,15 +135,14 @@ impl Cdp {
             }
             _ => false,
         };
-        Ok(added.then_some(Added::Debugger))
+        Ok(added)
     }
 
     pub(super) fn finish_subscription(
         &mut self,
         method: &str,
-        params: &Value,
         session: &str,
-        added: Option<Added>,
+        added: bool,
         reply: Reply,
     ) {
         let Some(sub) = self.subscriptions.get_mut(session) else { return };
@@ -195,20 +158,10 @@ impl Cdp {
             return;
         }
         let ok = reply == Reply::Success;
-        if method == "Debugger.disable" && ok || method == "Debugger.enable" && !ok && added.is_some() {
+        if method == "Debugger.disable" && ok || method == "Debugger.enable" && !ok && added {
             sub.debugger = false;
             sub.scripts.clear();
             sub.paused = None;
-        }
-        if let Some(name) = params["name"].as_str() {
-            if method == "Runtime.removeBinding" && ok {
-                sub.bindings.remove(name);
-            }
-            if method == "Runtime.addBinding" && !ok {
-                if let (Some(scopes), Some(Added::Binding(world))) = (sub.bindings.get_mut(name), added) {
-                    scopes.remove(&world);
-                }
-            }
         }
     }
 
@@ -280,8 +233,6 @@ impl Cdp {
         let script =
             |id: &str| sub.scripts.get(id).is_some_and(|u| self.subscription_world(session, u, state).is_some());
         match event["method"].as_str() {
-            Some("Runtime.bindingCalled") => context.is_some() && p["name"].as_str().and_then(|n| sub.bindings.get(n))
-                .is_some_and(|worlds| unique.is_some_and(|id| worlds.contains(id))),
             Some("Debugger.scriptParsed" | "Debugger.scriptFailedToParse") => {
                 sub.debugger
                     && p["scriptId"].as_str().is_some_and(|s| !s.is_empty())

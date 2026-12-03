@@ -87,9 +87,13 @@ fn assert_binding_never_sent(cdp: &mut Cdp, s: &str, sent: &RefCell<Vec<Value>>,
 }
 
 #[test]
-fn target_wide_binding_is_refused_before_the_wire() {
+fn binding_registration_is_refused_before_the_wire_even_for_a_verified_context() {
     let (mut cdp, _, s, sent) = subscription_seed();
-    assert_binding_never_sent(&mut cdp, &s, &sent, json!({"name":"probe"}));
+    for name in ["probe", "atob"] {
+        for params in [json!({"name":name}), json!({"name":name,"executionContextId":8})] {
+            assert_binding_never_sent(&mut cdp, &s, &sent, params);
+        }
+    }
 }
 
 #[test]
@@ -103,43 +107,8 @@ fn neither_a_current_nor_a_future_world_name_confines_a_binding() {
 }
 
 #[test]
-fn binding_preflight_cannot_switch_worlds_or_outlive_a_protected_navigation_notice() {
-    for notify in [false, true] {
-        for reuse in [false, true] {
-            let (mut cdp, _, s, sent) = subscription_seed();
-            let events = if reuse {
-                vec![
-                    json!({"method":"Runtime.executionContextDestroyed","sessionId":s,"params":{"executionContextId":8,"executionContextUniqueId":"ordinary"}}),
-                    json!({"method":"Runtime.executionContextCreated","sessionId":s,"params":{"context":{"id":8,"uniqueId":"replacement","origin":"https://example.test","name":"","auxData":{"frameId":"T","isDefault":true}}}}),
-                ]
-            } else {
-                vec![json!({"method":"Page.frameStartedNavigating","sessionId":cdp.guards["T"],"params":{"frameId":"T","url":POPUP_SEVEN,"loaderId":"LP"}})]
-            };
-            let peer = std::mem::replace(&mut cdp.ws, Box::new(Pending { inbox: VecDeque::new(), answer: |_| vec![] }));
-            cdp.ws = Box::new(SubscriptionWire {
-                peer,
-                drop_next_resume_reply: false,
-                sent: Default::default(),
-                inbox: events.iter().map(Value::to_string).collect(),
-            });
-            let params = json!({"name":"late","executionContextId":8});
-            let result = if notify {
-                cdp.notify("Runtime.addBinding", params, Some(&s))
-            } else {
-                cdp.call("Runtime.addBinding", params, Some(&s)).map(drop)
-            };
-            assert!(result.is_err(), "notify={notify}, reused={reuse}");
-            assert!(sent.borrow().iter().all(|c| c["method"] != "Runtime.addBinding"));
-        }
-    }
-}
-
-#[test]
-fn ordinary_subscriptions_deliver_replay_bindings_pauses_and_cleanup() {
+fn ordinary_debugger_delivers_replay_pauses_and_cleanup() {
     let (mut cdp, _, s, sent) = subscription_seed();
-    let params = json!({"name":"placed","executionContextId":8});
-    cdp.notify("Runtime.addBinding", params.clone(), Some(&s)).unwrap();
-    assert!(sent.borrow().iter().any(|c| c["sessionId"] == s && c["method"] == "Runtime.addBinding" && c["params"] == params));
     let prior = cdp.events.len();
     cdp.call_enable("Debugger.enable", json!({}), Some(&s)).unwrap();
     assert!(cdp.events[prior..].contains(&subscription_script(&s, "replay", "https://example.test/file.js")));
@@ -147,18 +116,17 @@ fn ordinary_subscriptions_deliver_replay_bindings_pauses_and_cleanup() {
     assert!(cdp.events[prior..].contains(&subscription_pause(&s, "replay")));
     cdp.call("Debugger.resume", json!({}), Some(&s)).unwrap();
     cdp.absorb(subscription_binding(&s, "placed"));
-    assert!(cdp.events[prior..].contains(&subscription_binding(&s, "placed")));
+    assert!(!cdp.events[prior..].contains(&subscription_binding(&s, "placed")));
     cdp.absorb(json!({"method":"Runtime.executionContextsCleared","sessionId":s,"params":{}}));
     subscription_context(&mut cdp, &s, "next-context", "later", "https://example.test");
     let current = cdp.events.len();
     cdp.absorb(subscription_binding(&s, "placed"));
     cdp.absorb(subscription_pause(&s, "replay"));
-    assert_eq!(cdp.events.len(), current, "numeric context ID reuse must not transfer the old binding or script");
+    assert_eq!(cdp.events.len(), current, "numeric context ID reuse must not transfer the old script");
     assert!(cdp.call("Debugger.getScriptSource", json!({"scriptId":"replay"}), Some(&s)).is_err());
-    cdp.call("Runtime.addBinding", params, Some(&s)).unwrap();
-    cdp.absorb(subscription_binding(&s, "placed"));
-    assert!(cdp.events[current..].contains(&subscription_binding(&s, "placed")));
-    cdp.notify("Runtime.removeBinding", json!({"name":"placed"}), Some(&s)).unwrap();
+    let params = json!({"name":"placed"});
+    cdp.notify("Runtime.removeBinding", params.clone(), Some(&s)).unwrap();
+    assert!(sent.borrow().iter().any(|c| c["sessionId"] == s && c["method"] == "Runtime.removeBinding" && c["params"] == params));
     cdp.notify("Debugger.disable", json!({}), Some(&s)).unwrap();
     let prior = cdp.events.len();
     cdp.absorb(subscription_binding(&s, "placed"));
@@ -360,10 +328,9 @@ fn subscription_setup_does_not_admit_extra_controls_or_take_the_private_lease() 
 }
 
 #[test]
-fn recovery_preserves_the_debugger_but_needs_an_explicit_binding_in_the_new_world() {
+fn recovery_preserves_the_debugger_only_in_verified_worlds() {
     let (mut cdp, state, s, sent) = subscription_seed();
     cdp.call("Debugger.enable", json!({}), Some(&s)).unwrap();
-    cdp.call("Runtime.addBinding", json!({"name":"bridge","executionContextId":8}), Some(&s)).unwrap();
     let guard = cdp.guards["T"].clone();
     let sealed = own_error_frame("LE", POPUP_SEVEN);
     state.borrow_mut().frame = PopupFrame::Frame(sealed.clone());
@@ -395,11 +362,8 @@ fn recovery_preserves_the_debugger_but_needs_an_explicit_binding_in_the_new_worl
     let mark = cdp.events.len();
     cdp.absorb(subscription_binding(&s, "bridge"));
     assert_eq!(cdp.events.len(), mark);
-    assert_eq!(sent.borrow().iter().filter(|c| c["method"] == "Runtime.addBinding").count(), 1);
-    cdp.call("Runtime.addBinding", json!({"name":"bridge","executionContextId":8}), Some(&s)).unwrap();
-    cdp.absorb(subscription_binding(&s, "bridge"));
+    assert_binding_never_sent(&mut cdp, &s, &sent, json!({"name":"bridge","executionContextId":8}));
     cdp.absorb(subscription_script(&s, "recovered-id", "https://example.test/b.js"));
-    assert!(cdp.events[mark..].contains(&subscription_binding(&s, "bridge")));
     assert!(cdp.events[mark..].contains(&subscription_script(&s, "recovered-id", "https://example.test/b.js")));
 }
 
@@ -407,7 +371,7 @@ fn recovery_preserves_the_debugger_but_needs_an_explicit_binding_in_the_new_worl
 fn persistent_subscriptions_never_publish_restricted_documents_and_rescue_the_pause() {
     for variant in ["navigation", "client-redirect", "history", "pending", "sealed", "mixed", "popup", "swap", "protected-script"] {
         let (mut cdp, state, s, sent) = subscription_seed();
-        cdp.call("Runtime.addBinding", json!({"name":"placed","executionContextId":8}), Some(&s)).unwrap();
+        assert_binding_never_sent(&mut cdp, &s, &sent, json!({"name":"placed","executionContextId":8}));
         cdp.call("Debugger.enable", json!({}), Some(&s)).unwrap();
         let guard = cdp.guards["T"].clone();
         if variant == "mixed" {
@@ -445,7 +409,7 @@ fn persistent_subscriptions_never_publish_restricted_documents_and_rescue_the_pa
                 cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":guard,"params":{"frame":frame,"type":kind}}));
             }
         }
-        assert_eq!(sent.borrow().iter().filter(|c| c["method"] == "Runtime.addBinding").count(), 1, "{variant}");
+        assert!(!sent.borrow().iter().any(|c| c["method"] == "Runtime.addBinding"), "{variant}");
         assert!(!sent.borrow().iter().any(|c| c["method"] == "Runtime.removeBinding"), "{variant}");
         let mark = cdp.events.len();
         let wire = sent.borrow().len();

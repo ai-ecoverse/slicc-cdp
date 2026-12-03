@@ -144,6 +144,8 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     'Target.closeTarget',
   ])
     assert.ok(literals(control).includes(method), method);
+  assert.ok(literals(refused).includes('Runtime.addBinding'));
+  assert.ok(literals(content).includes('Runtime.removeBinding'));
   assert.ok(literals(content).includes('Network.getResponseBody'));
   for (const event of [
     'Page.loadEventFired',

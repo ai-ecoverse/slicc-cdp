@@ -82,6 +82,13 @@ impl Worlds {
         if Self::sensitive(method) && self.has_hidden(session) && method != "Runtime.addBinding" {
             return Some(REFUSAL);
         }
+        if method == "Runtime.addBinding" && !Self::selectors(params) {
+            return Some(if self.has_hidden(session) {
+                REFUSAL
+            } else {
+                UNSEEN
+            });
+        }
         if walk(params, &mut |key, value| {
             self.status(session, key, value) == Some(Some(true))
         }) {

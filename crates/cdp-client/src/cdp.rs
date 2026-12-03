@@ -70,7 +70,6 @@ const DOCUMENT_CHAIN_DEPTH: usize = 8;
 const WAITER_SLICE: Duration = Duration::from_millis(5);
 const AUTO_ATTACH: &str = "slicc: refused: auto-attach is not supported by slicc-cdp\n";
 const FLATTEN: &str = "slicc: refused: attach with flatten: true\n";
-pub(crate) const BINDING_SCOPE: &str = "slicc: refused: Runtime.addBinding requires a non-empty name and a numeric executionContextId only\n";
 const PERSISTENT: &str = "slicc: refused: persistent page capabilities are not supported by slicc-cdp\n";
 pub const COOKIES: &str = "slicc: refused: cookies on seven's origin\n";
 pub const UNPLACEABLE: &str = "slicc: refused: a frame on this page is on an origin slicc can't place\n";
@@ -1424,7 +1423,6 @@ impl Cdp {
             self.check_recording()?;
             return result;
         }
-        let binding_context = session_id.filter(|_| method == "Runtime.addBinding").and_then(|s| self.subscription_context(s, &params));
         let mut checks = self.page_scope_admit_prepare(method, std::slice::from_ref(&params), &params, session_id, timeout, holder_debugger, retry_opt_in)?;
         #[cfg(test)]
         self.runtime_stage(method, "pin");
@@ -1456,7 +1454,7 @@ impl Cdp {
         #[cfg(test)]
         self.runtime_stage(method, "forward");
         let subscription = !holder_debugger && subscriptions::command(method);
-        let added = if subscription { self.start_subscription(method, &params, session_id.unwrap_or(""), &checks, binding_context)? } else { None };
+        let added = subscription && self.start_subscription(method, &params, session_id.unwrap_or(""))?;
         let answer = if method.ends_with(".enable") && forwarded == method {
             self.exchange_reply_code(method, sent, session_id, timeout, false, missing_method)
         } else { self.raw_call_execution(&forwarded, sent, compile_session.as_deref().or(session_id), timeout, executed) };
@@ -1541,8 +1539,8 @@ impl Cdp {
         Ok(result)
         })();
         if subscription {
-            let reply = if matches!(method, "Debugger.enable" | "Runtime.addBinding") && admitted.is_err() { Reply::Failure } else { reply };
-            self.finish_subscription(method, &params, session_id.unwrap_or(""), added, reply);
+            let reply = if method == "Debugger.enable" && admitted.is_err() { Reply::Failure } else { reply };
+            self.finish_subscription(method, session_id.unwrap_or(""), added, reply);
         }
         admitted
     }
@@ -1871,7 +1869,7 @@ impl Cdp {
         }
         if method == "Browser.setWindowBounds" {
             self.admit_window(params, session_id)?;
-        } else if shield::persistent_capability(method) && debugger_lifetime(method) != Some(DebuggerLifetime::Persistent) && method != "Runtime.addBinding" && !self.locked_setup(method, session_id) && !self.network_state_admitted(method, params, session_id) {
+        } else if shield::persistent_capability(method) && debugger_lifetime(method) != Some(DebuggerLifetime::Persistent) && !self.locked_setup(method, session_id) && !self.network_state_admitted(method, params, session_id) {
             return Err(PERSISTENT.into());
         }
         if method == "Target.autoAttachRelated" || method == "Target.setAutoAttach"
@@ -6640,6 +6638,7 @@ impl Cdp {
             }
             return;
         }
+        if value["method"] == "Runtime.bindingCalled" { return }
         self.adopt_guard_attach(&value);
         self.observe_renderer_crash(&value);
         if value["method"] == "Debugger.paused" && value["sessionId"].as_str().is_some_and(|s| self.content_blocked(s) || self.document_locked(s) || self.away_sessions.contains_key(s) || self.origin_probing && !self.client_sessions.contains(s)) {
@@ -7025,9 +7024,10 @@ fn content_command(method: &str, params: &Value) -> Option<bool> {
         | "Debugger.setInstrumentationBreakpoint" | "Emulation.setVirtualTimePolicy" | "Overlay.setShowPaintRects"
         | "Page.addScriptToEvaluateOnLoad" | "Security.setIgnoreCertificateErrors" | "Inspector.enable"
         | "Storage.getSharedStorageEntries" | "Storage.getSharedStorageMetadata" | "Storage.getInterestGroupDetails" | "Storage.getTrustTokens"
-        | "Storage.getAffectedUrlsForThirdPartyCookieMetadata" | "Storage.trackCacheStorageForOrigin" | "Storage.trackIndexedDBForStorageKey" => None,
+        | "Storage.getAffectedUrlsForThirdPartyCookieMetadata" | "Storage.trackCacheStorageForOrigin" | "Storage.trackIndexedDBForStorageKey"
+        | "Runtime.addBinding" => None,
         "Runtime.evaluate" | "Runtime.callFunctionOn" | "Runtime.awaitPromise" | "Runtime.compileScript" | "Runtime.runScript"
-        | "Runtime.addBinding" | "Runtime.removeBinding"
+        | "Runtime.removeBinding"
         | "Runtime.getProperties" | "Runtime.getExceptionDetails" | "Runtime.queryObjects" | "Runtime.globalLexicalScopeNames" | "Runtime.getHeapUsage" | "Runtime.discardConsoleEntries"
         | "DOM.collectClassNamesFromSubtree" | "DOM.copyTo" | "DOM.describeNode" | "DOM.focus" | "DOM.getAttributes" | "DOM.getBoxModel" | "DOM.getContentQuads"
         | "DOM.getDocument" | "DOM.getFlattenedDocument" | "DOM.getNodesForSubtreeByStyle" | "DOM.getNodeForLocation" | "DOM.getOuterHTML" | "DOM.getRelayoutBoundary" | "DOM.getSearchResults"

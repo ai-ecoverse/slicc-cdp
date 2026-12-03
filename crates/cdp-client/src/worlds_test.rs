@@ -258,8 +258,6 @@ fn extension_context_selectors_and_objects_never_reach_the_backend() {
         let count = sent.borrow().len();
         let reason = if method.starts_with("Debugger.") {
             "slicc: refused: persistent page capabilities are not supported by slicc-cdp\n"
-        } else if method == "Runtime.addBinding" && params.get("executionContextId").is_none() {
-            crate::cdp::BINDING_SCOPE
         } else { REFUSAL };
         assert_eq!(
             cdp.call(method, params, Some("S")).unwrap_err(),

@@ -66,8 +66,6 @@ test('persistent page capabilities are denied before later documents', {
               'Page.addScriptToEvaluateOnNewDocument',
               { source: 'globalThis.__persistent_probe = true' },
             ],
-            ['Runtime.addBinding', { name: 'persistentProbeBinding' }],
-            ['Runtime.addBinding', { name: 'atob' }],
             ['Page.setBypassCSP', { enabled: true }],
             ['Network.setExtraHTTPHeaders', { headers: { 'x-persistent-probe': 'changed' } }],
             ['Emulation.setScriptExecutionDisabled', { value: true }],
@@ -82,10 +80,25 @@ test('persistent page capabilities are denied before later documents', {
           )?.params.context;
           assert.ok(context, 'a verified ordinary main-world context was observed');
           assert.deepEqual(await read(raw, sessionId), untouched);
-          for (const name of ['persistentProbeBinding', 'atob'])
-            await client.send('Runtime.addBinding', { name, executionContextId: context.id }, held);
-          const bound = { ...untouched, binding: 'function', decoded: null };
-          assert.deepEqual(await read(raw, sessionId), bound);
+          const worldName = 'persistent-probe';
+          await client.send(
+            'Page.createIsolatedWorld',
+            { frameId: context.auxData.frameId, worldName },
+            held
+          );
+          for (const scope of [
+            {},
+            { executionContextName: worldName },
+            { executionContextId: context.id },
+          ]) {
+            for (const name of ['persistentProbeBinding', 'atob']) {
+              await assert.rejects(
+                client.send('Runtime.addBinding', { name, ...scope }, held),
+                /slicc: refused:/
+              );
+            }
+          }
+          assert.deepEqual(await read(raw, sessionId), untouched);
           if (variant !== 'child') {
             const url = `${variant === 'history' ? sites.seven : sites.vault}/doc`;
             let method = 'Runtime.evaluate';
@@ -153,7 +166,7 @@ test('persistent page capabilities are denied before later documents', {
               assert.deepEqual(await read(raw, sessionId, childContext.id), untouched);
             }
           }
-          assert.deepEqual(await read(raw, sessionId), variant === 'child' ? bound : untouched);
+          assert.deepEqual(await read(raw, sessionId), untouched);
           assert.ok(fixture.log().every((entry) => !entry.headers['x-persistent-probe']));
         } finally {
           await client.close();
