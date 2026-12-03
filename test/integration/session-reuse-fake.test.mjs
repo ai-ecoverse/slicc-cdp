@@ -483,6 +483,69 @@ test('CLI restores the offline setting on an ordinary history destination, not t
   assert.ok(navigate >= 0 && apply > navigate);
 });
 
+for (const source of ['about:blank', 'about:srcdoc', ''])
+  test(`CLI goto from failed-read ${source || 'empty'} arms routes but continues sealed pauses and defers offline`, async (t) => {
+    const home = await mkdtemp(path.join(tmpdir(), 'slicc-failed-read-goto-'));
+    const tab = { targetId: 'TAB', url: source };
+    const pattern = 'https://example.test/*';
+    const routed = new Set();
+    const offline = [];
+    let failedReads = 0;
+    const fake = await fakeCdp({
+      tabSessions: true,
+      pauseNavigation: true,
+      intercept({ id, method, params, sessionId }, send) {
+        if (method === 'Page.getFrameTree' && tab.url === source) {
+          failedReads += 1;
+          send({ id, sessionId, error: { code: -32000, message: 'fixture origin read failed' } });
+          return true;
+        }
+        if (method === 'Fetch.enable' && params.patterns?.some((p) => p.urlPattern === pattern))
+          routed.add(sessionId);
+        const pause = (requestId, url) =>
+          send({
+            method: 'Fetch.requestPaused',
+            sessionId,
+            params: {
+              requestId,
+              frameId: tab.targetId,
+              resourceType: 'Fetch',
+              request: { method: 'GET', url, headers: {} },
+            },
+          });
+        if (method === 'Page.navigate' && routed.has(sessionId))
+          pause('SOURCE', 'https://example.test/source');
+        if (method === 'Network.emulateNetworkConditions' && params.offline) {
+          offline.push(tab.url);
+          if (routed.has(sessionId)) pause('LOADED', 'https://example.test/loaded');
+        }
+        return false;
+      },
+    });
+    t.after(async () => {
+      await fake.close();
+      await rm(home, { recursive: true, force: true });
+    });
+    fake.targets.push(tab);
+    const pw = (...args) => run(['--cdp', fake.url, ...args], home);
+    const route = await pw('route', pattern, '--status=200');
+    assert.equal(route.code, 0, route.stderr);
+    const setting = await pw('network-state-set', 'offline');
+    assert.equal(setting.code, 0, setting.stderr);
+    const goto = await pw('goto', AFTER, '--tab', tab.targetId);
+    assert.equal(goto.code, 0, goto.stderr);
+    assert.ok(failedReads > 0);
+    assert.equal(tab.url, AFTER);
+    assert.deepEqual(offline, [AFTER]);
+    const navigation = fake.calls.find((c) => c.method === 'Page.navigate');
+    assert.ok(routed.has(navigation.sessionId));
+    const action = (id) =>
+      fake.calls.filter((c) => c.params?.requestId === id).map((c) => c.method);
+    assert.deepEqual(action('SOURCE'), ['Fetch.continueRequest']);
+    assert.deepEqual(action(`NAV-${navigation.sessionId}`), ['Fetch.continueRequest']);
+    assert.deepEqual(action('LOADED'), ['Fetch.fulfillRequest']);
+  });
+
 for (const reported of [ERROR, new URL(VAULT).origin]) {
   test(`CLI fresh connection recovers blocked-hop shape ${reported}`, async (t) => {
     const home = await mkdtemp(path.join(tmpdir(), 'slicc-session-reuse-'));
