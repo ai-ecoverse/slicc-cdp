@@ -243,7 +243,7 @@ impl Holder {
             if self.destroyed(cdp) {
                 return Ok(End::Closed);
             }
-            cdp.take_notices().iter().for_each(|notice| eprint!("{notice}"));
+            cdp.take_notices().iter().for_each(|notice| crate::sanitize::notice(notice));
             if beat.elapsed() >= BEAT {
                 self.beat()?;
                 beat = Instant::now();

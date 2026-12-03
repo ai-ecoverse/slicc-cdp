@@ -1931,11 +1931,11 @@ fn ensure_lick_dirs(slicc_dir: &str) {
 
 fn atomic_write(path: &str, data: &[u8]) {
     let Ok(body) = std::str::from_utf8(data) else {
-        eprintln!("discover: write {path}: state was not UTF-8");
+        crate::sanitize::notice(&format!("discover: write {path}: state was not UTF-8\n"));
         return;
     };
     if let Err(error) = crate::session::write_private_file(std::path::Path::new(path), body) {
-        eprintln!("discover: write {path}: {}", error.trim_end());
+        crate::sanitize::notice(&format!("discover: write {path}: {}\n", error.trim_end()));
     }
 }
 
@@ -1992,7 +1992,7 @@ fn run_exec_sink(cmd: &str, timeout: Duration, event: &DiscoveryEvent) {
     let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("discover: --exec failed to start: {e}");
+            crate::sanitize::notice(&format!("discover: --exec failed to start: {e}\n"));
             return;
         }
     };
@@ -2007,10 +2007,10 @@ fn run_exec_sink(cmd: &str, timeout: Duration, event: &DiscoveryEvent) {
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
-                    eprintln!(
-                        "discover: --exec exited with {}",
+                    crate::sanitize::notice(&format!(
+                        "discover: --exec exited with {}\n",
                         status.code().unwrap_or(-1)
-                    );
+                    ));
                 }
                 return;
             }
@@ -2019,13 +2019,13 @@ fn run_exec_sink(cmd: &str, timeout: Duration, event: &DiscoveryEvent) {
                     kill_process_group(&child);
                     let _ = child.kill();
                     let _ = child.wait();
-                    eprintln!("discover: --exec timed out after {}s", timeout.as_secs());
+                    crate::sanitize::notice(&format!("discover: --exec timed out after {}s\n", timeout.as_secs()));
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => {
-                eprintln!("discover: --exec wait error: {e}");
+                crate::sanitize::notice(&format!("discover: --exec wait error: {e}\n"));
                 return;
             }
         }
@@ -2038,10 +2038,10 @@ fn kill_process_group(child: &std::process::Child) {
     unsafe {
         let ret = libc::kill(-pid, libc::SIGKILL);
         if ret != 0 {
-            eprintln!(
-                "discover: kill process group failed: {}",
+            crate::sanitize::notice(&format!(
+                "discover: kill process group failed: {}\n",
                 std::io::Error::last_os_error()
-            );
+            ));
         }
     }
 }

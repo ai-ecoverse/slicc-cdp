@@ -62,7 +62,7 @@ fn notice(withheld: &mut bool) -> Option<&'static str> {
 
 fn announce(mut ready: Value, withheld: &mut bool, stdout: &mut impl Write, stderr: &mut impl Write) -> Result<(), String> {
     if let Some(notice) = notice(withheld) {
-        let _ = stderr.write_all(notice.as_bytes()).and_then(|_| stderr.flush());
+        let _ = stderr.write_all(cdp_client::url_params::apply(notice).as_bytes()).and_then(|_| stderr.flush());
         ready["embed"] = json!("withheld");
     }
     write_event(stdout, &ready)
@@ -477,7 +477,7 @@ impl Holder {
                 if self.recheck(cdp)? { return Ok("closed".into()) }
                 retry = Instant::now() + Duration::from_millis(250);
             }
-            for notice in cdp.take_notices() { eprint!("{notice}"); }
+            for notice in cdp.take_notices() { crate::sanitize::notice(&notice); }
             cdp.pump(Instant::now() + Duration::from_millis(50))?;
         }
     }
@@ -826,7 +826,7 @@ impl Holder {
         }
         let forced = teardown_until(cdp, self.session.as_deref(), deadline, |_| {});
         if let Some(limit) = cdp.receive_limit() {
-            eprint!("{}", receive_limit_warning(&limit));
+            crate::sanitize::notice(&receive_limit_warning(&limit));
             reason = "receive-limit".into();
         }
         (reason, captured, forced)

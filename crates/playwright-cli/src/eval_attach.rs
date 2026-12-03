@@ -156,7 +156,7 @@ impl Holder<'_> {
             self.active.retain(|key, _| self.observed.contains(key));
             lease.publish(self.active.values().cloned().collect())?;
             cdp.pump(Instant::now() + Duration::from_millis(100))?;
-            for notice in cdp.take_notices() { eprint!("{notice}"); }
+            for notice in cdp.take_notices() { crate::sanitize::notice(&notice); }
         }
     }
 

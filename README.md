@@ -311,7 +311,7 @@ To hide values you name, use `redactUrlParams` as `@playwright/cli` does. Every 
 { "redactUrlParams": ["code", "id_token", "access_token"] }
 ```
 
-A file ending in `.ini` takes `redactUrlParams[]=code` lines. Only `redactUrlParams` is read; every other setting in the file is ignored. A config file that can't be read or parsed stops the command with an error: exit 1 from `playwright-cli`, exit 2 from `curlwright`. The list applies to what the command prints: `playwright-cli`'s output and the JSON events of its holders, and `curlwright`'s stderr, `-i` headers and `-w` output. Response bodies and files a command writes are left as they are.
+A file ending in `.ini` takes `redactUrlParams[]=code` lines. Only `redactUrlParams` is read; every other setting in the file is ignored. A config file that can't be read or parsed stops the command with an error: exit 1 from `playwright-cli`, exit 2 from `curlwright`. The list applies to what the command prints: `playwright-cli`'s output, including the JSON events of its holders and the warnings they print to stderr, and `curlwright`'s stderr, `-i` headers and `-w` output. Response bodies and files a command writes are left as they are.
 
 ## Intent
 
