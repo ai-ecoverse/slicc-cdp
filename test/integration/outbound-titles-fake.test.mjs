@@ -460,7 +460,7 @@ for (const transport of ['native', 'wasi']) {
         /slicc: refused:/
       );
       await assert.rejects(
-        client.send('Runtime.addBinding', { name: 'fixture' }, session),
+        client.send('Runtime.addBinding', { name: 'fixture', executionContextId: -1 }, session),
         /slicc: refused:/
       );
       assert.equal(

@@ -16,6 +16,8 @@ mod eval_early;
 mod har_guard;
 #[path = "page_scope.rs"]
 mod page_scope;
+#[path = "subscriptions.rs"]
+mod subscriptions;
 #[path = "sealed.rs"]
 mod sealed;
 #[path = "document_order.rs"]
@@ -199,6 +201,7 @@ struct OriginNotice {
 
 struct PendingEvent {
     document: Option<EventDocument>,
+    subscription_world: Option<(u64, Option<String>)>,
     event: Value,
     public_detach: Option<String>,
     origin: Option<OriginNotice>,
@@ -335,6 +338,7 @@ pub struct Cdp {
     unobserved: BTreeSet<String>,
     route_attested: bool,
     eval_early: eval_early::Early,
+    subscriptions: BTreeMap<String, subscriptions::Subscriptions>,
     har: har_guard::Har,
     receive_budget: Option<crate::net::ReceiveBudget>,
     waiting_calls: BTreeSet<i64>,
@@ -589,6 +593,7 @@ impl Cdp {
             unobserved: BTreeSet::new(),
             route_attested: false,
             eval_early: eval_early::Early::default(),
+            subscriptions: BTreeMap::new(),
             har: har_guard::Har::default(),
             receive_budget: None,
             waiting_calls: BTreeSet::new(),
@@ -675,6 +680,7 @@ impl Cdp {
         let target = target.to_string();
         let guard = format!("fixture-guard:{session}");
         self.targets.insert(target.clone(), json!({"targetId":target,"type":"page","url":"https://example.test/"}));
+        self.client_sessions.insert(session.into());
         self.session_targets.insert(session.into(), target.clone());
         self.guards.insert(target.clone(), guard.clone());
         self.guard_sessions.insert(guard);
@@ -1447,9 +1453,13 @@ impl Cdp {
         let locked_setup = self.locked_setup(method, session_id);
         #[cfg(test)]
         self.runtime_stage(method, "forward");
+        let subscription = !holder_debugger && subscriptions::command(method);
+        let added = if subscription { self.start_subscription(method, &params, session_id.unwrap_or(""), &checks)? } else { None };
         let answer = if method.ends_with(".enable") && forwarded == method {
             self.exchange_reply_code(method, sent, session_id, timeout, false, missing_method)
         } else { self.raw_call_execution(&forwarded, sent, compile_session.as_deref().or(session_id), timeout, executed) };
+        let acknowledged = answer.is_ok();
+        let admitted = (|| {
         let result = match answer {
             Ok(result) => result,
             Err(message) if missing_method.is_some() => return Err(message),
@@ -1522,6 +1532,12 @@ impl Cdp {
         #[cfg(test)]
         self.runtime_stage(method, "complete");
         Ok(result)
+        })();
+        if subscription {
+            let keep = if matches!(method, "Debugger.enable" | "Runtime.addBinding") { admitted.is_ok() } else { acknowledged };
+            self.finish_subscription(method, &params, session_id.unwrap_or(""), added, keep);
+        }
+        admitted
     }
 
     pub fn call_batch(&mut self, method: &str, batch: Vec<Value>, session_id: Option<&str>) -> Result<Vec<Value>, String> {
@@ -1759,7 +1775,7 @@ impl Cdp {
 
     fn admit_for(&mut self, method: &str, params: &Value, session_id: Option<&str>, holder_debugger: bool, refresh_left: Duration) -> Result<(), String> {
         if let Some(error) = self.guard.configuration_error() { return Err(format!("{error}\n")) }
-        if debugger_domain(method) && (!holder_debugger || !matches!(debugger_lifetime(method), Some(DebuggerLifetime::Persistent | DebuggerLifetime::Cleanup | DebuggerLifetime::Control))) { return Err(PERSISTENT.into()); }
+        if debugger_domain(method) && !subscriptions::command(method) && (!holder_debugger || !matches!(debugger_lifetime(method), Some(DebuggerLifetime::Persistent | DebuggerLifetime::Cleanup | DebuggerLifetime::Control))) { return Err(PERSISTENT.into()); }
         if self.renderer_crashed(session_id, params.get("targetId").and_then(Value::as_str)) { return Err(RENDERER_CRASHED.to_string()) }
         if method == "Page.handleJavaScriptDialog" {
             if session_id.is_some_and(|s| self.sealed_session(s)) && !self.sealed_method_allowed(method, params) { return Err(self.refusal()) }
@@ -1820,6 +1836,7 @@ impl Cdp {
         if crosses_frames(method, params) && self.frame_tree_refused(session_id)? {
             return Err(self.refusal());
         }
+        if !holder_debugger && subscriptions::command(method) { self.admit_subscription(method, params, session_id.unwrap_or(""))?; }
         if Worlds::selectors(params) || Worlds::sensitive(method) {
             let session = session_id.unwrap_or("");
             if !self.worlds.enabled(session) && (Worlds::sensitive(method) || self.worlds.reason(session, method, params).is_some()) {
@@ -1842,7 +1859,7 @@ impl Cdp {
         }
         if method == "Browser.setWindowBounds" {
             self.admit_window(params, session_id)?;
-        } else if shield::persistent_capability(method) && debugger_lifetime(method) != Some(DebuggerLifetime::Persistent) && !self.locked_setup(method, session_id) && !self.network_state_admitted(method, params, session_id) {
+        } else if shield::persistent_capability(method) && debugger_lifetime(method) != Some(DebuggerLifetime::Persistent) && method != "Runtime.addBinding" && !self.locked_setup(method, session_id) && !self.network_state_admitted(method, params, session_id) {
             return Err(PERSISTENT.into());
         }
         if method == "Target.autoAttachRelated" || method == "Target.setAutoAttach"
@@ -1998,12 +2015,12 @@ impl Cdp {
     }
 
     pub fn settled_refusal(&self, method: &str, params: &Value, session_id: Option<&str>) -> Option<String> {
-        if debugger_domain(method) { return Some(PERSISTENT.into()); }
+        if debugger_domain(method) && !subscriptions::command(method) { return Some(PERSISTENT.into()); }
         let session_id = session_id.filter(|id| !id.is_empty());
         if self.renderer_crashed(session_id, params.get("targetId").and_then(Value::as_str)) { return Some(RENDERER_CRASHED.to_string()) }
         if method == "Page.handleJavaScriptDialog" || harmless(method, params) { return None }
         if session_id.is_some_and(|session| self.blocked.contains(session)) { return Some(self.refusal()) }
-        if self.locked_setup(method, session_id) { return None }
+        if subscriptions::command(method) || self.locked_setup(method, session_id) { return None }
         let reason = if matches!(method, "Network.loadNetworkResource" | "Page.captureSnapshot") {
             self.refusal()
         } else if shield::persistent_capability(method) && debugger_lifetime(method) != Some(DebuggerLifetime::Persistent) && method != "Browser.setWindowBounds" && (session_id.is_none() || !shield::network_state(method, params)) {
@@ -2122,6 +2139,7 @@ impl Cdp {
             if !checks.iter().any(|(known, _)| known == &target) {
                 let selected_frame = params.get("frameId").and_then(Value::as_str).map(str::to_string).or_else(|| {
                     ["contextId", "executionContextId", "uniqueContextId", "executionContextUniqueId", "executionContextName"].into_iter().find_map(|key| {
+                        if method == "Runtime.addBinding" && key == "executionContextName" { return None }
                         let value = params.get(key)?;
                         let label = if matches!(key, "contextId" | "executionContextId") { "id" } else if key == "executionContextName" { "name" } else { "unique" };
                         let value = value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string());
@@ -2149,6 +2167,7 @@ impl Cdp {
                 self.runtime_prepare_probe("blocking", json!({"blocked":self.blocked.contains(session)}));
                 if self.blocked.contains(session) { return Err(self.refusal()) }
                 for key in ["frameId", "contextId", "executionContextId", "uniqueContextId", "executionContextUniqueId", "executionContextName"] {
+                    if method == "Runtime.addBinding" && key == "executionContextName" { continue }
                     if let Some(value) = params.get(key) {
                         let frame = if key == "frameId" {
                             value.as_str().map(str::to_string)
@@ -2464,6 +2483,8 @@ impl Cdp {
             self.worlds.enable(session_id.unwrap_or(""));
         } else if method == "Runtime.disable" {
             self.worlds.disable(session_id.unwrap_or(""));
+            self.context_proofs.retain(|(owner, _), _| Some(owner.as_str()) != session_id);
+            self.retire_subscription_worlds(session_id.unwrap_or(""));
         }
         self.worlds.reply(session_id.unwrap_or(""), method, &result);
         if method == "Page.createIsolatedWorld" {
@@ -4545,7 +4566,8 @@ impl Cdp {
             self.ws.shutdown();
         } else if self.closed.is_none() {
             let document = event["sessionId"].as_str().map(|s| self.event_document(s));
-            self.pending_events.push_back(PendingEvent { document, event, origin, public_detach });
+            let subscription_world = self.queued_subscription_world(&event);
+            self.pending_events.push_back(PendingEvent { document, subscription_world, event, origin, public_detach });
         }
     }
 
@@ -4569,9 +4591,9 @@ impl Cdp {
                 }
             } else {
                 let pending = self.pending_events.pop_front().unwrap();
-                if pending.document.is_none() || pending.document == pending.event["sessionId"].as_str().map(|s| self.event_document(s)) {
+                if (pending.document.is_none() || pending.document == pending.event["sessionId"].as_str().map(|s| self.event_document(s))) && pending.subscription_world == self.queued_subscription_world(&pending.event) {
                     self.deliver_probe_echo(pending.event, pending.public_detach.is_some());
-                }
+                } else { self.rescue_subscription_pause(&pending.event); }
             }
         }
     }
@@ -5105,6 +5127,11 @@ impl Cdp {
             } else if method == "Page.frameDetached" {
                 let id = params.get("frameId").and_then(Value::as_str).unwrap_or("").to_string();
                 if params.get("reason").and_then(Value::as_str) == Some("remove") { self.note_frame_removal(&target, &id); }
+                let peers: Vec<_> = self.subscriptions.keys().filter(|s| self.session_target(s).as_ref() == Some(&target)).cloned().collect();
+                for peer in peers {
+                    self.context_proofs.retain(|(owner, _), proof| owner != &peer || proof.frame != id);
+                    self.retire_subscription_worlds(&peer);
+                }
                 self.forget_frame_order(&target, session.as_deref().unwrap_or(""), &id, matches!(params.get("reason").and_then(Value::as_str), Some("remove" | "swap")));
                 if self.document_versions.remove(&(target.clone(), id)).is_some() {
                     *self.document_epochs.entry(target).or_default() += 1;
@@ -5122,6 +5149,7 @@ impl Cdp {
                 let owners: BTreeSet<String> = self.context_proofs.keys().map(|(owner, _)| owner.clone()).chain(self.created_contexts.iter().map(|(owner, _)| owner.clone())).filter(|owner| owner == session || target.is_some() && self.session_target(owner) == target).collect();
                 self.context_proofs.retain(|(owner, key), proof| !owners.contains(owner) || !(cleared || id == Some(proof.id) || unique == Some(key.as_str())));
                 self.created_contexts.retain(|(owner, key)| !owners.contains(owner) || !(cleared || id == Some(*key)));
+                for owner in owners { self.retire_subscription_worlds(&owner); }
             }
         }
         if method == "Runtime.executionContextCreated" {
@@ -5969,13 +5997,17 @@ impl Cdp {
     }
 
     fn deliver_event(&mut self, mut value: Value) {
+        if value["method"].as_str().is_some_and(subscriptions::event) { self.deliver_subscription(value); return }
         let withheld = value["method"].as_str().is_some_and(|m| m != "Page.screencastFrame" && self.guard.sealed_event(m))
             && value["sessionId"].as_str().is_some_and(|s| self.document_locked(s));
         self.watch(&mut value);
+        self.release_stale_subscription_pauses();
         if !withheld { self.publish_event(value); }
     }
 
-    fn publish_event(&mut self, mut value: Value) {
+    fn publish_event(&mut self, value: Value) { self.publish_checked_event(value, None); }
+
+    fn publish_checked_event(&mut self, mut value: Value, subscription: Option<&mut bool>) {
         if self.closed.as_deref() == Some(NOTICE_OVERFLOW) { return }
         let method = value.get("method").and_then(Value::as_str).unwrap_or("");
         if value.pointer("/params/targetInfo").is_some_and(Value::is_object)
@@ -6009,7 +6041,7 @@ impl Cdp {
             return;
         }
         if self.guard.sealed_event(method) && self.document_locked(session) { return }
-        if page_scope::content_event(method) || method == "DOM.documentUpdated" && self.session_target(session).is_some_and(|t| self.guards.contains_key(&t)) {
+        if subscription.is_none() && page_scope::content_event(method) || method == "DOM.documentUpdated" && self.session_target(session).is_some_and(|t| self.guards.contains_key(&t)) {
             let session = value.get("sessionId").and_then(Value::as_str);
             if session.is_some_and(|session| self.guard_sessions.contains(session)) { return }
             if self.checking_page_events { self.queue_event(value, None, None); return }
@@ -6041,13 +6073,8 @@ impl Cdp {
             return
         }
         if session.and_then(|id| self.session_target(id)).is_some_and(|target| self.abandoned.contains(&target) && self.is_protected_target(&target)) { return }
-        if self.worlds.event(&value, &self.guard) {
-            if value.get("method").and_then(Value::as_str) == Some("Debugger.paused") {
-                let _ = self.send("Debugger.resume", json!({}), value.get("sessionId").and_then(Value::as_str));
-            }
-            return;
-        }
-        if value.get("method").and_then(Value::as_str).is_some_and(|method| method.starts_with("Debugger.")) { return; }
+        if self.worlds.event(&value, &self.guard) { return }
+        if value["method"].as_str().is_some_and(subscriptions::event) && subscription.is_none() { return }
         if guarded && !value.get("method").and_then(Value::as_str).unwrap_or("").starts_with("Target.") {
             self.fail_seen_network(&value);
             return;
@@ -6111,6 +6138,7 @@ impl Cdp {
             }
         }
         if !terminal { self.visible_network(&value); }
+        if let Some(published) = subscription { *published = true; }
         self.events.push(value);
         if let Some(id) = id {
             if self.requests.get(&id) == Some(&false) {
@@ -6557,6 +6585,7 @@ impl Cdp {
         self.worlds.event(&json!({"method":"Target.detachedFromTarget","params":{"sessionId":session}}), &self.guard);
         self.issued.forget(session);
         self.eval_early.arms.remove(session);
+        self.subscriptions.remove(session);
         self.har_forget(session);
     }
 
@@ -6598,6 +6627,10 @@ impl Cdp {
         }
         self.adopt_guard_attach(&value);
         self.observe_renderer_crash(&value);
+        if value["method"] == "Debugger.paused" && value["sessionId"].as_str().is_some_and(|s| self.content_blocked(s) || self.document_locked(s) || self.away_sessions.contains_key(s) || self.origin_probing && !self.client_sessions.contains(s)) {
+            self.rescue_subscription_pause(&value);
+            return;
+        }
         if self.away_event(&value) { return }
         self.observe_dialog(&value);
         if value.get("method").and_then(Value::as_str) == Some("Target.detachedFromTarget") {
@@ -6979,6 +7012,7 @@ fn content_command(method: &str, params: &Value) -> Option<bool> {
         | "Storage.getSharedStorageEntries" | "Storage.getSharedStorageMetadata" | "Storage.getInterestGroupDetails" | "Storage.getTrustTokens"
         | "Storage.getAffectedUrlsForThirdPartyCookieMetadata" | "Storage.trackCacheStorageForOrigin" | "Storage.trackIndexedDBForStorageKey" => None,
         "Runtime.evaluate" | "Runtime.callFunctionOn" | "Runtime.awaitPromise" | "Runtime.compileScript" | "Runtime.runScript"
+        | "Runtime.addBinding" | "Runtime.removeBinding"
         | "Runtime.getProperties" | "Runtime.getExceptionDetails" | "Runtime.queryObjects" | "Runtime.globalLexicalScopeNames" | "Runtime.getHeapUsage" | "Runtime.discardConsoleEntries"
         | "DOM.collectClassNamesFromSubtree" | "DOM.copyTo" | "DOM.describeNode" | "DOM.focus" | "DOM.getAttributes" | "DOM.getBoxModel" | "DOM.getContentQuads"
         | "DOM.getDocument" | "DOM.getFlattenedDocument" | "DOM.getNodesForSubtreeByStyle" | "DOM.getNodeForLocation" | "DOM.getOuterHTML" | "DOM.getRelayoutBoundary" | "DOM.getSearchResults"
@@ -7009,7 +7043,7 @@ fn content_command(method: &str, params: &Value) -> Option<bool> {
         "Page.enable" | "Page.disable" | "Page.navigate" | "Page.reload" | "Page.stopLoading" | "Page.navigateToHistoryEntry" | "Page.close" | "Page.bringToFront"
         | "Page.getFrameTree" | "Page.getResourceTree" | "Page.getNavigationHistory" | "Page.handleJavaScriptDialog" | "Page.createIsolatedWorld" | "Page.setLifecycleEventsEnabled" | "Page.removeScriptToEvaluateOnNewDocument"
         | "Page.setBypassCSP" | "Page.setWebLifecycleState" | "Page.setInterceptFileChooserDialog" | "Page.stopScreencast" | "Page.screencastFrameAck" | "Page.setDownloadBehavior" | "Page.getCookies" | "Page.deleteCookie"
-        | "Runtime.enable" | "Runtime.disable" | "Runtime.runIfWaitingForDebugger" | "Runtime.addBinding" | "Runtime.removeBinding" | "Runtime.releaseObject" | "Runtime.releaseObjectGroup" | "Runtime.getIsolateId"
+        | "Runtime.enable" | "Runtime.disable" | "Runtime.runIfWaitingForDebugger" | "Runtime.releaseObject" | "Runtime.releaseObjectGroup" | "Runtime.getIsolateId"
         | "Runtime.setAsyncCallStackDepth" | "Runtime.setCustomObjectFormatterEnabled" | "Runtime.setMaxCallStackSizeToCapture" | "Runtime.terminateExecution"
         | "DOM.enable" | "DOM.disable" | "DOM.setNodeStackTracesEnabled" | "DOMSnapshot.enable" | "DOMSnapshot.disable" | "Accessibility.enable" | "Accessibility.disable" | "CSS.enable" | "CSS.disable"
         | "Input.setIgnoreInputEvents" | "Input.setInterceptDrags" | "Fetch.enable" | "Fetch.disable" | "Fetch.continueRequest" | "Fetch.fulfillRequest" | "Fetch.failRequest" | "Fetch.continueWithAuth" | "Fetch.continueResponse"
@@ -7425,6 +7459,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     include!("persistent_test.rs");
+    include!("subscriptions_test.rs");
     include!("redirect_test.rs");
     include!("redirect_matrix_test.rs");
     include!("redirect_race_test.rs");

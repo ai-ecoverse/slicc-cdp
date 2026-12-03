@@ -112,7 +112,7 @@ fn persistent_capabilities_are_refused_for_calls_and_notifications() {
         ("Input.setIgnoreInputEvents", json!({"ignore":true})),
         ("Security.setIgnoreCertificateErrors", json!({"ignore":true})),
         ("Debugger.setInstrumentationBreakpoint", json!({"instrumentation":"beforeScriptExecution"})),
-        ("Debugger.enable", json!({})),
+        ("Debugger.setSkipAllPauses", json!({"skip":true})),
         ("Debugger.pause", json!({})),
         ("Debugger.setBreakpointByUrl", json!({"lineNumber":0,"urlRegex":".*"})),
         ("Runtime.setCustomObjectFormatterEnabled", json!({"enabled":true})),
@@ -143,15 +143,15 @@ fn eval_attach_early_ownership_never_admits_public_debugger_or_persistent_calls(
 }
 
 #[test]
-fn scoped_bindings_are_refused_even_in_a_verified_page_world() {
+fn seeing_a_context_alone_does_not_admit_binding_registration() {
     let (mut cdp, state) = persistent_client();
     cdp.worlds.enable("S");
     cdp.absorb(json!({"method":"Runtime.executionContextCreated","sessionId":"S","params":{"context":{"id":1,"uniqueId":"ordinary-context","name":"page","origin":"https://ordinary.test","auxData":{"isDefault":true,"frameId":"F"}}}}));
     for selector in [json!({"executionContextId":1}), json!({"executionContextName":"page"})] {
         let mut params = selector;
         params["name"] = json!("persistentBinding");
-        assert!(cdp.call("Runtime.addBinding", params.clone(), Some("S")).unwrap_err().contains("persistent page capabilities"));
-        assert!(cdp.notify("Runtime.addBinding", params, Some("S")).unwrap_err().contains("persistent page capabilities"));
+        assert!(cdp.call("Runtime.addBinding", params.clone(), Some("S")).is_err());
+        assert!(cdp.notify("Runtime.addBinding", params, Some("S")).is_err());
     }
     assert!(!state.borrow().sent.iter().any(|command| command["method"] == "Runtime.addBinding"));
 }

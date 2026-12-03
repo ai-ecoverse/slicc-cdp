@@ -80,7 +80,11 @@ test('persistent page capabilities are denied before later documents', {
           await assert.rejects(
             client.send(
               'Runtime.addBinding',
-              { name: 'persistentProbeBinding', executionContextId: context.id },
+              {
+                name: 'persistentProbeBinding',
+                executionContextId: context.id,
+                executionContextName: 'ambiguous',
+              },
               held
             ),
             /slicc: refused:/
