@@ -1,3 +1,9 @@
+export const frameTreeRead = (message) => message.method === 'Page.getFrameTree';
+
+export function forcedInjection(proxy) {
+  return proxy.injectOn(frameTreeRead, undefined, { outstanding: true });
+}
+
 export function counts(list) {
   const out = {};
   for (const item of list) out[item] = (out[item] ?? 0) + 1;
