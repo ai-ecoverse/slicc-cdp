@@ -277,6 +277,7 @@ async function recoverRoot(
     local,
     midVisit,
     replayRace,
+    childChurn,
     lateChild,
     detachOnly,
     failedTree,
@@ -441,7 +442,7 @@ async function recoverRoot(
   } else if (listed) {
     let reads = 0;
     barrier = (message) => {
-      if (message.method === 'Page.getFrameTree' && message.sessionId === client && ++reads === 2) {
+      if (message.method === 'Page.getFrameTree' && message.sessionId === client && ++reads === 8) {
         atDestroy = backend.calls.length;
         destroy();
       }
@@ -479,6 +480,18 @@ async function recoverRoot(
       wire({ method: 'Target.detachedFromTarget', params: { sessionId: childSessions[0] } });
     }
   }
+  let churn = 0;
+  if (childChurn) {
+    const local = frame('CHURN', 'TAB');
+    root.childFrames = [{ frame: local }];
+    barrier = (message) => {
+      if (message.method === 'Target.getTargets' && !message.params?.filter) {
+        churn++;
+        event(client, 'Page.navigatedWithinDocument', { frameId: local.id, url: local.url });
+      }
+      return false;
+    };
+  }
   releaseListing?.();
   if (early) {
     pausedTree = failedTree;
@@ -497,6 +510,8 @@ async function recoverRoot(
     (e) => e.frameId === 'TAB' && e.loaderId === 'RECOVERY'
   );
   assert.equal(recovered.early, !!early);
+  if (childChurn) assert.ok(churn > 0);
+  if (listed) assert.ok(!held.events().some((e) => e.reason === 'replay-exhausted'));
   if (listed || lateListing)
     assert.ok(
       backend.calls.findIndex((c) => install(c) && c.params.uniqueContextId === context.uniqueId) >=
@@ -537,6 +552,7 @@ for (const [order, options] of [
   ],
   ['withheld context during replay', { replayRace: true }],
   ['new default during old tree visit', { midVisit: true }],
+  ['child navigation on every root visit', { childChurn: true }],
   ['paused across refused tree read', { early: true, failedTree: true }],
   ['protected child notice during installation admission', { lateListing: true }],
 ]) {

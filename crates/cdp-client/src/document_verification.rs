@@ -69,7 +69,7 @@ impl Cdp {
         if self.eval_attach_committed_root(session, loader).is_none() { return false }
         let Ok((_, state)) = self.page_scope_state(Some(session), false, true, None) else { return false };
         self.eval_attach_committed_root(session, loader).and_then(|id| state.frames.get(id)).is_some_and(|f| f[0] == loader && f[4].is_empty())
-            && !self.document_locked(session) && !state.frames.keys().any(|id| self.sealed_children.contains_key(id))
+            && !self.document_locked(session)
     }
 
     pub fn eval_attach_replay_contexts(&mut self, session: &str, loader: &str) -> Result<Option<usize>, String> {
@@ -141,7 +141,7 @@ impl Cdp {
         None
     }
 
-    fn document_frame_verified(&self, frame: &Value) -> bool {
+    pub(super) fn document_frame_verified(&self, frame: &Value) -> bool {
         self.document_frame_refusal(frame).is_none()
     }
 

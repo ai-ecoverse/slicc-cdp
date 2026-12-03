@@ -1,7 +1,90 @@
 use super::*;
 use slicc_browsers::engine::{DocumentClass, OriginRead, TargetFacts};
 
+pub(super) struct RecoveryRequest {
+    frame: String,
+    url: String,
+    committed: bool,
+    redirected: bool,
+}
+
+pub(super) struct AbortableNavigation {
+    committed: String,
+    pending: String,
+    checking: bool,
+}
+
 impl Cdp {
+    pub(super) fn note_abortable_start(&mut self, session: &str, target: &str, loader: Option<&str>, url: &str) {
+        let previous = self.abortable_loaders.remove(session);
+        let Some(loader) = loader.filter(|_| self.guard.url(url)) else { return };
+        if self.guards.get(target).is_none_or(|guard| guard != session) { return }
+        let doc = &self.documents[target];
+        if doc.previous || doc.probed || !doc.unreachable_url.is_empty() || !Self::ordinary_http_document_url_for(&self.guard, &doc.url) { return }
+        let committed = if doc.navigating { previous.map(|start| start.committed) } else { Some(doc.loader_id.clone()) };
+        if let Some(committed) = committed.filter(|old| !old.is_empty() && old != loader) {
+            self.abortable_loaders.insert(session.into(), AbortableNavigation { committed, pending:loader.into(), checking:false });
+        }
+    }
+
+    pub(super) fn confirm_navigation_abort(&mut self, session: &str, method: &str, params: &Value) {
+        let Some(id) = params["requestId"].as_str() else { return };
+        let Some(start) = self.abortable_loaders.get(session).filter(|s| !s.checking && s.pending == id && params["type"] == "Document") else { return };
+        let Some(target) = self.session_target(session) else { return };
+        if self.guards.get(&target).is_none_or(|guard| guard != session) { return }
+        let Some(doc) = self.documents.get(&target).filter(|d| d.navigating && d.loader_id == id) else { return };
+        if method == "Network.responseReceived" {
+            if params["response"]["status"] != 204 && params["response"]["status"] != 205 || params["loaderId"] != id || params["frameId"] != doc.frame_id { return }
+        } else if params["canceled"] != true || params["errorText"] != "net::ERR_ABORTED" || params.get("blockedReason").is_some() { return }
+        let committed = start.committed.clone();
+        self.abortable_loaders.get_mut(session).unwrap().checking = true;
+        let epoch = self.frame_epoch;
+        let read = self.raw_exchange("Page.getFrameTree", json!({}), Some(session), DOCUMENT_CHECK, false);
+        if !self.abortable_loaders.get(session).is_some_and(|s| s.checking && s.pending == id) { return }
+        self.abortable_loaders.get_mut(session).unwrap().checking = false;
+        let Ok(tree) = read else { return };
+        let frame = &tree["frameTree"]["frame"];
+        if self.frame_epoch != epoch || self.guards.get(&target).is_none_or(|guard| guard != session) || frame.get("parentId").is_some()
+            || frame["loaderId"] != committed || self.tree_node_refused(&tree["frameTree"], false) || !self.document_frame_verified(frame) { return }
+        let Some(doc) = self.documents.get_mut(&target).filter(|d| d.navigating && d.loader_id == id && frame["id"] == d.frame_id
+            && frame["securityOrigin"] == d.origin && frame["url"].as_str() == Some(d.url.split('#').next().unwrap_or(""))) else { return };
+        doc.navigating = false;
+        doc.navigation_url.clear();
+        doc.loader_id = committed.clone();
+        self.document_versions.insert((target, doc.frame_id.clone()), committed);
+        self.abortable_loaders.remove(session);
+    }
+
+    pub(super) fn note_recovery_request(&mut self, session: &str, params: &Value) {
+        let Some(id) = params["requestId"].as_str().filter(|id| self.sealed_requests.contains(*id)) else { return };
+        let key = (session.to_string(), id.to_string());
+        self.recovery_requests.remove(&key);
+        if params["type"] != "Document" || params["loaderId"] != id { return }
+        let Some(frame) = params["frameId"].as_str().filter(|s| !s.is_empty()) else { return };
+        if let Some(url) = params.pointer("/request/url").and_then(Value::as_str).filter(|url| Self::ordinary_http_document_url_for(&self.guard, url)) {
+            let url = url.split('#').next().unwrap_or(url).to_string();
+            self.recovery_requests.insert(key, RecoveryRequest { frame:frame.into(), url, committed:false, redirected:params.get("redirectResponse").is_some() });
+        }
+    }
+
+    pub(super) fn confirm_recovery_request(&mut self, session: &str, frame: &Value) {
+        let Some(id) = frame["loaderId"].as_str().filter(|id| self.sealed_requests.contains(*id)) else { return };
+        let ordinary = self.document_frame_verified(frame) && !self.frame_node_protected(frame)
+            && self.session_target(session).and_then(|t| self.targets.get(&t)).is_some_and(|info| info["type"] == "page");
+        if let Some(receipt) = self.recovery_requests.get_mut(&(session.into(), id.into())) {
+            receipt.committed = ordinary && frame["id"] == receipt.frame && frame["url"] == receipt.url;
+        }
+    }
+
+    pub(super) fn retained_payload(&self, method: &str, params: &Value, session: &str) -> bool {
+        let Some(id) = shield::request_key(params).filter(|id| self.sealed_requests.contains(id)) else { return false };
+        if !matches!(method, "Network.responseReceivedExtraInfo" | "Network.dataReceived" | "Network.getResponseBody" | "Network.searchInResponseBody" | "Network.streamResourceContent" | "Audits.getEncodedResponse") { return true }
+        let committed = |s: &str| self.recovery_requests.get(&(s.into(), id.clone())).filter(|r| r.committed && !(r.redirected && method == "Network.responseReceivedExtraInfo"));
+        let Some(client) = committed(session) else { return true };
+        let observer = self.session_target(session).and_then(|t| self.guards.get(&t)).and_then(|s| committed(s));
+        !(observer.is_some_and(|r| r.frame == client.frame && r.url == client.url) && !self.document_locked(session) && self.ordinary_response_body(session, &id))
+    }
+
     pub(super) fn document_class_for(&self, info: &Value, doc: Option<&MainDocument>) -> DocumentClass {
         let target = info["targetId"].as_str().unwrap_or("");
         let context = self.own_target_context_origins(target).find(|s| self.guard.url(s));

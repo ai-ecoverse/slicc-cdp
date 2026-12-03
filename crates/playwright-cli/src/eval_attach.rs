@@ -55,6 +55,7 @@ struct Recovery {
     loader: String,
     replays: u8,
     rollbacks: u8,
+    reported: bool,
 }
 
 struct Tab {
@@ -68,6 +69,7 @@ struct Tab {
     contexts: BTreeMap<i64, Value>,
     attempted: BTreeMap<String, Option<Installed>>,
     retries: BTreeMap<String, u8>,
+    snapshot: usize,
     moved: bool,
     ended: BTreeSet<String>,
     installed: Option<Installed>,
@@ -183,7 +185,7 @@ impl Holder<'_> {
                 Ok(session)
             });
             match attached {
-                Ok(session) => { self.tabs.insert(target.clone(), Tab { target: target.clone(), children: BTreeMap::new(), session, seen, root_loader: String::new(), recovery: Recovery::default(), finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), moved: false, ended: BTreeSet::new(), installed: None }); }
+                Ok(session) => { self.tabs.insert(target.clone(), Tab { target: target.clone(), children: BTreeMap::new(), session, seen, root_loader: String::new(), recovery: Recovery::default(), finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), snapshot: seen, moved: false, ended: BTreeSet::new(), installed: None }); }
                 Err(_) => self.refuse(&target, "blocked", "guard")?,
             }
         }
@@ -293,7 +295,7 @@ impl Holder<'_> {
                 cdp::attach(cdp, id).and_then(|session| {
                     let enabled = ["Page.enable", "Runtime.enable", "Network.enable"].iter().try_for_each(|method| cdp.call(method, json!({}), Some(&session)).map(|_| ()));
                     if let Err(message) = enabled { cdp::detach(cdp, &session); return Err(message) }
-                    Ok(Tab { target: id.to_string(), children: BTreeMap::new(), session, seen, root_loader: String::new(), recovery: Recovery::default(), finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), moved: false, ended: BTreeSet::new(), installed: None })
+                    Ok(Tab { target: id.to_string(), children: BTreeMap::new(), session, seen, root_loader: String::new(), recovery: Recovery::default(), finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), snapshot: seen, moved: false, ended: BTreeSet::new(), installed: None })
                 })
             };
             match opened {
@@ -358,24 +360,30 @@ impl Holder<'_> {
         let url = text(frame, "url");
         let early = self.early && chain.len() == 1;
         let default = default_context(tab, frame_id).cloned();
-        if chain.len() == 1 && tab.moved { return Ok(()) }
+        if chain.len() == 1 && root_moved(cdp, tab, frame_id) { return Ok(()) }
         if chain.len() == 1 && tab.recovery.loader != loader { tab.recovery = Recovery { loader:loader.into(), ..Default::default() }; }
         let changed = chain.len() == 1 && tab.root_loader != loader;
         let recovering = changed && !tab.root_loader.is_empty();
         if changed {
             if default.as_ref().is_none_or(|c| !tab.root_loader.is_empty() && tab.attempted.contains_key(text(c, "uniqueId"))) {
-                if tab.recovery.replays >= RECOVERY_ATTEMPTS { return Ok(()) }
-                tab.recovery.replays += 1;
-                if let Ok(Some(from)) = cdp.eval_attach_replay_contexts(&tab.session, loader) {
-                    tab.contexts.clear();
-                    tab.seen = from;
+                if tab.recovery.replays >= RECOVERY_ATTEMPTS {
+                    if !std::mem::replace(&mut tab.recovery.reported, true) {
+                        return emit(json!({"event":"refused","attachmentId":self.id,"tab":target,"frameId":frame_id,"reason":"replay-exhausted"}));
+                    }
+                    return Ok(());
                 }
+                match cdp.eval_attach_replay_contexts(&tab.session, loader) {
+                    Ok(None) => return Ok(()),
+                    Ok(Some(from)) => { tab.contexts.clear(); tab.seen = from; }
+                    Err(_) => {}
+                }
+                tab.recovery.replays += 1;
                 return Ok(());
             }
             if recovering {
                 if !cdp.eval_attach_recovered_root(&tab.session, loader) { return Ok(()) }
                 absorb(cdp, tab);
-                if tab.moved || default_context(tab, frame_id) != default.as_ref() { return Ok(()) }
+                if root_moved(cdp, tab, frame_id) || default_context(tab, frame_id) != default.as_ref() { return Ok(()) }
             }
         }
         let Some(default) = default else { return Ok(()) };
@@ -521,8 +529,19 @@ fn default_context<'a>(tab: &'a Tab, frame_id: &str) -> Option<&'a Value> {
 
 fn snapshot(cdp: &Cdp, tab: &mut Tab) {
     absorb(cdp, tab);
+    tab.snapshot = tab.seen;
     tab.moved = false;
     tab.ended.clear();
+}
+
+fn root_moved(cdp: &Cdp, tab: &Tab, root: &str) -> bool {
+    let root_or_unknown = |id: &Value| id.as_str().is_none_or(|id| id.is_empty() || id == root);
+    tab.moved && cdp.events()[tab.snapshot..].iter().any(|e| e["sessionId"] == tab.session && match text(e, "method") {
+        "Runtime.executionContextsCleared" => true,
+        "Page.frameNavigated" => e["params"]["frame"]["parentId"].as_str().is_none_or(str::is_empty) || root_or_unknown(&e["params"]["frame"]["id"]),
+        "Page.frameAttached" | "Page.frameDetached" | "Page.navigatedWithinDocument" => root_or_unknown(&e["params"]["frameId"]),
+        _ => false,
+    })
 }
 
 fn absorb(cdp: &Cdp, tab: &mut Tab) {

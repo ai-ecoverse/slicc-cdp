@@ -5,7 +5,6 @@ import path from 'node:path';
 import test from 'node:test';
 import { evalBackend } from './eval-backend.mjs';
 import { evalCommand as command, evalHolder as holder } from './eval-support.mjs';
-import { kernelRunner } from './runners.mjs';
 import './watchdog.mjs';
 
 for (const world of ['main', 'isolated']) {
@@ -866,6 +865,7 @@ const runtimes = {
     };
   },
   async wasi(backend, args) {
+    const { kernelRunner } = await import('./runners.mjs');
     const runner = await kernelRunner(
       path.resolve(process.env.SLICC_EVAL_WASM || 'target/wasm32-wasip1/debug/playwright-cli.wasm'),
       path.resolve('target/wasm32-wasip1/debug/curlwright.wasm'),
@@ -962,6 +962,7 @@ test('eval-attach recovery: missing defaults stop replaying and a later context 
         .filter((c) => c.method === 'Page.getFrameTree' && c.sessionId === fourth.sessionId)
         .length >= 6
   );
+  await held.event('refused', (e) => e.reason === 'replay-exhausted');
   assert.equal(disables().length, 4);
   missing = false;
   wire({
@@ -984,6 +985,7 @@ test('eval-attach recovery: missing defaults stop replaying and a later context 
     backend.calls.filter(installs).map((c) => c.params.uniqueContextId),
     ['default:TAB:L']
   );
+  assert.equal(held.events().filter((e) => e.reason === 'replay-exhausted').length, 1);
 });
 
 for (const faults of [
@@ -992,7 +994,9 @@ for (const faults of [
   ['tree-read-failed'],
   ['pre-dispatch'],
   ['create-world-failed', 'context-not-absorbed', 'tree-read-failed', 'pre-dispatch'],
-  ['pre-dispatch', 'pre-dispatch', 'pre-dispatch', 'pre-dispatch'],
+  ...['create-world-failed', 'context-not-absorbed', 'tree-read-failed', 'pre-dispatch'].map(
+    (site) => Array(4).fill(site)
+  ),
   ['dispatched'],
 ]) {
   test(`eval-attach recovery: ${faults.join(' then ')}`, async (t) => {
@@ -1046,7 +1050,12 @@ for (const faults of [
     backend.navigate(tab, 'https://example.test/next', 'NEXT');
     const terminal = faults.length === 4 || faults.includes('dispatched');
     if (terminal) {
-      await held.event('refused', (e) => e.reason === 'installation');
+      const last = faults.at(-1);
+      await held.event('refused', (e) =>
+        ['pre-dispatch', 'dispatched'].includes(last)
+          ? e.reason === 'installation'
+          : e.reason === 'unverified-context' && e.site === last
+      );
       const count = calls.length;
       await until(
         () => calls.slice(count).filter((c) => c.method === 'Page.getFrameTree').length >= 6
