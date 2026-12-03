@@ -752,9 +752,9 @@ test('eval-attach fake isolated: refused create-world CDP sequence stays countin
 });
 
 const worldCalls = (calls) => calls.filter((call) => call.method === 'Page.createIsolatedWorld');
-const moveFrames = (message, send) => {
+const moveFrames = (message, send, parentFrameId = 'TAB') => {
   for (const [method, params] of [
-    ['Page.frameAttached', { frameId: 'KID', parentFrameId: 'TAB' }],
+    ['Page.frameAttached', { frameId: 'KID', parentFrameId }],
     ['Page.frameDetached', { frameId: 'KID', reason: 'remove' }],
   ])
     send({ method, params, sessionId: message.sessionId });
@@ -1231,5 +1231,579 @@ for (const world of ['main', 'isolated']) {
     );
     assert.ok(!backend.calls.some((c) => c.params?.uniqueContextId?.endsWith(':SEALED')));
     assert.ok(!held.events().some((e) => e.loaderId === 'SEALED' || e.reason === 'installation'));
+  });
+}
+
+const documentRows = {
+  'first document of a new tab': { frameId: 'TAB', target: 'TAB', loader: 'L', before: 0 },
+  'same-process child frame': { frameId: 'SAME', target: 'TAB', loader: 'SAME-L', before: 1 },
+  'out-of-process child frame': { frameId: 'CHILD', target: 'CHILD', loader: 'CHILD-L', before: 1 },
+};
+const childDocument = (id) => ({
+  id,
+  parentId: 'TAB',
+  loaderId: `${id}-L`,
+  securityOrigin: 'https://example.test',
+  url: `https://example.test/${id.toLowerCase()}`,
+});
+const documentTargets = (frameId) => {
+  const tab = { targetId: 'TAB', url: 'https://example.test/top', loaderId: 'L' };
+  if (frameId === 'SAME') tab.childFrames = [{ frame: childDocument('SAME') }];
+  if (frameId !== 'CHILD') return [tab];
+  const frame = childDocument('CHILD');
+  const child = { targetId: 'CHILD', type: 'iframe', parentFrameId: 'TAB', url: frame.url };
+  return [tab, { ...child, loaderId: frame.loaderId, frame }];
+};
+const ownInstalls = (calls, row) =>
+  calls
+    .filter((c) => installs(c) && c.params.uniqueContextId?.includes(`:${row.frameId}:`))
+    .map((c) => c.params.uniqueContextId);
+const attemptOf = (calls, row, world) =>
+  world === 'isolated'
+    ? worldCalls(calls).filter((c) => c.params.frameId === row.frameId).length
+    : calls.filter((c) => c.method === 'Slicc.action' && c.params.phase === 'start').length -
+      row.before;
+const sealedFrame = (frame, state) =>
+  state === 'protected'
+    ? {
+        ...frame,
+        loaderId: 'VAULT',
+        url: 'https://vault.sliccy.ai/vault',
+        securityOrigin: 'https://vault.sliccy.ai',
+      }
+    : {
+        ...frame,
+        loaderId: 'SEALED',
+        url: 'chrome-error://chromewebdata/',
+        securityOrigin: '://',
+        unreachableUrl: 'https://vault.sliccy.ai/vault',
+      };
+const reseat = (row, targets, state, calls, send) => {
+  const [tab, child] = targets;
+  const owner = row.frameId === 'CHILD' ? child : tab;
+  const top = { id: 'TAB', loaderId: 'L', url: tab.url, securityOrigin: 'https://example.test' };
+  const current = row.frameId === 'SAME' ? tab.childFrames[0].frame : (owner.frame ?? top);
+  const frame = sealedFrame(current, state);
+  if (row.frameId === 'SAME') tab.childFrames[0].frame = frame;
+  else {
+    owner.frame = frame;
+    owner.url = 'https://vault.sliccy.ai/vault';
+    owner.loaderId = frame.loaderId;
+  }
+  const sessions = new Set(
+    calls.filter((c) => c.target === row.target && c.sessionId).map((c) => c.sessionId)
+  );
+  for (const sessionId of sessions)
+    send({ method: 'Page.frameNavigated', params: { frame }, sessionId });
+  if (row.frameId === 'CHILD')
+    send({
+      method: 'Target.targetInfoChanged',
+      params: {
+        targetInfo: { type: 'iframe', targetId: 'CHILD', parentFrameId: 'TAB', url: owner.url },
+      },
+    });
+};
+function documentFault(row, world, plan, onFault) {
+  let admitting = false;
+  return (message, send, calls) => {
+    if (message.method === 'Slicc.action') {
+      admitting = message.params.phase === 'start';
+      return false;
+    }
+    const attempt = attemptOf(calls, row, world);
+    const fault = attempt >= 1 ? plan[Math.min(attempt, plan.length) - 1] : undefined;
+    const own =
+      message.method === 'Page.createIsolatedWorld' && message.params.frameId === row.frameId;
+    if (fault === 'world' && own) {
+      onFault?.(send, calls);
+      return moveFrames(message, send, row.target);
+    }
+    if (fault === 'tree read' && holderTreeRead(row.frameId, 1)(message, calls)) {
+      onFault?.(send, calls);
+      const guard = calls.find(
+        (c) =>
+          c.method === 'Page.enable' && c.target === row.target && c.sessionId !== message.sessionId
+      )?.sessionId;
+      return moveFrames({ sessionId: guard }, send, row.target);
+    }
+    if (fault === 'admission' && admitting && message.method === 'Target.getTargets') {
+      onFault?.(send, calls);
+      send({ id: message.id, sessionId: message.sessionId, result: { targetInfos: [] } });
+      return true;
+    }
+    if (fault === 'dispatch' && ownInstalls([message], row).length) {
+      send({
+        id: message.id,
+        sessionId: message.sessionId,
+        error: { code: -32000, message: 'slicc: refused: fixture' },
+      });
+      return true;
+    }
+    return false;
+  };
+}
+async function documentHolder(
+  t,
+  row,
+  world,
+  plan,
+  state,
+  before,
+  scope = ['--host', 'example.test']
+) {
+  const home = await mkdtemp(path.join(tmpdir(), 'slicc-eval-document-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const targets = documentTargets(row.frameId);
+  let reseated = false;
+  const intercept = documentFault(row, world, plan, (send, calls) => {
+    if (!state || reseated) return;
+    reseated = true;
+    reseat(row, targets, state, calls, send);
+  });
+  let backend;
+  backend = await evalBackend({
+    intercept: (message, send) =>
+      before?.(message, send, backend.calls) || intercept(message, send, backend.calls),
+  });
+  t.after(() => backend.close());
+  await writeFile(path.join(home, 'shim.js'), 'send("installed");');
+  const frames = row.frameId === 'TAB' ? [] : ['--frames', 'same-origin'];
+  const held = holder(
+    backend.url,
+    ['eval-attach', 'shim.js', ...scope, '--world', world, ...frames],
+    home
+  );
+  t.after(() => held.child.kill('SIGKILL'));
+  await held.event('ready');
+  backend.targets.push(...targets);
+  const own = (name) => held.events().filter((e) => e.event === name && e.frameId === row.frameId);
+  const settle = async () => {
+    const count = backend.calls.length;
+    const ticks = ['Page.getFrameTree', 'Target.getTargets'];
+    await until(
+      () => backend.calls.slice(count).filter((c) => ticks.includes(c.method)).length >= 6
+    );
+    const stopped = backend.calls.length;
+    held.child.stdin.end();
+    assert.equal((await held.ended).code, 0);
+    return stopped;
+  };
+  const report = () => ({
+    attempts: attemptOf(backend.calls, row, world),
+    installed: ownInstalls(backend.calls, row),
+    ready: own('document-ready').length,
+    messages: own('message').length,
+    refused: own('refused').map((e) => e.site ?? e.reason),
+  });
+  return { backend, held, settle, report, reseated: () => reseated };
+}
+const uniqueFor = (row, world) =>
+  `${world === 'main' ? 'default' : 'world'}:${row.frameId}:${row.loader}`;
+const refusalFor = {
+  world: 'create-world-failed',
+  'tree read': 'tree-read-failed',
+  admission: 'installation',
+};
+const planRows = (world) =>
+  world === 'main'
+    ? { admission: ['admission'] }
+    : {
+        admission: ['admission'],
+        'tree read': ['tree read'],
+        'world creation, tree read and admission': ['world', 'tree read', 'admission'],
+      };
+
+for (const [name, row] of Object.entries(documentRows)) {
+  for (const world of ['main', 'isolated']) {
+    for (const [faults, plan] of Object.entries(planRows(world))) {
+      test(`eval-attach retry ${world}: a refused ${faults} on the ${name} is retried and installs once`, async (t) => {
+        const { held, settle, report } = await documentHolder(t, row, world, [...plan, undefined]);
+        await held.event('document-ready', (e) => e.frameId === row.frameId);
+        await settle();
+        assert.deepEqual(report(), {
+          attempts: plan.length + 1,
+          installed: [uniqueFor(row, world)],
+          ready: 1,
+          messages: 1,
+          refused: [],
+        });
+      });
+
+      const persistent = [...plan, ...plan, ...plan, ...plan].slice(0, 4);
+      test(`eval-attach retry ${world}: a refused ${faults} on the ${name} stops after four attempts`, async (t) => {
+        const { held, settle, report } = await documentHolder(t, row, world, persistent);
+        const refused = await held.event('refused', (e) => e.frameId === row.frameId);
+        const diagnosed = persistent[3] !== 'admission';
+        assert.equal(refused.cause, diagnosed ? 'guard-refused' : undefined);
+        await settle();
+        assert.deepEqual(report(), {
+          attempts: 4,
+          installed: [],
+          ready: 0,
+          messages: 0,
+          refused: [refusalFor[persistent[3]]],
+        });
+      });
+    }
+
+    test(`eval-attach retry ${world}: a dispatched installation on the ${name} is never re-run`, async (t) => {
+      const { held, settle, report } = await documentHolder(t, row, world, ['dispatch', undefined]);
+      await held.event('refused', (e) => e.frameId === row.frameId);
+      await settle();
+      assert.deepEqual(report(), {
+        attempts: 1,
+        installed: [uniqueFor(row, world)],
+        ready: 0,
+        messages: 0,
+        refused: ['installation'],
+      });
+    });
+
+    for (const state of ['protected', 'sealed']) {
+      const fault = world === 'main' ? 'admission' : 'tree read';
+      test(`eval-attach retry ${world}: the ${name} turning ${state} during a refused ${fault} stays refused`, async (t) => {
+        const { held, settle, report, reseated } = await documentHolder(
+          t,
+          row,
+          world,
+          [fault, undefined],
+          state
+        );
+        await held.event('refused');
+        await settle();
+        assert.equal(reseated(), true);
+        const { installed, ready, messages } = report();
+        assert.deepEqual({ installed, ready, messages }, { installed: [], ready: 0, messages: 0 });
+      });
+    }
+  }
+}
+
+const clientSession = (calls, target) =>
+  calls.find(
+    (c) =>
+      c.method === 'Runtime.enable' &&
+      c.target === target &&
+      !calls.some((f) => f.method === 'Fetch.enable' && f.sessionId === c.sessionId)
+  )?.sessionId;
+const tickListing = (message, calls, target) => {
+  if (message.method !== 'Target.getTargets') return false;
+  const client = clientSession(calls, target);
+  const [before, read] = calls.slice(-3, -1);
+  const own = (call) => call?.method === 'Page.getFrameTree' && call.sessionId === client;
+  return Boolean(client) && own(read) && !own(before);
+};
+
+test('eval-attach retry isolated: a same-process child keeps its four attempts while moving frames defer the top document', async (t) => {
+  const row = documentRows['same-process child frame'];
+  let deferred = false;
+  const defer = (message, send, calls) => {
+    if (deferred || worldCalls(calls).length || !tickListing(message, calls, 'TAB')) return false;
+    deferred = true;
+    return moveFrames({ sessionId: clientSession(calls, 'TAB') }, send);
+  };
+  const { backend, held, settle, report } = await documentHolder(
+    t,
+    row,
+    'isolated',
+    ['tree read'],
+    undefined,
+    defer
+  );
+  const refused = await held.event('refused', (e) => e.frameId === row.frameId);
+  assert.equal(refused.cause, 'guard-refused');
+  await settle();
+  assert.deepEqual(
+    worldCalls(backend.calls).map((c) => c.params.frameId),
+    ['SAME', 'TAB', 'SAME', 'SAME', 'SAME']
+  );
+  assert.deepEqual(report(), {
+    attempts: 4,
+    installed: [],
+    ready: 0,
+    messages: 0,
+    refused: ['tree-read-failed'],
+  });
+  assert.deepEqual(
+    backend.calls.filter(installs).map((c) => c.params.uniqueContextId),
+    ['world:TAB:L']
+  );
+});
+
+for (const [world, fault] of [
+  ['main', 'admission'],
+  ['isolated', 'admission'],
+  ['isolated', 'tree read'],
+]) {
+  test(`eval-attach early ${world}: a refused ${fault} in the first paused document is reported once and resumes the page`, async (t) => {
+    const home = await mkdtemp(path.join(tmpdir(), 'slicc-eval-early-first-'));
+    t.after(() => rm(home, { recursive: true, force: true }));
+    const tab = { targetId: 'TAB', url: 'https://example.test/top', loaderId: 'L' };
+    let backend;
+    let admitting = false;
+    let navigated = false;
+    backend = await evalBackend({
+      intercept(message, send) {
+        const { calls } = backend;
+        if (message.method === 'Slicc.action') admitting = message.params.phase === 'start';
+        const armed = calls.some(
+          (c) =>
+            c.method === 'Debugger.setInstrumentationBreakpoint' &&
+            c.sessionId === message.sessionId
+        );
+        if (!navigated && armed && message.method === 'Network.enable') {
+          navigated = true;
+          send({ id: message.id, sessionId: message.sessionId, result: {} });
+          backend.navigate(tab, 'https://example.test/next', 'NEXT');
+          return true;
+        }
+        const starts = calls.filter(
+          (c) => c.method === 'Slicc.action' && c.params.phase === 'start'
+        );
+        const first = fault === 'admission' ? starts.length === 1 : worldCalls(calls).length === 1;
+        if (!first) return false;
+        if (fault === 'admission' && admitting && message.method === 'Target.getTargets') {
+          send({ id: message.id, sessionId: message.sessionId, result: { targetInfos: [] } });
+          return true;
+        }
+        if (fault === 'tree read' && holderTreeRead('TAB', 1)(message, calls)) {
+          const guard = calls.find((c) => c.method === 'Fetch.enable' && c.target === 'TAB');
+          return moveFrames({ sessionId: guard?.sessionId }, send);
+        }
+        return false;
+      },
+    });
+    t.after(() => backend.close());
+    backend.targets.push(tab);
+    await writeFile(path.join(home, 'shim.js'), 'send("installed");');
+    const held = holder(
+      backend.url,
+      ['eval-attach', 'shim.js', '--tab', 'TAB', '--world', world, '--early'],
+      home
+    );
+    t.after(() => held.child.kill('SIGKILL'));
+    const settled = await until(() =>
+      held.events().find((e) => e.tab === 'TAB' && ['refused', 'document-ready'].includes(e.event))
+    );
+    assert.deepEqual(
+      [settled.event, settled.site ?? settled.reason],
+      ['refused', refusalFor[fault]]
+    );
+    const { calls } = backend;
+    const client = calls.find(
+      (c) => c.method === 'Debugger.setInstrumentationBreakpoint'
+    ).sessionId;
+    await until(() => calls.some((c) => c.method === 'Debugger.resume' && c.sessionId === client));
+    const count = calls.length;
+    await until(
+      () =>
+        calls.slice(count).filter((c) => c.method === 'Page.getFrameTree' && c.sessionId === client)
+          .length >= 6
+    );
+    held.child.stdin.end();
+    assert.equal((await held.ended).code, 0);
+    assert.ok(calls.some((c) => c.method === 'Debugger.pause' && c.sessionId === client));
+    assert.deepEqual(
+      {
+        starts: calls.filter((c) => c.method === 'Slicc.action' && c.params.phase === 'start')
+          .length,
+        worlds: worldCalls(calls).length,
+        installed: calls.filter(installs).length,
+        ready: held.events().filter((e) => e.event === 'document-ready').length,
+        refused: held
+          .events()
+          .filter((e) => e.event === 'refused')
+          .map((e) => e.site ?? e.reason),
+      },
+      {
+        starts: fault === 'admission' ? 1 : 0,
+        worlds: world === 'isolated' ? 1 : 0,
+        installed: 0,
+        ready: 0,
+        refused: [refusalFor[fault]],
+      }
+    );
+  });
+}
+
+for (const [world, shape, reply] of [
+  ['main', 'failed', { error: { code: -32000, message: 'listing unavailable' } }],
+  ['isolated', 'failed', { error: { code: -32000, message: 'listing unavailable' } }],
+  ['main', 'malformed', { result: {} }],
+  ['isolated', 'malformed', { result: {} }],
+  ['main', 'null-entry', { result: { targetInfos: [null] } }],
+  ['isolated', 'null-entry', { result: { targetInfos: [null] } }],
+]) {
+  test(`eval-attach ${world}: a ${shape} target listing keeps the installed out-of-process child and never runs it again`, async (t) => {
+    const row = documentRows['out-of-process child frame'];
+    let armed = false;
+    let failed = 0;
+    const failListing = (message, send, calls) => {
+      if (!armed || failed >= 2 || !tickListing(message, calls, 'TAB')) return false;
+      failed += 1;
+      send({ id: message.id, ...reply });
+      return true;
+    };
+    const { backend, held, settle, report } = await documentHolder(
+      t,
+      row,
+      world,
+      [undefined],
+      undefined,
+      failListing
+    );
+    await held.event('message', (e) => e.frameId === row.frameId);
+    const { calls } = backend;
+    const child = calls.find((c) => installs(c) && c.target === 'CHILD').sessionId;
+    const attaches = calls.filter(
+      (c) => c.method === 'Target.attachToTarget' && c.params.targetId === 'CHILD'
+    ).length;
+    armed = true;
+    await until(() => failed === 2);
+    const stopped = await settle();
+    assert.deepEqual(report(), {
+      attempts: 1,
+      installed: [uniqueFor(row, world)],
+      ready: 1,
+      messages: 1,
+      refused: [],
+    });
+    assert.equal(
+      calls
+        .slice(0, stopped)
+        .filter((c) => c.method === 'Target.detachFromTarget' && c.params.sessionId === child)
+        .length,
+      0
+    );
+    assert.equal(
+      calls.filter((c) => c.method === 'Target.attachToTarget' && c.params.targetId === 'CHILD')
+        .length,
+      attaches
+    );
+    assert.deepEqual(
+      held.events().filter((e) => e.event === 'refused'),
+      []
+    );
+  });
+}
+
+const pageListing = (message) =>
+  message.method === 'Target.getTargets' && !message.sessionId && !message.params?.filter;
+const untypedTab = { targetId: 'TAB', url: 'https://example.test/top' };
+for (const [scope, world, shape, reply] of [
+  ['host', 'main', 'failed', { error: { code: -32000, message: 'listing unavailable' } }],
+  ['host', 'isolated', 'failed', { error: { code: -32000, message: 'listing unavailable' } }],
+  ['host', 'main', 'malformed', { result: {} }],
+  ['host', 'isolated', 'malformed', { result: {} }],
+  ['match', 'main', 'non-object', { result: [] }],
+  ['match', 'isolated', 'non-object', { result: [] }],
+  ['host', 'main', 'null-entry', { result: { targetInfos: [null] } }],
+  ['match', 'isolated', 'null-entry', { result: { targetInfos: [null] } }],
+  ['host', 'isolated', 'untyped-entry', { result: { targetInfos: [untypedTab] } }],
+  ['match', 'main', 'untyped-entry', { result: { targetInfos: [untypedTab] } }],
+]) {
+  test(`eval-attach ${world} --${scope}: a ${shape} periodic tab listing keeps the installed tab and never runs it again`, async (t) => {
+    const row = documentRows['first document of a new tab'];
+    let armed = false;
+    let failed = 0;
+    const failListing = (message, send) => {
+      if (!armed || failed >= 2 || !pageListing(message)) return false;
+      failed += 1;
+      send({ id: message.id, ...reply });
+      return true;
+    };
+    const { backend, held, settle, report } = await documentHolder(
+      t,
+      row,
+      world,
+      [undefined],
+      undefined,
+      failListing,
+      scope === 'host' ? ['--host', 'example.test'] : ['--match', 'https://example.test/*']
+    );
+    await held.event('message', (e) => e.frameId === row.frameId);
+    const { calls } = backend;
+    const session = clientSession(calls, 'TAB');
+    const attaches = () =>
+      calls.filter((c) => c.method === 'Target.attachToTarget' && c.params.targetId === 'TAB')
+        .length;
+    const attached = attaches();
+    armed = true;
+    await until(() => failed === 2 || held.events().some((e) => e.event === 'stopped'));
+    assert.deepEqual(
+      held.events().filter((e) => e.event === 'stopped'),
+      []
+    );
+    const stopped = await settle();
+    assert.deepEqual(report(), {
+      attempts: 1,
+      installed: [uniqueFor(row, world)],
+      ready: 1,
+      messages: 1,
+      refused: [],
+    });
+    assert.equal(
+      calls
+        .slice(0, stopped)
+        .filter((c) => c.method === 'Target.detachFromTarget' && c.params.sessionId === session)
+        .length,
+      0
+    );
+    assert.equal(attaches(), attached);
+    assert.deepEqual(
+      held.events().filter((e) => e.event === 'refused'),
+      []
+    );
+  });
+}
+
+for (const [world, listing] of [
+  ['main', 'periodic tab'],
+  ['isolated', 'periodic tab'],
+  ['main', 'child target'],
+  ['isolated', 'child target'],
+]) {
+  test(`eval-attach ${world}: a binary frame answering the ${listing} listing stops the holder with an error`, async (t) => {
+    const child = listing === 'child target';
+    const row = documentRows[child ? 'out-of-process child frame' : 'first document of a new tab'];
+    let armed = false;
+    let answered;
+    const binary = (message, send, calls) => {
+      if (!armed || answered !== undefined) return false;
+      if (!(child ? tickListing(message, calls, 'TAB') : pageListing(message))) return false;
+      answered = calls.length;
+      send(Buffer.from([0]));
+      return true;
+    };
+    const { backend, held, report } = await documentHolder(
+      t,
+      row,
+      world,
+      [undefined],
+      undefined,
+      binary
+    );
+    await held.event('message', (e) => e.frameId === row.frameId);
+    const { calls } = backend;
+    armed = true;
+    const later = () =>
+      answered === undefined ? 0 : calls.slice(answered).filter(pageListing).length;
+    await until(() => held.events().some((e) => e.event === 'stopped') || later() >= 3);
+    assert.deepEqual(
+      held
+        .events()
+        .filter((e) => e.event === 'stopped')
+        .map((e) => e.reason),
+      ['error']
+    );
+    assert.equal((await held.ended).code, 1);
+    assert.equal(later(), 0);
+    assert.deepEqual(report(), {
+      attempts: 1,
+      installed: [uniqueFor(row, world)],
+      ready: 1,
+      messages: 1,
+      refused: [],
+    });
   });
 }

@@ -287,6 +287,21 @@ fn round4_listing_refuses_a_changed_inventory_and_holds_an_unanswered_attach() {
     }
 }
 
+#[test]
+fn a_listing_without_a_target_array_refuses_to_link_remote_frames() {
+    for valid in [false, true] {
+        let mut cdp = pending(if valid {
+            |call| vec![json!({"id":call["id"],"result": if call["method"] == "Target.getTargets" { json!({"targetInfos":[]}) } else { json!({}) }})]
+        } else {
+            |call| vec![json!({"id":call["id"],"result":{}})]
+        });
+        let mut frames = revision_root();
+        let listing = cdp.link_remote_frames(&mut frames);
+        if valid { listing.unwrap() } else { assert_eq!(listing, Err(cdp.unverified())) }
+        assert_eq!(frames.len(), 1);
+    }
+}
+
 fn revision_root() -> Vec<super::FrameRec> {
     vec![super::FrameRec { frame_id:"TOP".into(), ..Default::default() }]
 }

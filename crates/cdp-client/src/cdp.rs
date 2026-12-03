@@ -188,6 +188,7 @@ pub type Waiter = Box<dyn FnMut(&Cdp)>;
 
 const ORIGIN_NOTICE_BUDGET: Duration = Duration::from_secs(1);
 const NOTICE_OVERFLOW: &str = "CDP event queue overflow; reconnect and rediscover targets\n";
+const IDS_EXHAUSTED: &str = "CDP client message ID range exhausted\n";
 
 #[derive(Clone, Copy, PartialEq)]
 enum NoticeMode { Probe, Current, AttachEcho }
@@ -2625,12 +2626,9 @@ impl Cdp {
                     self.contexts.insert(id.to_string());
                 }
             }
+            "Target.getTargets" if target_inventory(&result).is_none() => result = json!({}),
             "Target.getTargets" => {
-                let infos = result
-                    .get("targetInfos")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
+                let infos = target_inventory(&result).cloned().unwrap_or_default();
                 let entries: Vec<_> = infos.into_iter().filter_map(|info| {
                     let id = info["targetId"].as_str()?.to_string();
                     self.targets.insert(id.clone(), info);
@@ -2660,14 +2658,16 @@ impl Cdp {
                         out.push(self.scrub_error(redacted));
                     }
                 }
-                result["targetInfos"] = Value::Array(out);
+                result = json!({ "targetInfos": out });
             }
             "Target.getTargetInfo" => {
                 if params["targetId"].as_str().is_some_and(|id| self.abandoned.contains(id))
                     && !(result["targetInfo"]["targetId"] == params["targetId"] && self.extension_iframe(&result["targetInfo"])) {
                     return Err(UNGUARDED.into());
                 }
-                if let Some(info) = result.get("targetInfo").cloned() {
+                let found = result.get("targetInfo").filter(|info| target_record(info)).cloned();
+                result = json!({});
+                if let Some(info) = found {
                     let target = info.get("targetId").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     self.targets.insert(target.clone(), info.clone());
                     let lifetime = self.targets.lifetime(&target);
@@ -6378,7 +6378,7 @@ impl Cdp {
 
     fn send(&mut self, method: &str, params: Value, session_id: Option<&str>) -> Result<i64, String> {
         self.check_recording()?;
-        if self.next_id >= (1 << 30) - 1 { return Err("CDP client message ID range exhausted\n".into()) }
+        if self.next_id >= (1 << 30) - 1 { return Err(IDS_EXHAUSTED.into()) }
         self.next_id += 1;
         let id = self.next_id;
         let mut message = json!({
@@ -6911,7 +6911,16 @@ impl Cdp {
 }
 
 pub fn transport_error(message: &str) -> bool {
-    message.starts_with("websocket ") || message.starts_with("CDP response was not JSON")
+    ["websocket ", "unexpected binary websocket frame", "unsupported websocket opcode ", "CDP response was not JSON"].iter().any(|prefix| message.starts_with(prefix))
+        || [NOTICE_OVERFLOW, IDS_EXHAUSTED].contains(&message)
+}
+
+fn target_record(info: &Value) -> bool {
+    info.get("targetId").and_then(Value::as_str).is_some_and(|id| !id.is_empty()) && info.get("type").is_some_and(Value::is_string)
+}
+
+fn target_inventory(result: &Value) -> Option<&Vec<Value>> {
+    result.get("targetInfos")?.as_array().filter(|infos| infos.iter().all(target_record))
 }
 
 fn unguarded(message: String) -> String {
@@ -8404,6 +8413,86 @@ mod tests {
         assert!(cdp.info_protected(&json!({
             "targetId": "UI", "type": "browser_ui", "url": "about:blank"
         })));
+    }
+
+    #[test]
+    fn a_target_listing_without_an_array_of_target_records_stays_distinct_from_an_empty_one() {
+        let page = json!({"targetId": "P", "type": "page", "url": "https://example.test/"});
+        for (answer, listed) in [
+            (json!({}), None),
+            (json!({"targetInfos": {"targetId": "P", "url": "https://seven.sliccy.ai/"}}), None),
+            (json!({"targetInfos": "https://seven.sliccy.ai/"}), None),
+            (json!({"targetInfos": null}), None),
+            (json!({"targetInfos": [null]}), None),
+            (json!({"targetInfos": [page, null]}), None),
+            (json!({"targetInfos": [page, "P"]}), None),
+            (json!({"targetInfos": [page, [page]]}), None),
+            (json!({"targetInfos": [page, {"type": "page", "url": "https://seven.sliccy.ai/"}]}), None),
+            (json!({"targetInfos": [page, {"targetId": "Q", "url": "https://seven.sliccy.ai/"}]}), None),
+            (json!({"targetInfos": [page, {"targetId": "", "type": "page", "url": "https://seven.sliccy.ai/"}]}), None),
+            (json!({"targetInfos": [page, {"targetId": 7, "type": "page"}]}), None),
+            (json!({"targetInfos": [page, {"targetId": "Q", "type": ["page"]}]}), None),
+            (json!({"targetInfos": [page, {"targetId": "Q", "type": null}]}), None),
+            (json!({"targetInfos": []}), Some(0)),
+            (json!({"targetInfos": [page]}), Some(1)),
+        ] {
+            thread_local! { static REPLY: std::cell::RefCell<Value> = const { std::cell::RefCell::new(Value::Null) }; }
+            REPLY.with(|reply| *reply.borrow_mut() = answer.clone());
+            let mut cdp = pending(|message| {
+                let result = if message["method"] == "Target.getTargets" { REPLY.with(|reply| reply.borrow().clone()) } else { json!({}) };
+                vec![json!({"id": message["id"], "result": result})]
+            });
+            let known: Vec<_> = cdp.targets.values().cloned().collect();
+            let out = cdp.call("Target.getTargets", json!({}), None).unwrap();
+            assert_eq!(out.get("targetInfos").map(|infos| infos.as_array().unwrap().len()), listed, "{answer}");
+            assert!(!out.to_string().contains("seven.sliccy.ai"), "{answer}");
+            if listed.is_none() { assert_eq!(cdp.targets.values().cloned().collect::<Vec<_>>(), known, "{answer}"); }
+        }
+    }
+
+    #[test]
+    fn a_target_metadata_reply_that_is_not_the_expected_object_reaches_callers_without_fields() {
+        let ui = json!({"targetId": "UI", "type": "browser_ui", "url": "https://example.test/"});
+        let page = json!({"targetId": "P", "type": "page", "url": "https://example.test/"});
+        for (method, answer, kept) in [
+            ("Target.getTargets", json!([ui]), None),
+            ("Target.getTargets", json!([[ui]]), None),
+            ("Target.getTargets", json!("UI"), None),
+            ("Target.getTargets", json!(7), None),
+            ("Target.getTargets", json!(true), None),
+            ("Target.getTargets", Value::Null, None),
+            ("Target.getTargets", json!({"targetInfos": {"UI": ui}, "listed": [ui]}), None),
+            ("Target.getTargets", json!({"targetInfos": [ui, page], "listed": [ui]}), Some("targetInfos")),
+            ("Target.getTargets", json!({"targetInfos": [page, {"targetInfos": [ui]}]}), None),
+            ("Target.getTargetInfo", json!([ui]), None),
+            ("Target.getTargetInfo", json!("UI"), None),
+            ("Target.getTargetInfo", Value::Null, None),
+            ("Target.getTargetInfo", json!({"targetInfo": [ui]}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": "UI", "listed": [ui]}), None),
+            ("Target.getTargetInfo", json!({"listed": [ui]}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": {"targetInfos": [ui]}}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": {"type": "page", "url": "https://example.test/", "listed": [ui]}}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": {"targetId": "P", "url": "https://example.test/", "listed": [ui]}}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": {"targetId": "", "type": "page", "listed": [ui]}}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": {"targetId": ["P"], "type": "page", "listed": [ui]}}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": {"targetId": "P", "type": 7, "listed": [ui]}}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": page, "listed": [ui]}), Some("targetInfo")),
+        ] {
+            thread_local! { static REPLY: std::cell::RefCell<Value> = const { std::cell::RefCell::new(Value::Null) }; }
+            REPLY.with(|reply| *reply.borrow_mut() = answer.clone());
+            let mut cdp = pending(|message| {
+                let result = if matches!(message["method"].as_str(), Some("Target.getTargets" | "Target.getTargetInfo")) { REPLY.with(|reply| reply.borrow().clone()) } else { json!({}) };
+                vec![json!({"id": message["id"], "result": result})]
+            });
+            let known: Vec<_> = cdp.targets.values().cloned().collect();
+            let params = if method == "Target.getTargetInfo" { json!({"targetId": "P"}) } else { json!({}) };
+            let out = cdp.call(method, params, None).unwrap();
+            let fields: Vec<_> = out.as_object().map(|fields| fields.keys().cloned().collect()).unwrap_or_else(|| vec![out.to_string()]);
+            assert_eq!(fields, kept.into_iter().map(str::to_string).collect::<Vec<_>>(), "{method} {answer}");
+            assert!(!out.to_string().contains("\"UI\""), "{method} {answer}");
+            assert!(!out.to_string().contains("browser_ui"), "{method} {answer}");
+            if kept.is_none() { assert_eq!(cdp.targets.values().cloned().collect::<Vec<_>>(), known, "{method} {answer}"); }
+        }
     }
 
     #[test]
