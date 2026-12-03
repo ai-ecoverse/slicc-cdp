@@ -399,6 +399,10 @@ test('every Rust CLI and client method has an explicit content policy', async ()
       events: ['Page.frameAttached', 'Page.frameNavigated', 'Runtime.executionContextCreated'],
     },
   };
+  const treeReads = ['Page.getFrameTree', 'Page.getResourceTree'];
+  const dispatch = client.split('fn tree_read(', 2)[1]?.split('\n}', 1)[0];
+  assert.deepEqual(literals(dispatch ?? '').sort(), treeReads);
+  for (const method of treeReads) assert.ok(scripted['sealed_test.rs'].sent.includes(method));
   for (const [file, { sent, events: scriptedEvents }] of Object.entries(scripted)) {
     const text = await readFile(path.join(root, 'crates/cdp-client/src', file), 'utf8');
     const found = new Set(literals(text));

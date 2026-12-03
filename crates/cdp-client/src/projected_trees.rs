@@ -1,7 +1,7 @@
 use super::*;
 use slicc_browsers::engine::{
     Command, DispatchFacts, FrameContext, MeasuredFrame, MeasuredPage, MeasuredReply, Observation, OriginRead,
-    PageFrame, Reply,
+    PageFrame, Projection, Reply,
 };
 
 impl Cdp {
@@ -81,7 +81,9 @@ impl Cdp {
         let stamp = self.document_stamp(session).ok_or_else(|| self.refusal())?;
         let target = &stamp.target;
         let private = self.guards.get(target).cloned().ok_or_else(|| self.refusal())?;
-        if session == private
+        if !self.guard.projected_tree_read(method)
+            || self.targets.get(target).is_none_or(|info| info["type"] != "page")
+            || session == private
             || self.guard_sessions.contains(session)
             || self.blocked.contains(session)
             || self.protected_targets.contains(target)
@@ -143,26 +145,38 @@ impl Cdp {
         Ok((facts, Observation { revision, mixed }))
     }
 
+    pub(super) fn projected_tree_call(&mut self, method: &str, params: &Value, session: &str, timeout: Duration) -> Result<Value, String> {
+        let (_, observed) = self.tree_proof(method, params, session)?;
+        let wire = self.exchange_envelope(method, params.clone(), Some(session), timeout, false)?;
+        self.project_tree_reply(method, params, session, wire, observed)
+    }
+
     pub(super) fn project_tree_reply(
         &mut self,
         method: &str,
         params: &Value,
         session: &str,
-        result: Value,
-        observed: Option<Observation>,
+        mut wire: Value,
+        observed: Observation,
     ) -> Result<Value, String> {
         let (fresh, current) = self.tree_proof(method, params, session)?;
+        if current.revision != observed.revision || current.mixed != observed.mixed { return Err(self.refusal()) }
+        let result = wire.get_mut("result").map(Value::take).unwrap_or(Value::Null);
+        if result.pointer("/frameTree/frame").is_some_and(|frame| self.frame_node_protected(frame)) {
+            return Err(self.latch_frame_carrier_session(Some(session)));
+        }
         let facts = MeasuredReply {
             method: fresh.method,
             params: fresh.params,
             page: fresh.page,
             addressed: fresh.addressed,
             result,
-            observed: Some(observed.unwrap_or(current)),
+            backend_error: wire.get_mut("error").map(Value::take),
+            observed: Some(observed),
             ..Default::default()
         };
-        match self.guard.engine().and_then(|engine| engine.measured_reply(facts).ok()) {
-            Some(Reply::Result { mut result }) => {
+        match self.guard.engine().and_then(|engine| engine.project_reply(facts).ok()) {
+            Some(Projection::Reply(Reply::Result { mut result })) => {
                 shield::redact_strings(&self.guard, &mut result);
                 Ok(result)
             }

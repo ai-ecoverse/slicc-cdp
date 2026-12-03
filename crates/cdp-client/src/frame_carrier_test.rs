@@ -7,6 +7,8 @@ const VAULT_ORIGIN: &str = "https://vault.sliccy.ai";
 struct CarrierState {
     tree: Value,
     client_tree: Option<Value>,
+    client_error: Option<Value>,
+    client_reads: usize,
     resources: Value,
     history: Value,
     inbox: VecDeque<String>,
@@ -23,6 +25,13 @@ impl Transport for CarrierTransport {
         let mut state = self.state.borrow_mut();
         if call["method"] == "Page.getFrameTree" {
             state.tree_serves += 1;
+        }
+        if call["sessionId"] == "S" && super::tree_read(call["method"].as_str().unwrap_or("")) {
+            state.client_reads += 1;
+            if let Some(error) = state.client_error.clone() {
+                state.inbox.push_back(json!({"id":call["id"],"sessionId":"S","error":error}).to_string());
+                return Ok(());
+            }
         }
         let result = match call["method"].as_str().unwrap_or("") {
             "Page.getFrameTree" if call["sessionId"] == "S" => json!({"frameTree":state.client_tree.as_ref().unwrap_or(&state.tree)}),
@@ -76,6 +85,8 @@ fn carrier_cdp(tree: Value) -> (Cdp, Rc<RefCell<CarrierState>>) {
     let state = Rc::new(RefCell::new(CarrierState {
         tree,
         client_tree: None,
+        client_error: None,
+        client_reads: 0,
         resources,
         history: json!({
             "currentIndex": 0,
@@ -386,8 +397,9 @@ fn frame_carrier_ordinary_page_with_protected_child_returns_without_latch() {
         ],
     });
     for child in tree["childFrames"].as_array_mut().unwrap() { child["frame"]["parentId"] = json!("MAIN"); }
-    let (mut cdp, _) = measured_carrier_cdp(tree);
+    let (mut cdp, state) = measured_carrier_cdp(tree);
     let listed = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
+    assert_eq!(state.borrow().client_reads, 2);
     assert_eq!(
         listed
             .pointer("/frameTree/childFrames/0/frame/name")

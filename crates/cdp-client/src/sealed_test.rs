@@ -74,9 +74,16 @@ fn locked_tree_reads_project_the_measured_root_and_each_descendant() {
             let mut changed = tree.clone();
             changed["childFrames"][0]["frame"]["loaderId"] = json!("next");
             state.borrow_mut().tree = changed.clone();
-            assert_refused(cdp.project_tree_reply(method, &json!({}), "S", json!({"frameTree":changed}), Some(observed)));
+            assert_refused(cdp.project_tree_reply(method, &json!({}), "S", json!({"result":{"frameTree":changed}}), observed));
             state.borrow_mut().tree = tree.clone();
         }
+        for method in ["Page.getFrameTree", "Page.getResourceTree"] {
+            for code in [-32000, -32601] {
+                state.borrow_mut().client_error = Some(json!({"code":code,"message":CARRIER_MARK}));
+                assert_eq!(cdp.call(method, json!({}), Some("S")).unwrap_err(), cdp.refusal());
+            }
+        }
+        state.borrow_mut().client_error = None;
         for key in ["id", "loaderId", "parentId"] {
             let mut unplaced = tree.clone();
             unplaced["childFrames"][0]["frame"][key] = json!("WRONG");
@@ -86,7 +93,30 @@ fn locked_tree_reads_project_the_measured_root_and_each_descendant() {
                 assert_refused(cdp.call(method, json!({}), Some("S")));
             }
         }
+        let mut protected_root = tree.clone();
+        protected_root["frame"] = frame("MAIN", VAULT, VAULT_ORIGIN, CARRIER_MARK, "L0");
+        state.borrow_mut().client_tree = Some(protected_root);
+        assert_refused(cdp.call("Page.getFrameTree", json!({}), Some("S")));
+        assert!(cdp.is_protected_target("T") && cdp.session_blocked("S"));
     }
+}
+
+#[test]
+fn a_catalog_without_projected_tree_reads_never_releases_a_locked_tree() {
+    let mut rules = slicc_browsers::Catalog::parse(slicc_browsers::CATALOG).unwrap().protected_origins;
+    rules.document_lock.as_mut().unwrap().projected_tree_reads = None;
+    let mut tree = ordinary_tree_with_named_iframe();
+    tree["childFrames"][0]["frame"] = json!({"id":"PROT","parentId":"MAIN","loaderId":"L1","url":VAULT,"securityOrigin":VAULT_ORIGIN});
+    let (mut cdp, state) = measured_carrier_cdp(tree.clone());
+    cdp.guard = super::Protected::with_rules(rules, &[]);
+    assert!(cdp.guard.configuration_error().is_none());
+    cdp.record_frames(&json!({"frameTree":tree}), "G");
+    assert!(cdp.document_locked("S"));
+    for method in ["Page.getFrameTree", "Page.getResourceTree"] {
+        assert_refused(cdp.call(method, json!({}), Some("S")));
+        assert!(cdp.notify(method, json!({}), Some("S")).is_err());
+    }
+    assert_eq!(state.borrow().client_reads, 0);
 }
 
 #[test]
