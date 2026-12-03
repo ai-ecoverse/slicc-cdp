@@ -1875,39 +1875,17 @@ fn redact_event(event: &DiscoveryEvent) -> DiscoveryEvent {
     redacted.summary = cdp_client::sanitize::redact_json_urls(&redacted.summary);
     redacted
 }
-fn listed(event: DiscoveryEvent) -> DiscoveryEvent {
-    let apply = |text: &str| cdp_client::url_params::apply(text);
-    DiscoveryEvent {
-        standard: apply(&event.standard),
-        aliases: event.aliases.map(|aliases| aliases.iter().map(|alias| apply(alias)).collect()),
-        origin: apply(&event.origin),
-        url: apply(&event.url),
-        page: apply(&event.page),
-        target_id: apply(&event.target_id),
-        summary: listed_value(event.summary),
-        reason: event.reason.map(|reason| apply(&reason)),
-        ..event
-    }
-}
-
-fn listed_value(value: Value) -> Value {
-    match value {
-        Value::String(text) => Value::String(cdp_client::url_params::apply(&text)),
-        Value::Array(items) => Value::Array(items.into_iter().map(listed_value).collect()),
-        Value::Object(map) => Value::Object(map.into_iter().map(|(key, value)| (cdp_client::url_params::apply(&key), listed_value(value))).collect()),
-        other => other,
-    }
-}
 
 fn emit_event(state: &mut WatcherState, event: &DiscoveryEvent) -> String {
     let mut event = event.clone();
     sanitize_event_urls(&mut event);
     state.events_emitted += 1;
-    let display = listed(redact_event(&event));
-    let json_line = format!("{}\n", safe_json_str(&display.to_json()));
+    let display = redact_event(&event);
+    let json = safe_json_str(&display.to_json());
+    let json_line = format!("{json}\n");
     match &state.sink {
         Sink::Exec { cmd, timeout } => {
-            run_exec_sink(cmd, *timeout, &display);
+            run_exec_sink(cmd, *timeout, &cdp_client::url_params::apply(&json));
         }
         Sink::Lick { slicc_dir } => {
             write_lick_file(slicc_dir, &event, &display);
@@ -1983,17 +1961,18 @@ fn write_lick_file(slicc_dir: &str, original: &DiscoveryEvent, display: &Discove
     }
     let raw = serde_json::to_string_pretty(&obj)
     .unwrap_or_default();
-    let content = safe_json_str(&raw);
+    let content = cdp_client::url_params::apply(&safe_json_str(&raw));
     atomic_write(&path, content.as_bytes());
 }
 
 #[cfg(unix)]
-fn run_exec_sink(cmd: &str, timeout: Duration, event: &DiscoveryEvent) {
+fn run_exec_sink(cmd: &str, timeout: Duration, json: &str) {
     use std::io::Write;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
-    let json = safe_json_str(&event.to_json());
+    let event: Value = serde_json::from_str(json).unwrap_or_default();
+    let var = |key: &str| event[key].as_str().unwrap_or_default().to_string();
     let mut command = Command::new("sh");
     command
         .arg("-c")
@@ -2001,9 +1980,9 @@ fn run_exec_sink(cmd: &str, timeout: Duration, event: &DiscoveryEvent) {
         .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
-        .env("SLICC_DISCOVER_STANDARD", &event.standard)
-        .env("SLICC_DISCOVER_ORIGIN", &event.origin)
-        .env("SLICC_DISCOVER_URL", &event.url);
+        .env("SLICC_DISCOVER_STANDARD", var("standard"))
+        .env("SLICC_DISCOVER_ORIGIN", var("origin"))
+        .env("SLICC_DISCOVER_URL", var("url"));
     unsafe {
         command.pre_exec(|| {
             if libc::setpgid(0, 0) != 0 {
@@ -2071,7 +2050,7 @@ fn kill_process_group(child: &std::process::Child) {
 }
 
 #[cfg(not(unix))]
-fn run_exec_sink(_cmd: &str, _timeout: Duration, _event: &DiscoveryEvent) {}
+fn run_exec_sink(_cmd: &str, _timeout: Duration, _json: &str) {}
 
 fn follow_links(
     cdp: &mut Cdp,
@@ -3369,7 +3348,7 @@ mod tests {
         run_exec_sink(
             &cmd,
             Duration::from_secs(5),
-            &event,
+            &event.to_json(),
         );
         assert!(record.exists(), "script must receive stdin");
         let content = std::fs::read_to_string(&record).unwrap();
@@ -3398,7 +3377,7 @@ mod tests {
         run_exec_sink(
             "sleep 60",
             Duration::from_secs(1),
-            &event,
+            &event.to_json(),
         );
         let elapsed = start.elapsed();
         assert!(elapsed < Duration::from_secs(5), "timeout should kill quickly, took {elapsed:?}");
@@ -3422,7 +3401,7 @@ mod tests {
         run_exec_sink(
             "exit 42",
             Duration::from_secs(5),
-            &event,
+            &event.to_json(),
         );
     }
 
@@ -3453,7 +3432,7 @@ mod tests {
         run_exec_sink(
             &cmd,
             Duration::from_secs(5),
-            &event,
+            &event.to_json(),
         );
         let content = std::fs::read_to_string(&out).unwrap();
         let lines: Vec<&str> = content.trim().split('\n').collect();
@@ -3482,7 +3461,7 @@ mod tests {
             summary: json!({"name": "test"}),
             reason: None,
         };
-        run_exec_sink(&cmd, Duration::from_secs(5), &event);
+        run_exec_sink(&cmd, Duration::from_secs(5), &event.to_json());
         assert!(record.exists(), "command with arguments must work");
         let content = std::fs::read_to_string(&record).unwrap();
         let parsed: Value = serde_json::from_str(&content).unwrap();
@@ -3509,7 +3488,7 @@ mod tests {
             summary: json!({}),
             reason: None,
         };
-        run_exec_sink(&cmd, Duration::from_secs(5), &event);
+        run_exec_sink(&cmd, Duration::from_secs(5), &event.to_json());
         assert!(!std::path::Path::new("/tmp/pwned2").exists(), "env var must not expand shell metacharacters");
         let content = std::fs::read_to_string(&out).unwrap();
         assert!(content.contains("$(touch /tmp/pwned2)"), "hostile URL must pass through as literal in env: {content}");
@@ -3571,6 +3550,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn exec_sink_receives_listed_values_as_redacted() {
         if !in_listed_child("exec_sink_receives_listed_values_as_redacted") { return }
@@ -3627,6 +3607,103 @@ mod tests {
         assert_eq!(listed["summary"], json!({"href": "https://example.com/next?CODE=<redacted>", "links": ["https://example.com/a?code=<redacted>&x=1"]}));
         assert_eq!((&listed["standard"], &listed["origin"], &listed["targetId"]), (&json!("ard"), &json!("https://example.com"), &json!("T1")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn colliding_keys_event() -> DiscoveryEvent {
+        DiscoveryEvent {
+            summary: json!({"services": {
+                "shop?code=one": [{"transport": "mcp", "endpoint": "https://example.com/mcp-one"}],
+                "shop?code=two": [{"transport": "mcp", "endpoint": "https://example.com/mcp-two"}]
+            }}),
+            ..listed_event()
+        }
+    }
+
+    fn escaped_nul_event() -> DiscoveryEvent {
+        DiscoveryEvent { summary: json!({"note": "see ?code=abc\u{0}kept after the escape"}), ..listed_event() }
+    }
+
+    #[cfg(unix)]
+    fn exec_printed_and_received(label: &str, event: &DiscoveryEvent) -> (String, String) {
+        let dir = listed_scratch(label);
+        let stdin = dir.join("event.json");
+        let mut state = listed_watcher(Sink::Exec { cmd: format!("cat > '{}'", stdin.display()), timeout: Duration::from_secs(5) });
+        state.json_mode = true;
+        cdp_client::url_params::install(vec!["code".into()]);
+        let printed = cdp_client::url_params::apply(&emit_event(&mut state, event));
+        let received = std::fs::read_to_string(&stdin).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        (printed, received)
+    }
+
+    fn lick_full_and_listed(label: &str, event: &DiscoveryEvent) -> (String, String) {
+        let dir = listed_scratch(label);
+        let write = |name: &str| -> String {
+            let slicc = dir.join(name).join(".slicc");
+            std::fs::create_dir_all(slicc.join("discoveries")).unwrap();
+            let mut state = listed_watcher(Sink::Lick { slicc_dir: slicc.to_string_lossy().to_string() });
+            assert_eq!(emit_event(&mut state, event), "");
+            let entries: Vec<_> = std::fs::read_dir(slicc.join("discoveries")).unwrap().filter_map(|e| e.ok()).collect();
+            assert_eq!(entries.len(), 1);
+            std::fs::read_to_string(entries[0].path()).unwrap()
+        };
+        let full = write("full");
+        cdp_client::url_params::install(vec!["code".into()]);
+        let listed = write("listed");
+        std::fs::remove_dir_all(&dir).unwrap();
+        (full, listed)
+    }
+
+    #[test]
+    fn stdout_line_keeps_summary_keys_that_differ_only_in_a_listed_value() {
+        if !in_listed_child("stdout_line_keeps_summary_keys_that_differ_only_in_a_listed_value") { return }
+        cdp_client::url_params::install(vec!["code".into()]);
+        let printed = cdp_client::url_params::apply(&emit_event(&mut listed_watcher(Sink::Stdout), &colliding_keys_event()));
+        assert_eq!(printed.matches("\"shop?code=<redacted>\":").count(), 2, "{printed}");
+    }
+
+    #[test]
+    fn stdout_line_keeps_the_text_after_an_escaped_control_character() {
+        if !in_listed_child("stdout_line_keeps_the_text_after_an_escaped_control_character") { return }
+        cdp_client::url_params::install(vec!["code".into()]);
+        let printed = cdp_client::url_params::apply(&emit_event(&mut listed_watcher(Sink::Stdout), &escaped_nul_event()));
+        assert!(printed.contains(r#""see ?code=<redacted>\u0000kept after the escape""#), "{printed}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_sink_keeps_summary_keys_that_differ_only_in_a_listed_value() {
+        if !in_listed_child("exec_sink_keeps_summary_keys_that_differ_only_in_a_listed_value") { return }
+        let (printed, received) = exec_printed_and_received("exec-keys", &colliding_keys_event());
+        assert_eq!(format!("{received}\n"), printed);
+        assert_eq!(received.matches("\"shop?code=<redacted>\":").count(), 2, "{received}");
+        assert!(received.contains("https://example.com/mcp-one") && received.contains("https://example.com/mcp-two"), "{received}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_sink_keeps_the_text_after_an_escaped_control_character() {
+        if !in_listed_child("exec_sink_keeps_the_text_after_an_escaped_control_character") { return }
+        let (printed, received) = exec_printed_and_received("exec-escape", &escaped_nul_event());
+        assert_eq!(format!("{received}\n"), printed);
+        assert!(received.contains(r#""see ?code=<redacted>\u0000kept after the escape""#), "{received}");
+    }
+
+    #[test]
+    fn lick_file_keeps_summary_keys_that_differ_only_in_a_listed_value() {
+        if !in_listed_child("lick_file_keeps_summary_keys_that_differ_only_in_a_listed_value") { return }
+        let (full, listed) = lick_full_and_listed("lick-keys", &colliding_keys_event());
+        assert_eq!(listed, cdp_client::url_params::apply(&full));
+        assert_eq!(listed.matches("\"shop?code=<redacted>\"").count(), 2, "{listed}");
+        assert!(listed.contains("https://example.com/mcp-one") && listed.contains("https://example.com/mcp-two"), "{listed}");
+    }
+
+    #[test]
+    fn lick_file_keeps_the_text_after_an_escaped_control_character() {
+        if !in_listed_child("lick_file_keeps_the_text_after_an_escaped_control_character") { return }
+        let (full, listed) = lick_full_and_listed("lick-escape", &escaped_nul_event());
+        assert_eq!(listed, cdp_client::url_params::apply(&full));
+        assert!(listed.contains(r#""see ?code=<redacted>\u0000kept after the escape""#), "{listed}");
     }
 
     #[test]
