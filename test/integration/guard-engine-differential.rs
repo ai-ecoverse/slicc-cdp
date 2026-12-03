@@ -195,13 +195,14 @@ fn local_shield_inputs() {
 fn invalid_policy_and_extra_origin_refuse_instead_of_allowing_by_default() {
     let mut rules = slicc_browsers::catalog().protected_origins;
     rules.unparseable = "unsupported".into();
-    for guard in [Protected::with_rules(rules, &[]), Protected::new(&["not an origin"])] {
+    for (guard, error) in [(Protected::with_rules(rules, &[]), "slicc: refused: invalid protection rules"),
+        (Protected::new(&["https://own.example/", "data:,fixture"]), "slicc: refused: invalid extraOrigins[1]")] {
         let url = "https://ordinary.example/";
         assert!(guard.url(url) && guard.url_read_only(url));
         assert!(guard.target("about:blank", false, Opener::None));
         assert!(guard.cookie_domain("ordinary.example") && guard.storage_key(url));
         assert!(guard.kept_target("about:blank", None) && guard.extension_frame(url));
         assert!(guard.pattern("**/*"));
-        assert_eq!(guard.refusal_for_url(url), "slicc: refused: invalid protection rules");
+        assert_eq!(guard.refusal_for_url(url), error);
     }
 }

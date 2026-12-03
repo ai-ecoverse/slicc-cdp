@@ -215,7 +215,7 @@ fn implemented_page(name: &str) -> Option<String> {
             "network-state-set <state>",
             &[
                 "Set the browser network state to online or offline",
-                "The state is saved with the session. Offline applies to each tab while a later command is attached to it.",
+                "The state is saved with the session. Offline applies to each tab while a later command is attached to it. On recovery from a sealed document, offline is applied after the ordinary destination has loaded.",
             ],
             &[("<state>", "set to \"offline\" to simulate offline mode, \"online\" to restore network connectivity")],
             &[],
@@ -723,7 +723,7 @@ fn implemented_page(name: &str) -> Option<String> {
             &[
                 "Mock network requests matching a URL pattern",
                 "",
-                "Routes are saved with the session and apply while a later command is attached to a tab. Requests to seven's origins and the vault are never routed. Cookies are added from the browser's cookie jar after a route runs, so --remove-header cannot drop them.",
+                "Routes are saved with the session and apply while a later command is attached to a tab. The recovery document request from a sealed page does not go through routes. Requests to seven's origins and the vault are never routed. Cookies are added from the browser's cookie jar after a route runs, so --remove-header cannot drop them.",
             ],
             &[("<pattern>", "url pattern to match (e.g., \"**/api/users\")")],
             &[

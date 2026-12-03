@@ -138,6 +138,43 @@ impl Cdp {
             && self.frame_verified(id) && !self.sealed_children.contains_key(id) && !self.pending_seals(&target).any(|(_, frame, _)| frame == id))
     }
 
+    pub(super) fn sealed_setup(&self, method: &str, session: Option<&str>) -> bool {
+        matches!(method, "Emulation.setDeviceMetricsOverride" | "Emulation.setTouchEmulationEnabled" | "Target.setAutoAttach")
+            && self.guard.sealed_allowed(method) && session.is_some_and(|s| self.sealed_session(s)
+                && self.session_target(s).is_some_and(|t| self.targets.get(&t).is_some_and(|i| i["type"] == "page")))
+    }
+
+    pub(super) fn failed_read_session(&self, session: &str) -> bool {
+        self.session_target(session).is_some_and(|target| self.failed_origin_reads.contains(&target) && self.sealed_session(session))
+    }
+
+    pub(super) fn project_failed_payload(&self, value: &mut Value) -> bool {
+        use slicc_browsers::engine::{DispatchFacts, MeasuredPage, PageFrame};
+        let method = value["method"].as_str().unwrap_or("");
+        if method.ends_with("ExtraInfo") { return false }
+        let params = &value["params"];
+        let mut page = MeasuredPage::default();
+        if let Some(target) = value["sessionId"].as_str().and_then(|s| self.session_target(s)).filter(|t| self.failed_origin_reads.contains(t)) {
+            let doc = self.documents.get(&target);
+            let frame = PageFrame::new(doc.map_or(target.as_str(), |d| &d.frame_id), doc.map_or("about:blank", |d| &d.url));
+            let mut frame = slicc_browsers::engine::MeasuredFrame::from(frame);
+            frame.origin_read = OriginRead::Failed;
+            frame.frame.security_origin = doc.map(|d| d.origin.clone());
+            page.frames.push(frame);
+        }
+        let mut request = json!({});
+        for key in ["requestId", "interceptionId"] {
+            if let Some(id) = params[key].as_str().filter(|id| self.sealed_requests.contains(*id)) {
+                request[key] = json!(id);
+                request["sealed"] = json!(true);
+            }
+        }
+        let facts = DispatchFacts { method:method.into(), params:params.clone(), page, addressed:Value::Null, context:json!({"request":request}) };
+        let Some(projected) = self.guard.event_projection(&facts) else { return false };
+        value["params"] = projected;
+        true
+    }
+
     pub(super) fn project_sealed_event(&self, value: &mut Value) -> bool {
         let method = value["method"].as_str().unwrap_or("");
         let fields: &[&str] = match method {

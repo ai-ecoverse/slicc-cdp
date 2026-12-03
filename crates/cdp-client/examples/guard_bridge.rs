@@ -252,6 +252,10 @@ fn main() {
     let mut cdp = Cdp::from_transport(Box::new(transport));
     let origin = std::env::args().nth(2).unwrap();
     cdp.protect_origins(&[&origin]);
+    if let Some(error) = cdp.guard().configuration_error() {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
     let dispatcher = Rc::new(RefCell::new(Dispatcher { read: input(), queue: VecDeque::new(), requests: BTreeSet::new(), closed: false, busy: false }));
     let waiting = dispatcher.clone();
     cdp.set_waiter(Some(Box::new(move |cdp: &Cdp| waiting.borrow_mut().settle(cdp))));

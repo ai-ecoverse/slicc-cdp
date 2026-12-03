@@ -44,6 +44,18 @@ fn boundary_backend_diagnostic_across_commits() {
 }
 
 #[test]
+fn boundary_protected_commit_invalidates_a_diagnostic_after_recovery() {
+    for (url, origin) in [(POPUP_SEVEN,"https://seven.sliccy.ai"), ("about:blank","https://seven.sliccy.ai")] {
+        let mut cdp = error_page_client();
+        let source = cdp.reply_document(Some("S"));
+        for (loader, url, origin) in [("LP",url,origin), ("L2",POPUP_ORDINARY,"https://example.test")] {
+            cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"F","loaderId":loader,"url":url,"securityOrigin":origin}}}));
+        }
+        assert_eq!(cdp.backend_error("Page.stopLoading", &json!({"message":"fixture"}), Some("S"), &source), "Page.stopLoading: CDP error\n");
+    }
+}
+
+#[test]
 fn boundary_mixed_events_follow_their_frame() {
     let mut cdp = error_page_client();
     let mut child = own_error_frame("C1", POPUP_SEVEN);

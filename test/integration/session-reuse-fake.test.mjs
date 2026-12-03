@@ -145,6 +145,85 @@ for (const reported of [VAULT, ERROR]) {
   });
 }
 
+test('a fresh sealed subscription delivers the recovery request and ordinary event burst', async (t) => {
+  const tab = errorTab(ERROR);
+  const events = [
+    [
+      'Runtime.executionContextCreated',
+      {
+        context: {
+          id: 8,
+          uniqueId: 'ctx8',
+          origin: new URL(AFTER).origin,
+          name: '',
+          auxData: { frameId: 'FRAME', isDefault: true },
+        },
+      },
+    ],
+    ['Log.entryAdded', { entry: { text: 'fixture-log' } }],
+    ['DOM.documentUpdated', {}],
+    ['CSS.styleSheetAdded', { header: { styleSheetId: 'sheet', sourceURL: AFTER } }],
+    ['Audits.issueAdded', { issue: { code: 'ContentSecurityPolicyIssue' } }],
+  ];
+  const { client, emit } = await fixture(t, [tab], {
+    intercept({ method, sessionId, params }, send) {
+      if (method === 'Page.navigate')
+        send({
+          method: 'Network.requestWillBeSent',
+          sessionId,
+          params: {
+            requestId: 'recovery',
+            loaderId: 'NEXT',
+            frameId: 'FRAME',
+            type: 'Document',
+            documentURL: params.url,
+            request: {
+              method: 'GET',
+              url: params.url,
+              headers: { 'X-Fixture': 'not-for-delivery' },
+            },
+            initiator: { type: 'other' },
+          },
+        });
+      return false;
+    },
+  });
+  const { sessionId } = await client.send('Target.attachToTarget', {
+    targetId: tab.targetId,
+    flatten: true,
+  });
+  for (const domain of ['Page', 'Runtime', 'Log', 'Network', 'DOM', 'CSS', 'Audits'])
+    await client.send(domain + '.enable', {}, sessionId);
+  const start = client.events.length;
+  for (const [method, params] of events) emit({ method, params, sessionId });
+  await client.send('Page.getFrameTree', {}, sessionId);
+  assert.ok(
+    !client.events
+      .slice(start)
+      .some((e) => e.sessionId === sessionId && events.some(([m]) => m === e.method))
+  );
+  const mark = client.events.length;
+  await client.send('Page.navigate', { url: AFTER }, sessionId);
+  for (const [method, params] of events) emit({ method, params, sessionId });
+  await client.send('Page.getFrameTree', {}, sessionId);
+  const delivered = client.events.slice(mark).filter((e) => e.sessionId === sessionId);
+  for (const method of [
+    ...events.map(([m]) => m),
+    'Page.frameNavigated',
+    'Network.requestWillBeSent',
+  ])
+    assert.ok(
+      delivered.some((e) => e.method === method),
+      method
+    );
+  assert.ok(
+    delivered.some(
+      (e) => e.method === 'Network.requestWillBeSent' && e.params.requestId === 'recovery'
+    )
+  );
+  assert.ok(!JSON.stringify(delivered).includes('not-for-delivery'));
+});
+
 for (const detachEvent of [false, true]) {
   test(`detaching a different session preserves published event cursors, event ${detachEvent}`, async (t) => {
     const { client } = await fixture(t, [{ targetId: 'TAB', url: AFTER }], {
@@ -318,6 +397,14 @@ test('CLI goes back from a sealed document without a runtime evaluation', async 
   const back = await run(['--cdp', fake.url, 'go-back', '--tab', tab.targetId], home);
   assert.equal(back.code, 0, back.stderr);
   const calls = fake.calls.slice(from);
+  const navigation = calls.find((call) => call.method === 'Page.navigateToHistoryEntry');
+  for (const method of ['Runtime.enable', 'Network.enable'])
+    assert.ok(
+      calls
+        .slice(0, calls.indexOf(navigation))
+        .some((c) => c.method === method && c.sessionId === navigation.sessionId),
+      method
+    );
   const armed = calls.findIndex(
     (call) =>
       call.method === 'Fetch.enable' && call.params.patterns?.some((p) => p.urlPattern === AFTER)

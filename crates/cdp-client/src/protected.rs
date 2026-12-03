@@ -19,6 +19,7 @@ pub struct Protected {
     rules: Arc<ProtectedOrigins>,
     extra: Vec<String>,
     extra_hosts: Vec<String>,
+    configuration_error: Option<String>,
 }
 
 impl fmt::Debug for Protected {
@@ -68,13 +69,12 @@ impl Protected {
         let parsed: Vec<_> = origins.iter().filter_map(|text| parse(text)).collect();
         let extra: Vec<_> = parsed.iter().filter_map(origin_of).collect();
         let extra_hosts = parsed.iter().map(host_of).collect();
-        let engine = engine
-            .filter(|_| rules.unparseable == "protected" && extra.len() == origins.len())
-            .map(|e| {
-                let origins = origins.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-                Arc::new(e.with_extra_origins(&origins))
-            });
-        Self { engine, rules, extra, extra_hosts }
+        let engine = engine.filter(|_| rules.unparseable == "protected").ok_or_else(|| INVALID_RULES.to_string()).and_then(|engine| {
+            let origins = origins.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            engine.try_with_extra_origins(&origins).map(Arc::new).map_err(|err| format!("slicc: refused: {err}"))
+        });
+        let configuration_error = engine.as_ref().err().cloned();
+        Self { engine: engine.ok(), rules, extra, extra_hosts, configuration_error }
     }
 
     fn guards(&self, classify: impl FnOnce(&Engine) -> bool) -> bool {
@@ -95,7 +95,18 @@ impl Protected {
     }
 
     pub fn refusal(&self) -> &str {
-        if self.engine.is_none() { INVALID_RULES } else { &self.rules.refusal }
+        self.configuration_error.as_deref().unwrap_or(&self.rules.refusal)
+    }
+
+    pub fn configuration_error(&self) -> Option<&str> {
+        self.configuration_error.as_deref()
+    }
+
+    pub(crate) fn event_projection(&self, facts: &slicc_browsers::engine::DispatchFacts) -> Option<serde_json::Value> {
+        match self.engine.as_ref()?.event(facts).ok()? {
+            slicc_browsers::engine::Event::Rewrite { params } => Some(params),
+            _ => None,
+        }
     }
 
     pub fn refusal_for_url(&self, text: &str) -> &str {
@@ -165,11 +176,11 @@ impl Protected {
     }
 
     pub fn extension_shown_refusal(&self) -> &str {
-        if self.engine.is_none() { INVALID_RULES } else { &self.rules.extension_frames.shown_refusal }
+        self.configuration_error.as_deref().unwrap_or(&self.rules.extension_frames.shown_refusal)
     }
 
     pub fn extension_present_refusal(&self) -> &str {
-        if self.engine.is_none() { INVALID_RULES } else { &self.rules.extension_frames.present_refusal }
+        self.configuration_error.as_deref().unwrap_or(&self.rules.extension_frames.present_refusal)
     }
 
     pub(crate) fn document_class(&self, facts: &ReadFrameFacts) -> DocumentClass {

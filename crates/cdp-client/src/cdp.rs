@@ -289,6 +289,7 @@ pub struct Cdp {
     requests: BTreeMap<String, bool>,
     redirects: BTreeSet<String>,
     protected_body_requests: BTreeSet<String>,
+    sealed_requests: BTreeSet<String>,
     seen_network: BTreeMap<(String, String), String>,
     terminal_network: BTreeSet<(String, String)>,
     client_navigation_urls: BTreeMap<String, String>,
@@ -540,6 +541,7 @@ impl Cdp {
             requests: BTreeMap::new(),
             redirects: BTreeSet::new(),
             protected_body_requests: BTreeSet::new(),
+            sealed_requests: BTreeSet::new(),
             seen_network: BTreeMap::new(),
             terminal_network: BTreeSet::new(),
             client_navigation_urls: BTreeMap::new(),
@@ -1431,6 +1433,7 @@ impl Cdp {
         if let Some(target) = interception { self.confirm_interception_target(target)?; }
         let frame_epoch = self.frame_epoch;
         let error_document = self.reply_document(session_id);
+        let sealed_at_dispatch = session_id.is_some_and(|s| self.sealed_session(s));
         #[cfg(test)]
         self.runtime_stage(method, "forward");
         let result = match self.raw_call_execution(&forwarded, sent, compile_session.as_deref().or(session_id), timeout, executed) {
@@ -1498,10 +1501,9 @@ impl Cdp {
         }
         #[cfg(test)]
         self.runtime_stage(method, "reply-admission");
-        if matches!(method, "Runtime.enable" | "Network.enable" | "Log.enable") && session_id.is_some_and(|s| self.sealed_session(s)) {
-            return Ok(json!({}));
-        }
-        let result = self.after(method, &params, session_id, result)?;
+        let sealed_ack = self.guard.sealed_allowed(method) && (method.ends_with(".enable") || method.starts_with("Emulation.") || method == "Target.setAutoAttach")
+            && (sealed_at_dispatch || session_id.is_some_and(|s| self.sealed_session(s)));
+        let result = self.after(method, &params, session_id, if sealed_ack { json!({}) } else { result })?;
         self.bind_streams(method, session_id, &result, &checks);
         #[cfg(test)]
         self.runtime_stage(method, "complete");
@@ -1740,6 +1742,7 @@ impl Cdp {
     }
 
     fn admit_for(&mut self, method: &str, params: &Value, session_id: Option<&str>, holder_debugger: bool, refresh_left: Duration) -> Result<(), String> {
+        if let Some(error) = self.guard.configuration_error() { return Err(format!("{error}\n")) }
         if debugger_domain(method) && (!holder_debugger || !matches!(debugger_lifetime(method), Some(DebuggerLifetime::Persistent | DebuggerLifetime::Cleanup | DebuggerLifetime::Control))) { return Err(PERSISTENT.into()); }
         if self.renderer_crashed(session_id, params.get("targetId").and_then(Value::as_str)) { return Err(RENDERER_CRASHED.to_string()) }
         if method == "Page.handleJavaScriptDialog" {
@@ -1749,9 +1752,15 @@ impl Cdp {
                 || !params.as_object().is_some_and(|object| object.keys().all(|key| matches!(key.as_str(), "accept" | "promptText"))) {
                 return Err(self.refusal());
             }
-            return self.admit_dialog(session_id.ok_or_else(|| self.refusal())?);
+            let session = session_id.ok_or_else(|| self.refusal())?;
+            if self.failed_read_dismissal(session, params) {
+                self.dialogs.remove(session);
+                return Ok(());
+            }
+            return self.admit_dialog(session);
         }
         if session_id.is_some_and(|session| self.dialog_sessions.contains(session)) { return Err(self.refusal()) }
+        if shield::body_method(method) && shield::request_key(params).is_some_and(|id| self.sealed_requests.contains(&id)) { return Err(self.refusal()) }
         if let Some(session) = session_id {
             if self.session_is_cuttable_descendant(session) && self.session_subtree_protected(session) {
                 return Err(self.refusal());
@@ -1816,11 +1825,11 @@ impl Cdp {
         }
         if method == "Browser.setWindowBounds" {
             self.admit_window(params, session_id)?;
-        } else if shield::persistent_capability(method) && debugger_lifetime(method) != Some(DebuggerLifetime::Persistent) && !self.network_state_admitted(method, params, session_id) {
+        } else if shield::persistent_capability(method) && debugger_lifetime(method) != Some(DebuggerLifetime::Persistent) && !self.sealed_setup(method, session_id) && !self.network_state_admitted(method, params, session_id) {
             return Err(PERSISTENT.into());
         }
         if method == "Target.autoAttachRelated" || method == "Target.setAutoAttach"
-            && params.get("autoAttach").and_then(|v| v.as_bool()) == Some(true)
+            && params.get("autoAttach").and_then(|v| v.as_bool()) == Some(true) && !self.sealed_setup(method, session_id)
         {
             return Err(AUTO_ATTACH.into());
         }
@@ -1977,6 +1986,7 @@ impl Cdp {
         if self.renderer_crashed(session_id, params.get("targetId").and_then(Value::as_str)) { return Some(RENDERER_CRASHED.to_string()) }
         if method == "Page.handleJavaScriptDialog" || harmless(method, params) { return None }
         if session_id.is_some_and(|session| self.blocked.contains(session)) { return Some(self.refusal()) }
+        if self.sealed_setup(method, session_id) { return None }
         let reason = if matches!(method, "Network.loadNetworkResource" | "Page.captureSnapshot") {
             self.refusal()
         } else if shield::persistent_capability(method) && debugger_lifetime(method) != Some(DebuggerLifetime::Persistent) && method != "Browser.setWindowBounds" && (session_id.is_none() || !shield::network_state(method, params)) {
@@ -3975,10 +3985,11 @@ impl Cdp {
     }
 
     fn note_seal_commit(&mut self, target: &str, frame: &Value) {
-        if self.observed_seal(target, frame).is_none() { return }
+        let protected = ["url", "securityOrigin"].iter().filter_map(|key| frame[key].as_str()).any(|url| self.guard.url(url));
+        if !protected && self.observed_seal(target, frame).is_none() { return }
         let recorded = self.documents.get(target).is_some_and(|doc| frame["id"] == doc.frame_id && frame["loaderId"] == doc.loader_id
             && frame["url"] == doc.url && frame["securityOrigin"] == doc.origin && frame["unreachableUrl"].as_str().unwrap_or("") == doc.unreachable_url
-            && self.document_class_for(self.targets.get(target).unwrap_or(&Value::Null), Some(doc)).sealed);
+            && (protected || self.document_class_for(self.targets.get(target).unwrap_or(&Value::Null), Some(doc)).sealed));
         if !recorded { *self.seal_epochs.entry(target.to_string()).or_default() += 1; }
     }
 
@@ -4976,7 +4987,7 @@ impl Cdp {
     }
 
     fn content_refused(&self, method: &str, params: &Value, session: &str) -> bool {
-        if shield::body_method(method) && shield::request_key(params).is_some_and(|id| self.protected_body_requests.contains(&id)) { return true }
+        if shield::body_method(method) && shield::request_key(params).is_some_and(|id| self.protected_body_requests.contains(&id) || self.sealed_requests.contains(&id)) { return true }
         if shield::body_method(method) && shield::request_key(params).is_some_and(|id| self.request_state(&id) == Some(true)) {
             return true;
         }
@@ -5110,6 +5121,9 @@ impl Cdp {
                     }
                 }
             }
+        }
+        if method.starts_with("Network.") && session.as_deref().is_some_and(|s| self.sealed_session(s)) {
+            for id in ["requestId", "interceptionId"].iter().filter_map(|key| params[key].as_str()) { self.sealed_requests.insert(id.into()); }
         }
         if let Some(id) = params.get("requestId").and_then(Value::as_str) {
             if self.redirect_page_protected(value) {
@@ -5341,7 +5355,8 @@ impl Cdp {
                         self.targets.insert(target.to_string(), info.clone());
                         self.bind_proven_iframe_frames();
                     }
-                    if matches!(kind, "iframe" | "worker" | "service_worker" | "shared_worker")
+                    let nested = session.as_deref().is_some_and(|s| self.session_targets.contains_key(s));
+                    if (nested || matches!(kind, "iframe" | "worker" | "service_worker" | "shared_worker"))
                         && !child.is_empty()
                         && !target.is_empty()
                         && !self.blocked.contains(child)
@@ -5353,7 +5368,7 @@ impl Cdp {
                     if lifetime != self.targets.lifetime(target) { value["sliccHide"] = json!(true); return }
                     let current = self.targets.get(target).cloned();
                     let info = current.as_ref().unwrap_or(info);
-                    if self.iframe_cycle(info) {
+                    if self.iframe_cycle(info) || nested && (self.hidden_iframe(info) || self.info_protected(info) || self.is_protected_target(target)) {
                         if !child.is_empty() {
                             self.deciders.remove(child);
                             self.cut_unresolved_session(child);
@@ -5983,8 +5998,10 @@ impl Cdp {
         let guarded = self.blocked.contains(&key.0) || Self::params_carrier_protected(&self.guard, &value["params"]) || self.hidden(&value) || self.redirects.contains(&key.1);
         let sealed_urls = (method.starts_with("Page.") || method.starts_with("Network.")) && self.sealed_event_session(session)
             && !self.mixed_control(method, session, &value["params"]);
+        let payload = self.failed_read_session(session) && (method.starts_with("Network.") || matches!(method, "Page.javascriptDialogOpening" | "Page.javascriptDialogClosed"))
+            || !sealed_urls && method.starts_with("Network.") && shield::request_key(&value["params"]).is_some_and(|id| self.sealed_requests.contains(&id));
         if guarded && self.visible_redirect(&mut value) {
-            if sealed_urls && !self.project_sealed_event(&mut value) { return }
+            if payload && !self.project_failed_payload(&mut value) || !payload && sealed_urls && !self.project_sealed_event(&mut value) { return }
             let hop = value.get("method").and_then(Value::as_str) == Some("Network.requestWillBeSent");
             self.events.push(value.clone());
             if hop { self.fail_seen_network(&value); }
@@ -6021,7 +6038,7 @@ impl Cdp {
         self.scrub_failed_load_carriers(&mut value, event_target.as_deref());
         shield::redact_strings(&self.guard, &mut value);
         if let Some(url) = echoed_url { value["params"]["request"]["url"] = url; }
-        if sealed_urls && !self.project_sealed_event(&mut value) { return }
+        if payload && !self.project_failed_payload(&mut value) || !payload && sealed_urls && !self.project_sealed_event(&mut value) { return }
         if self.hidden(&value) {
             self.fail_seen_network(&value);
             return;
@@ -6572,6 +6589,10 @@ impl Cdp {
             let Some(mut paused) = Paused::from_event(&value) else {
                 return;
             };
+            if self.sealed_session(&paused.session_id) || paused.network_id.as_ref().is_some_and(|id| self.sealed_requests.contains(id)) {
+                self.sealed_requests.insert(paused.request_id.clone());
+                self.sealed_requests.extend(paused.network_id.iter().cloned());
+            }
             if let Some(network) = &paused.network_id {
                 self.request_aliases.entry(network.clone()).or_default().insert(paused.request_id.clone());
                 self.request_aliases.entry(paused.request_id.clone()).or_default().insert(network.clone());
@@ -6959,7 +6980,7 @@ fn content_command(method: &str, params: &Value) -> Option<bool> {
         | "Debugger.setBreakpointsActive" | "Debugger.setPauseOnExceptions" | "Debugger.setSkipAllPauses" | "Debugger.setAsyncCallStackDepth" | "Debugger.setBlackboxPatterns" | "Debugger.setBlackboxedRanges"
         | "Profiler.enable" | "Profiler.disable" | "Profiler.start" | "Profiler.startPreciseCoverage" | "Profiler.stopPreciseCoverage" | "Profiler.setSamplingInterval"
         | "HeapProfiler.enable" | "HeapProfiler.disable" | "HeapProfiler.startSampling" | "HeapProfiler.startTrackingHeapObjects" | "HeapProfiler.collectGarbage"
-        | "Log.enable" | "Log.disable" | "Log.clear" | "Log.startViolationsReport" | "Log.stopViolationsReport" | "Audits.enable" | "Audits.disable"
+        | "Performance.enable" | "Performance.disable" | "Log.enable" | "Log.disable" | "Log.clear" | "Log.startViolationsReport" | "Log.stopViolationsReport" | "Audits.enable" | "Audits.disable"
         | "DOMStorage.enable" | "DOMStorage.disable"
         | "Storage.getCookies" | "Storage.setCookies" | "Storage.clearCookies"
         | "IndexedDB.enable" | "IndexedDB.disable" | "IndexedDB.releaseObject"

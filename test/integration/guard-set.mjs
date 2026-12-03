@@ -487,6 +487,7 @@ export async function runPartition(t, id) {
             'C5.document',
             'C5.continue-request',
             'C8.iframe-error',
+            'C8.sealed-attach.burst',
             'C9.page-drivable',
           ].includes(vector.id)
             ? await guardDiagnostics(browser.wsUrl, { id: vector.id, target, variant, slot })

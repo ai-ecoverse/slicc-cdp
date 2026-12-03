@@ -98,7 +98,6 @@ pub fn enable(cdp: &mut Cdp, session: &str) -> Result<(), String> {
 }
 
 fn tolerate(cdp: &mut Cdp, method: &str, session: &str) -> Result<(), String> {
-    if cdp.content_blocked(session) { return Ok(()) }
     match cdp.call(method, json!({}), Some(session)) {
         Ok(_) => Ok(()),
         Err(err) if err.starts_with(&format!("{method}:")) || cdp.content_blocked(session) && err.trim_end() == cdp.guard().refusal() => Ok(()),
