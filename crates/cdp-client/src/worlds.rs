@@ -34,9 +34,7 @@ impl Worlds {
     }
 
     pub fn sensitive(method: &str) -> bool {
-        ["Debugger.", "Profiler.", "HeapProfiler."]
-            .iter()
-            .any(|prefix| method.starts_with(prefix))
+        method != "Debugger.disable" && ["Debugger.", "Profiler.", "HeapProfiler."].iter().any(|prefix| method.starts_with(prefix))
             || method == "Runtime.addBinding"
     }
 
@@ -319,6 +317,10 @@ impl Worlds {
         if let Some(id) = result.get("executionContextId").and_then(Value::as_i64) {
             self.ids.entry((session.to_string(), id)).or_insert(false);
         }
+    }
+
+    pub fn hide_script(&mut self, session: &str, id: &str) {
+        self.scripts.insert((session.into(), id.into()), true);
     }
 
     pub fn script(&mut self, session: &str, result: &Value) {

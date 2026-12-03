@@ -16,6 +16,8 @@ mod eval_early;
 mod har_guard;
 #[path = "page_scope.rs"]
 mod page_scope;
+#[path = "subscriptions.rs"]
+mod subscriptions;
 #[path = "sealed.rs"]
 mod sealed;
 #[path = "document_order.rs"]
@@ -186,6 +188,7 @@ pub type Waiter = Box<dyn FnMut(&Cdp)>;
 
 const ORIGIN_NOTICE_BUDGET: Duration = Duration::from_secs(1);
 const NOTICE_OVERFLOW: &str = "CDP event queue overflow; reconnect and rediscover targets\n";
+const IDS_EXHAUSTED: &str = "CDP client message ID range exhausted\n";
 
 #[derive(Clone, Copy, PartialEq)]
 enum NoticeMode { Probe, Current, AttachEcho }
@@ -199,6 +202,7 @@ struct OriginNotice {
 
 struct PendingEvent {
     document: Option<EventDocument>,
+    subscription_world: Option<(u64, Option<String>)>,
     event: Value,
     public_detach: Option<String>,
     origin: Option<OriginNotice>,
@@ -259,7 +263,7 @@ pub struct Cdp {
     guards: BTreeMap<String, String>,
     page_scope_sessions: BTreeMap<String, String>,
     checking_page_events: bool,
-    settling_attach: std::cell::Cell<bool>,
+    settling_attach: std::rc::Rc<std::cell::Cell<bool>>,
     settling_retired: BTreeSet<String>,
     pending_events: VecDeque<PendingEvent>,
     announcing_creation: Option<u64>,
@@ -335,6 +339,7 @@ pub struct Cdp {
     unobserved: BTreeSet<String>,
     route_attested: bool,
     eval_early: eval_early::Early,
+    subscriptions: BTreeMap<String, subscriptions::Subscriptions>,
     har: har_guard::Har,
     receive_budget: Option<crate::net::ReceiveBudget>,
     waiting_calls: BTreeSet<i64>,
@@ -369,13 +374,11 @@ impl Drop for Cdp {
     }
 }
 
-struct SettlingAttachClear(*const std::cell::Cell<bool>);
+struct SettlingAttachClear(std::rc::Rc<std::cell::Cell<bool>>);
 
 impl Drop for SettlingAttachClear {
     fn drop(&mut self) {
-        unsafe {
-            (*self.0).set(false);
-        }
+        self.0.set(false);
     }
 }
 
@@ -513,7 +516,7 @@ impl Cdp {
             guards: BTreeMap::new(),
             page_scope_sessions: BTreeMap::new(),
             checking_page_events: false,
-            settling_attach: std::cell::Cell::new(false),
+            settling_attach: std::rc::Rc::new(std::cell::Cell::new(false)),
             settling_retired: BTreeSet::new(),
             pending_events: VecDeque::new(),
             announcing_creation: None,
@@ -589,6 +592,7 @@ impl Cdp {
             unobserved: BTreeSet::new(),
             route_attested: false,
             eval_early: eval_early::Early::default(),
+            subscriptions: BTreeMap::new(),
             har: har_guard::Har::default(),
             receive_budget: None,
             waiting_calls: BTreeSet::new(),
@@ -675,6 +679,7 @@ impl Cdp {
         let target = target.to_string();
         let guard = format!("fixture-guard:{session}");
         self.targets.insert(target.clone(), json!({"targetId":target,"type":"page","url":"https://example.test/"}));
+        self.client_sessions.insert(session.into());
         self.session_targets.insert(session.into(), target.clone());
         self.guards.insert(target.clone(), guard.clone());
         self.guard_sessions.insert(guard);
@@ -898,7 +903,7 @@ impl Cdp {
         let mark = self.events.len();
         self.settling_retired.clear();
         self.settling_attach.set(true);
-        let _clear = SettlingAttachClear(std::ptr::from_ref(&self.settling_attach));
+        let _clear = SettlingAttachClear(std::rc::Rc::clone(&self.settling_attach));
         let result = attach(self);
         self.settle_attach_events(mark, target, &result);
         result
@@ -1447,9 +1452,18 @@ impl Cdp {
         let locked_setup = self.locked_setup(method, session_id);
         #[cfg(test)]
         self.runtime_stage(method, "forward");
+        let subscription = !holder_debugger && subscriptions::command(method);
+        let added = subscription && self.start_subscription(method, &params, session_id.unwrap_or(""))?;
         let answer = if method.ends_with(".enable") && forwarded == method {
             self.exchange_reply_code(method, sent, session_id, timeout, false, missing_method)
         } else { self.raw_call_execution(&forwarded, sent, compile_session.as_deref().or(session_id), timeout, executed) };
+        use subscriptions::Reply;
+        let reply = match &answer {
+            Ok(_) => Reply::Success,
+            Err(message) if message == "Debugger.resume timed out\n" => Reply::Timeout,
+            Err(_) => Reply::Failure,
+        };
+        let admitted = (|| {
         let result = match answer {
             Ok(result) => result,
             Err(message) if missing_method.is_some() => return Err(message),
@@ -1516,12 +1530,18 @@ impl Cdp {
         }
         #[cfg(test)]
         self.runtime_stage(method, "reply-admission");
-        let setup_ack = locked_setup || self.locked_setup(method, session_id);
+        let setup_ack = method == "Debugger.disable" || locked_setup || self.locked_setup(method, session_id);
         let result = self.after(method, &params, session_id, if setup_ack { json!({}) } else { result })?;
         self.bind_streams(method, session_id, &result, &checks);
         #[cfg(test)]
         self.runtime_stage(method, "complete");
         Ok(result)
+        })();
+        if subscription {
+            let reply = if method == "Debugger.enable" && admitted.is_err() { Reply::Failure } else { reply };
+            self.finish_subscription(method, session_id.unwrap_or(""), added, reply);
+        }
+        admitted
     }
 
     pub fn call_batch(&mut self, method: &str, batch: Vec<Value>, session_id: Option<&str>) -> Result<Vec<Value>, String> {
@@ -1691,6 +1711,7 @@ impl Cdp {
         session_id: Option<&str>,
     ) -> Result<(), String> {
         let session_id = session_id.filter(|id| !id.is_empty());
+        if subscriptions::command(method) { return self.call(method, params, session_id).map(drop) }
         self.admit(method, &params, session_id)?;
         if matches!(method, "Target.createTarget" | "Target.attachToTarget") {
             return Err(format!("{method} must be a call, not a notify\n"));
@@ -1759,7 +1780,11 @@ impl Cdp {
 
     fn admit_for(&mut self, method: &str, params: &Value, session_id: Option<&str>, holder_debugger: bool, refresh_left: Duration) -> Result<(), String> {
         if let Some(error) = self.guard.configuration_error() { return Err(format!("{error}\n")) }
-        if debugger_domain(method) && (!holder_debugger || !matches!(debugger_lifetime(method), Some(DebuggerLifetime::Persistent | DebuggerLifetime::Cleanup | DebuggerLifetime::Control))) { return Err(PERSISTENT.into()); }
+        if !holder_debugger && subscriptions::command(method) {
+            self.release_stale_subscription_pauses();
+            if session_id.is_some_and(|s| self.subscription_dialog_open(s)) { return Err(self.refusal()) }
+        }
+        if debugger_domain(method) && !subscriptions::command(method) && (!holder_debugger || !matches!(debugger_lifetime(method), Some(DebuggerLifetime::Persistent | DebuggerLifetime::Cleanup | DebuggerLifetime::Control))) { return Err(PERSISTENT.into()); }
         if self.renderer_crashed(session_id, params.get("targetId").and_then(Value::as_str)) { return Err(RENDERER_CRASHED.to_string()) }
         if method == "Page.handleJavaScriptDialog" {
             if session_id.is_some_and(|s| self.sealed_session(s)) && !self.sealed_method_allowed(method, params) { return Err(self.refusal()) }
@@ -1820,6 +1845,7 @@ impl Cdp {
         if crosses_frames(method, params) && self.frame_tree_refused(session_id)? {
             return Err(self.refusal());
         }
+        if !holder_debugger && subscriptions::command(method) { self.admit_subscription(method, params, session_id.unwrap_or(""))?; }
         if Worlds::selectors(params) || Worlds::sensitive(method) {
             let session = session_id.unwrap_or("");
             if !self.worlds.enabled(session) && (Worlds::sensitive(method) || self.worlds.reason(session, method, params).is_some()) {
@@ -1830,7 +1856,7 @@ impl Cdp {
                 return Err(reason.into());
             }
         }
-        if debugger_domain(method) {
+        if debugger_domain(method) && !(method == "Debugger.disable" && self.locked_setup(method, session_id)) {
             self.verify_page_scope(session_id)?;
         }
         if params["targetId"].as_str().is_some_and(|target| self.abandoned.contains(target)
@@ -1998,12 +2024,12 @@ impl Cdp {
     }
 
     pub fn settled_refusal(&self, method: &str, params: &Value, session_id: Option<&str>) -> Option<String> {
-        if debugger_domain(method) { return Some(PERSISTENT.into()); }
+        if debugger_domain(method) && !subscriptions::command(method) { return Some(PERSISTENT.into()); }
         let session_id = session_id.filter(|id| !id.is_empty());
         if self.renderer_crashed(session_id, params.get("targetId").and_then(Value::as_str)) { return Some(RENDERER_CRASHED.to_string()) }
         if method == "Page.handleJavaScriptDialog" || harmless(method, params) { return None }
         if session_id.is_some_and(|session| self.blocked.contains(session)) { return Some(self.refusal()) }
-        if self.locked_setup(method, session_id) { return None }
+        if subscriptions::command(method) || self.locked_setup(method, session_id) { return None }
         let reason = if matches!(method, "Network.loadNetworkResource" | "Page.captureSnapshot") {
             self.refusal()
         } else if shield::persistent_capability(method) && debugger_lifetime(method) != Some(DebuggerLifetime::Persistent) && method != "Browser.setWindowBounds" && (session_id.is_none() || !shield::network_state(method, params)) {
@@ -2464,6 +2490,8 @@ impl Cdp {
             self.worlds.enable(session_id.unwrap_or(""));
         } else if method == "Runtime.disable" {
             self.worlds.disable(session_id.unwrap_or(""));
+            self.context_proofs.retain(|(owner, _), _| Some(owner.as_str()) != session_id);
+            self.retire_subscription_worlds(session_id.unwrap_or(""));
         }
         self.worlds.reply(session_id.unwrap_or(""), method, &result);
         if method == "Page.createIsolatedWorld" {
@@ -2598,12 +2626,9 @@ impl Cdp {
                     self.contexts.insert(id.to_string());
                 }
             }
+            "Target.getTargets" if target_inventory(&result).is_none() => result = json!({}),
             "Target.getTargets" => {
-                let infos = result
-                    .get("targetInfos")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
+                let infos = target_inventory(&result).cloned().unwrap_or_default();
                 let entries: Vec<_> = infos.into_iter().filter_map(|info| {
                     let id = info["targetId"].as_str()?.to_string();
                     self.targets.insert(id.clone(), info);
@@ -2633,14 +2658,16 @@ impl Cdp {
                         out.push(self.scrub_error(redacted));
                     }
                 }
-                result["targetInfos"] = Value::Array(out);
+                result = json!({ "targetInfos": out });
             }
             "Target.getTargetInfo" => {
                 if params["targetId"].as_str().is_some_and(|id| self.abandoned.contains(id))
                     && !(result["targetInfo"]["targetId"] == params["targetId"] && self.extension_iframe(&result["targetInfo"])) {
                     return Err(UNGUARDED.into());
                 }
-                if let Some(info) = result.get("targetInfo").cloned() {
+                let found = result.get("targetInfo").filter(|info| target_record(info)).cloned();
+                result = json!({});
+                if let Some(info) = found {
                     let target = info.get("targetId").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     self.targets.insert(target.clone(), info.clone());
                     let lifetime = self.targets.lifetime(&target);
@@ -4545,7 +4572,8 @@ impl Cdp {
             self.ws.shutdown();
         } else if self.closed.is_none() {
             let document = event["sessionId"].as_str().map(|s| self.event_document(s));
-            self.pending_events.push_back(PendingEvent { document, event, origin, public_detach });
+            let subscription_world = self.queued_subscription_world(&event);
+            self.pending_events.push_back(PendingEvent { document, subscription_world, event, origin, public_detach });
         }
     }
 
@@ -4569,9 +4597,9 @@ impl Cdp {
                 }
             } else {
                 let pending = self.pending_events.pop_front().unwrap();
-                if pending.document.is_none() || pending.document == pending.event["sessionId"].as_str().map(|s| self.event_document(s)) {
+                if (pending.document.is_none() || pending.document == pending.event["sessionId"].as_str().map(|s| self.event_document(s))) && pending.subscription_world == self.queued_subscription_world(&pending.event) {
                     self.deliver_probe_echo(pending.event, pending.public_detach.is_some());
-                }
+                } else { self.rescue_subscription_pause(&pending.event); }
             }
         }
     }
@@ -5105,6 +5133,11 @@ impl Cdp {
             } else if method == "Page.frameDetached" {
                 let id = params.get("frameId").and_then(Value::as_str).unwrap_or("").to_string();
                 if params.get("reason").and_then(Value::as_str) == Some("remove") { self.note_frame_removal(&target, &id); }
+                let peers: Vec<_> = self.subscriptions.keys().filter(|s| self.session_target(s).as_ref() == Some(&target)).cloned().collect();
+                for peer in peers {
+                    self.context_proofs.retain(|(owner, _), proof| owner != &peer || proof.frame != id);
+                    self.retire_subscription_worlds(&peer);
+                }
                 self.forget_frame_order(&target, session.as_deref().unwrap_or(""), &id, matches!(params.get("reason").and_then(Value::as_str), Some("remove" | "swap")));
                 if self.document_versions.remove(&(target.clone(), id)).is_some() {
                     *self.document_epochs.entry(target).or_default() += 1;
@@ -5122,6 +5155,7 @@ impl Cdp {
                 let owners: BTreeSet<String> = self.context_proofs.keys().map(|(owner, _)| owner.clone()).chain(self.created_contexts.iter().map(|(owner, _)| owner.clone())).filter(|owner| owner == session || target.is_some() && self.session_target(owner) == target).collect();
                 self.context_proofs.retain(|(owner, key), proof| !owners.contains(owner) || !(cleared || id == Some(proof.id) || unique == Some(key.as_str())));
                 self.created_contexts.retain(|(owner, key)| !owners.contains(owner) || !(cleared || id == Some(*key)));
+                for owner in owners { self.retire_subscription_worlds(&owner); }
             }
         }
         if method == "Runtime.executionContextCreated" {
@@ -5969,13 +6003,17 @@ impl Cdp {
     }
 
     fn deliver_event(&mut self, mut value: Value) {
+        if value["method"].as_str().is_some_and(subscriptions::event) { self.deliver_subscription(value); return }
         let withheld = value["method"].as_str().is_some_and(|m| m != "Page.screencastFrame" && self.guard.sealed_event(m))
             && value["sessionId"].as_str().is_some_and(|s| self.document_locked(s));
         self.watch(&mut value);
+        self.release_stale_subscription_pauses();
         if !withheld { self.publish_event(value); }
     }
 
-    fn publish_event(&mut self, mut value: Value) {
+    fn publish_event(&mut self, value: Value) { self.publish_checked_event(value, None); }
+
+    fn publish_checked_event(&mut self, mut value: Value, subscription: Option<&mut bool>) {
         if self.closed.as_deref() == Some(NOTICE_OVERFLOW) { return }
         let method = value.get("method").and_then(Value::as_str).unwrap_or("");
         if value.pointer("/params/targetInfo").is_some_and(Value::is_object)
@@ -6009,7 +6047,7 @@ impl Cdp {
             return;
         }
         if self.guard.sealed_event(method) && self.document_locked(session) { return }
-        if page_scope::content_event(method) || method == "DOM.documentUpdated" && self.session_target(session).is_some_and(|t| self.guards.contains_key(&t)) {
+        if subscription.is_none() && page_scope::content_event(method) || method == "DOM.documentUpdated" && self.session_target(session).is_some_and(|t| self.guards.contains_key(&t)) {
             let session = value.get("sessionId").and_then(Value::as_str);
             if session.is_some_and(|session| self.guard_sessions.contains(session)) { return }
             if self.checking_page_events { self.queue_event(value, None, None); return }
@@ -6041,13 +6079,8 @@ impl Cdp {
             return
         }
         if session.and_then(|id| self.session_target(id)).is_some_and(|target| self.abandoned.contains(&target) && self.is_protected_target(&target)) { return }
-        if self.worlds.event(&value, &self.guard) {
-            if value.get("method").and_then(Value::as_str) == Some("Debugger.paused") {
-                let _ = self.send("Debugger.resume", json!({}), value.get("sessionId").and_then(Value::as_str));
-            }
-            return;
-        }
-        if value.get("method").and_then(Value::as_str).is_some_and(|method| method.starts_with("Debugger.")) { return; }
+        if self.worlds.event(&value, &self.guard) { return }
+        if value["method"].as_str().is_some_and(subscriptions::event) && subscription.is_none() { return }
         if guarded && !value.get("method").and_then(Value::as_str).unwrap_or("").starts_with("Target.") {
             self.fail_seen_network(&value);
             return;
@@ -6111,6 +6144,7 @@ impl Cdp {
             }
         }
         if !terminal { self.visible_network(&value); }
+        if let Some(published) = subscription { *published = true; }
         self.events.push(value);
         if let Some(id) = id {
             if self.requests.get(&id) == Some(&false) {
@@ -6344,7 +6378,7 @@ impl Cdp {
 
     fn send(&mut self, method: &str, params: Value, session_id: Option<&str>) -> Result<i64, String> {
         self.check_recording()?;
-        if self.next_id >= (1 << 30) - 1 { return Err("CDP client message ID range exhausted\n".into()) }
+        if self.next_id >= (1 << 30) - 1 { return Err(IDS_EXHAUSTED.into()) }
         self.next_id += 1;
         let id = self.next_id;
         let mut message = json!({
@@ -6557,10 +6591,16 @@ impl Cdp {
         self.worlds.event(&json!({"method":"Target.detachedFromTarget","params":{"sessionId":session}}), &self.guard);
         self.issued.forget(session);
         self.eval_early.arms.remove(session);
+        self.subscriptions.remove(session);
         self.har_forget(session);
     }
 
-    fn absorb(&mut self, mut value: Value) {
+    fn absorb(&mut self, value: Value) {
+        self.absorb_message(value);
+        self.release_stale_subscription_pauses();
+    }
+
+    fn absorb_message(&mut self, mut value: Value) {
         if let Some(id) = value.get("id").and_then(|item| item.as_i64()) {
             if self.private_timeouts.remove(&id) {
                 if let Some(session) = value.pointer("/result/sessionId").and_then(Value::as_str) {
@@ -6596,8 +6636,14 @@ impl Cdp {
             }
             return;
         }
+        if value["method"] == "Runtime.bindingCalled" { return }
         self.adopt_guard_attach(&value);
         self.observe_renderer_crash(&value);
+        if self.eval_attach_early_event(&value) { return; }
+        if value["method"] == "Debugger.paused" && value["sessionId"].as_str().is_some_and(|s| self.content_blocked(s) || self.document_locked(s) || self.away_sessions.contains_key(s) || self.origin_probing && !self.client_sessions.contains(s)) {
+            self.rescue_subscription_pause(&value);
+            return;
+        }
         if self.away_event(&value) { return }
         self.observe_dialog(&value);
         if value.get("method").and_then(Value::as_str) == Some("Target.detachedFromTarget") {
@@ -6609,7 +6655,6 @@ impl Cdp {
         if self.har_event(&value) {
             return;
         }
-        if self.eval_attach_early_event(&value) { return; }
         if value.get("method").and_then(|item| item.as_str()) == Some("Fetch.authRequired")
             && (self.challenge_protected(&value) || value["sessionId"].as_str().is_some_and(|s| self.sealed_event_session(s)))
         {
@@ -6866,7 +6911,16 @@ impl Cdp {
 }
 
 pub fn transport_error(message: &str) -> bool {
-    message.starts_with("websocket ") || message.starts_with("CDP response was not JSON")
+    ["websocket ", "unexpected binary websocket frame", "unsupported websocket opcode ", "CDP response was not JSON"].iter().any(|prefix| message.starts_with(prefix))
+        || [NOTICE_OVERFLOW, IDS_EXHAUSTED].contains(&message)
+}
+
+fn target_record(info: &Value) -> bool {
+    info.get("targetId").and_then(Value::as_str).is_some_and(|id| !id.is_empty()) && info.get("type").is_some_and(Value::is_string)
+}
+
+fn target_inventory(result: &Value) -> Option<&Vec<Value>> {
+    result.get("targetInfos")?.as_array().filter(|infos| infos.iter().all(target_record))
 }
 
 fn unguarded(message: String) -> String {
@@ -6961,7 +7015,7 @@ fn debugger_domain(method: &str) -> bool {
 }
 
 fn content_command(method: &str, params: &Value) -> Option<bool> {
-    if debugger_domain(method) {
+    if debugger_domain(method) && method != "Debugger.disable" {
         return debugger_lifetime(method).filter(|class| *class != DebuggerLifetime::Document).map(|_| true);
     }
     if method == "Runtime.evaluate"
@@ -6977,8 +7031,10 @@ fn content_command(method: &str, params: &Value) -> Option<bool> {
         | "Debugger.setInstrumentationBreakpoint" | "Emulation.setVirtualTimePolicy" | "Overlay.setShowPaintRects"
         | "Page.addScriptToEvaluateOnLoad" | "Security.setIgnoreCertificateErrors" | "Inspector.enable"
         | "Storage.getSharedStorageEntries" | "Storage.getSharedStorageMetadata" | "Storage.getInterestGroupDetails" | "Storage.getTrustTokens"
-        | "Storage.getAffectedUrlsForThirdPartyCookieMetadata" | "Storage.trackCacheStorageForOrigin" | "Storage.trackIndexedDBForStorageKey" => None,
+        | "Storage.getAffectedUrlsForThirdPartyCookieMetadata" | "Storage.trackCacheStorageForOrigin" | "Storage.trackIndexedDBForStorageKey"
+        | "Runtime.addBinding" => None,
         "Runtime.evaluate" | "Runtime.callFunctionOn" | "Runtime.awaitPromise" | "Runtime.compileScript" | "Runtime.runScript"
+        | "Runtime.removeBinding"
         | "Runtime.getProperties" | "Runtime.getExceptionDetails" | "Runtime.queryObjects" | "Runtime.globalLexicalScopeNames" | "Runtime.getHeapUsage" | "Runtime.discardConsoleEntries"
         | "DOM.collectClassNamesFromSubtree" | "DOM.copyTo" | "DOM.describeNode" | "DOM.focus" | "DOM.getAttributes" | "DOM.getBoxModel" | "DOM.getContentQuads"
         | "DOM.getDocument" | "DOM.getFlattenedDocument" | "DOM.getNodesForSubtreeByStyle" | "DOM.getNodeForLocation" | "DOM.getOuterHTML" | "DOM.getRelayoutBoundary" | "DOM.getSearchResults"
@@ -7009,7 +7065,7 @@ fn content_command(method: &str, params: &Value) -> Option<bool> {
         "Page.enable" | "Page.disable" | "Page.navigate" | "Page.reload" | "Page.stopLoading" | "Page.navigateToHistoryEntry" | "Page.close" | "Page.bringToFront"
         | "Page.getFrameTree" | "Page.getResourceTree" | "Page.getNavigationHistory" | "Page.handleJavaScriptDialog" | "Page.createIsolatedWorld" | "Page.setLifecycleEventsEnabled" | "Page.removeScriptToEvaluateOnNewDocument"
         | "Page.setBypassCSP" | "Page.setWebLifecycleState" | "Page.setInterceptFileChooserDialog" | "Page.stopScreencast" | "Page.screencastFrameAck" | "Page.setDownloadBehavior" | "Page.getCookies" | "Page.deleteCookie"
-        | "Runtime.enable" | "Runtime.disable" | "Runtime.runIfWaitingForDebugger" | "Runtime.addBinding" | "Runtime.removeBinding" | "Runtime.releaseObject" | "Runtime.releaseObjectGroup" | "Runtime.getIsolateId"
+        | "Runtime.enable" | "Runtime.disable" | "Runtime.runIfWaitingForDebugger" | "Runtime.releaseObject" | "Runtime.releaseObjectGroup" | "Runtime.getIsolateId"
         | "Runtime.setAsyncCallStackDepth" | "Runtime.setCustomObjectFormatterEnabled" | "Runtime.setMaxCallStackSizeToCapture" | "Runtime.terminateExecution"
         | "DOM.enable" | "DOM.disable" | "DOM.setNodeStackTracesEnabled" | "DOMSnapshot.enable" | "DOMSnapshot.disable" | "Accessibility.enable" | "Accessibility.disable" | "CSS.enable" | "CSS.disable"
         | "Input.setIgnoreInputEvents" | "Input.setInterceptDrags" | "Fetch.enable" | "Fetch.disable" | "Fetch.continueRequest" | "Fetch.fulfillRequest" | "Fetch.failRequest" | "Fetch.continueWithAuth" | "Fetch.continueResponse"
@@ -7425,6 +7481,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     include!("persistent_test.rs");
+    include!("subscriptions_test.rs");
     include!("redirect_test.rs");
     include!("redirect_matrix_test.rs");
     include!("redirect_race_test.rs");
@@ -8356,6 +8413,86 @@ mod tests {
         assert!(cdp.info_protected(&json!({
             "targetId": "UI", "type": "browser_ui", "url": "about:blank"
         })));
+    }
+
+    #[test]
+    fn a_target_listing_without_an_array_of_target_records_stays_distinct_from_an_empty_one() {
+        let page = json!({"targetId": "P", "type": "page", "url": "https://example.test/"});
+        for (answer, listed) in [
+            (json!({}), None),
+            (json!({"targetInfos": {"targetId": "P", "url": "https://seven.sliccy.ai/"}}), None),
+            (json!({"targetInfos": "https://seven.sliccy.ai/"}), None),
+            (json!({"targetInfos": null}), None),
+            (json!({"targetInfos": [null]}), None),
+            (json!({"targetInfos": [page, null]}), None),
+            (json!({"targetInfos": [page, "P"]}), None),
+            (json!({"targetInfos": [page, [page]]}), None),
+            (json!({"targetInfos": [page, {"type": "page", "url": "https://seven.sliccy.ai/"}]}), None),
+            (json!({"targetInfos": [page, {"targetId": "Q", "url": "https://seven.sliccy.ai/"}]}), None),
+            (json!({"targetInfos": [page, {"targetId": "", "type": "page", "url": "https://seven.sliccy.ai/"}]}), None),
+            (json!({"targetInfos": [page, {"targetId": 7, "type": "page"}]}), None),
+            (json!({"targetInfos": [page, {"targetId": "Q", "type": ["page"]}]}), None),
+            (json!({"targetInfos": [page, {"targetId": "Q", "type": null}]}), None),
+            (json!({"targetInfos": []}), Some(0)),
+            (json!({"targetInfos": [page]}), Some(1)),
+        ] {
+            thread_local! { static REPLY: std::cell::RefCell<Value> = const { std::cell::RefCell::new(Value::Null) }; }
+            REPLY.with(|reply| *reply.borrow_mut() = answer.clone());
+            let mut cdp = pending(|message| {
+                let result = if message["method"] == "Target.getTargets" { REPLY.with(|reply| reply.borrow().clone()) } else { json!({}) };
+                vec![json!({"id": message["id"], "result": result})]
+            });
+            let known: Vec<_> = cdp.targets.values().cloned().collect();
+            let out = cdp.call("Target.getTargets", json!({}), None).unwrap();
+            assert_eq!(out.get("targetInfos").map(|infos| infos.as_array().unwrap().len()), listed, "{answer}");
+            assert!(!out.to_string().contains("seven.sliccy.ai"), "{answer}");
+            if listed.is_none() { assert_eq!(cdp.targets.values().cloned().collect::<Vec<_>>(), known, "{answer}"); }
+        }
+    }
+
+    #[test]
+    fn a_target_metadata_reply_that_is_not_the_expected_object_reaches_callers_without_fields() {
+        let ui = json!({"targetId": "UI", "type": "browser_ui", "url": "https://example.test/"});
+        let page = json!({"targetId": "P", "type": "page", "url": "https://example.test/"});
+        for (method, answer, kept) in [
+            ("Target.getTargets", json!([ui]), None),
+            ("Target.getTargets", json!([[ui]]), None),
+            ("Target.getTargets", json!("UI"), None),
+            ("Target.getTargets", json!(7), None),
+            ("Target.getTargets", json!(true), None),
+            ("Target.getTargets", Value::Null, None),
+            ("Target.getTargets", json!({"targetInfos": {"UI": ui}, "listed": [ui]}), None),
+            ("Target.getTargets", json!({"targetInfos": [ui, page], "listed": [ui]}), Some("targetInfos")),
+            ("Target.getTargets", json!({"targetInfos": [page, {"targetInfos": [ui]}]}), None),
+            ("Target.getTargetInfo", json!([ui]), None),
+            ("Target.getTargetInfo", json!("UI"), None),
+            ("Target.getTargetInfo", Value::Null, None),
+            ("Target.getTargetInfo", json!({"targetInfo": [ui]}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": "UI", "listed": [ui]}), None),
+            ("Target.getTargetInfo", json!({"listed": [ui]}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": {"targetInfos": [ui]}}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": {"type": "page", "url": "https://example.test/", "listed": [ui]}}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": {"targetId": "P", "url": "https://example.test/", "listed": [ui]}}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": {"targetId": "", "type": "page", "listed": [ui]}}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": {"targetId": ["P"], "type": "page", "listed": [ui]}}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": {"targetId": "P", "type": 7, "listed": [ui]}}), None),
+            ("Target.getTargetInfo", json!({"targetInfo": page, "listed": [ui]}), Some("targetInfo")),
+        ] {
+            thread_local! { static REPLY: std::cell::RefCell<Value> = const { std::cell::RefCell::new(Value::Null) }; }
+            REPLY.with(|reply| *reply.borrow_mut() = answer.clone());
+            let mut cdp = pending(|message| {
+                let result = if matches!(message["method"].as_str(), Some("Target.getTargets" | "Target.getTargetInfo")) { REPLY.with(|reply| reply.borrow().clone()) } else { json!({}) };
+                vec![json!({"id": message["id"], "result": result})]
+            });
+            let known: Vec<_> = cdp.targets.values().cloned().collect();
+            let params = if method == "Target.getTargetInfo" { json!({"targetId": "P"}) } else { json!({}) };
+            let out = cdp.call(method, params, None).unwrap();
+            let fields: Vec<_> = out.as_object().map(|fields| fields.keys().cloned().collect()).unwrap_or_else(|| vec![out.to_string()]);
+            assert_eq!(fields, kept.into_iter().map(str::to_string).collect::<Vec<_>>(), "{method} {answer}");
+            assert!(!out.to_string().contains("\"UI\""), "{method} {answer}");
+            assert!(!out.to_string().contains("browser_ui"), "{method} {answer}");
+            if kept.is_none() { assert_eq!(cdp.targets.values().cloned().collect::<Vec<_>>(), known, "{method} {answer}"); }
+        }
     }
 
     #[test]

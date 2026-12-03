@@ -11,14 +11,13 @@ import { run, summary } from '@ai-ecoverse/slicc-browsers/guard-runner';
 import { launchBrowser, rawSocket } from './browser.mjs';
 import { requireChrome } from './chrome-policy.mjs';
 import { acquire, cleanup, cleanupGrace, deadline, normalizeError } from './cleanup.mjs';
+import { errorPageRow, errorPageWitness } from './error-page-witness.mjs';
 import { recordedClient, requireRedirectRegistration } from './guard-c2-support.mjs';
 import { guarded, observer } from './guard-client.mjs';
 import {
   guardDiagnostics,
   observeErrorFrameSnapshot,
   observeNestedExtensionDetail,
-  reportDiagnostics,
-  traceFragmentRow,
 } from './guard-diagnostics.mjs';
 import { browserArgs, browserStartup, origins } from './guard-fixture.mjs';
 import { inboundClients } from './inbound-clients.mjs';
@@ -407,6 +406,7 @@ export async function runPartition(t, id) {
   const tracedClients = new WeakMap();
   const activeTraceEvents = new Set();
   const recordedRows = [];
+  const witnessFailures = [];
   const restoreClients = new Map();
   const restoreLedgers = new Map();
   const exitClients = new Map();
@@ -415,6 +415,7 @@ export async function runPartition(t, id) {
   });
   const executeTarget = async (target) => {
     let fixture;
+    const witnesses = new Map();
     const browsers = new Map();
     const selected = {
       ...set,
@@ -491,9 +492,7 @@ export async function runPartition(t, id) {
             return made;
           }
           const metadata = { id: vector.id, target, variant, slot };
-          const fragment = traceFragmentRow(metadata);
           const trace =
-            fragment ||
             (vector.id === 'C5.paused' && target === 'own') ||
             ['C5.document', 'C5.continue-request', 'C8.iframe-error', 'C9.page-drivable'].includes(
               vector.id
@@ -548,12 +547,23 @@ export async function runPartition(t, id) {
               });
             exitClients.get(key).actors.push(recordX1Client(client));
           }
+          const witness = errorPageRow(metadata) ? errorPageWitness(client) : undefined;
+          if (witness) witnesses.set(rowKey(metadata), witness);
           let unguarded;
           try {
             unguarded = await acquire(
               (signal) =>
                 recordedClient((onMessage) =>
-                  observer(browser.wsUrl, onMessage, { signal, deadlineAt: setupDeadline })
+                  observer(
+                    browser.wsUrl,
+                    witness
+                      ? (message) => {
+                          onMessage(message);
+                          witness.observer(message);
+                        }
+                      : onMessage,
+                    { signal, deadlineAt: setupDeadline }
+                  )
                 ),
               'observer-startup',
               (resource) => resource.close(),
@@ -569,7 +579,6 @@ export async function runPartition(t, id) {
               browsers.delete(key);
             }
           }
-          if (fragment) trace.wrap(unguarded, 'observer');
           let diagnostic;
           if (vector.id === 'C5.guessed-id.continue-response') {
             diagnostic = {
@@ -636,6 +645,12 @@ export async function runPartition(t, id) {
           diagnostic.references.push(details);
         },
         log: (row) => {
+          const witness = witnesses.get(rowKey(row))?.failure(row);
+          witnesses.delete(rowKey(row));
+          if (witness) {
+            witnessFailures.push(witness);
+            process.stdout.write(`client-witness ${JSON.stringify(witness)}\n`);
+          }
           if (row.id === 'X1.after-exit') {
             const exit = exitClients.get(`${row.id}/${row.target}/${row.variant}`);
             row.x1Privacy = x1Privacy(exit?.actors, exit ?? {});
@@ -739,7 +754,10 @@ export async function runPartition(t, id) {
         load,
         browsers: launched.length,
         deaths,
-        diagnostics: reportDiagnostics(diagnostics, results),
+        diagnostics: [
+          ...diagnostics.map(({ references, ...record }) => record),
+          ...witnessFailures,
+        ],
       },
       null,
       2

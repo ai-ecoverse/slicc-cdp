@@ -18,12 +18,12 @@ pub struct PageInfo {
 }
 
 pub fn list_pages(cdp: &mut Cdp) -> Result<Vec<PageInfo>, String> {
+    listed_pages(cdp).map(Option::unwrap_or_default)
+}
+
+pub fn listed_pages(cdp: &mut Cdp) -> Result<Option<Vec<PageInfo>>, String> {
     let result = cdp.call("Target.getTargets", json!({}), None)?;
-    let infos = result
-        .get("targetInfos")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let Some(infos) = result.get("targetInfos").and_then(Value::as_array).cloned() else { return Ok(None) };
     let mut pages = Vec::new();
     for info in infos {
         if info.get("type").and_then(|v| v.as_str()) != Some("page") {
@@ -49,7 +49,7 @@ pub fn list_pages(cdp: &mut Cdp) -> Result<Vec<PageInfo>, String> {
             title,
         });
     }
-    Ok(pages)
+    Ok(Some(pages))
 }
 
 pub fn is_internal(url: &str, title: &str) -> bool {
@@ -1920,6 +1920,26 @@ mod tests {
 
     fn tree(child_url: &str) -> Value {
         json!({ "frameTree": { "frame": { "id": "M", "url": "http://a/page" }, "childFrames": [ { "frame": { "id": "C", "parentId": "M", "url": child_url } } ] } })
+    }
+
+    #[test]
+    fn a_tab_listing_without_a_target_array_is_unavailable_rather_than_empty() {
+        for (result, listed) in [
+            (json!({}), None),
+            (json!({ "targetInfos": null }), None),
+            (json!({ "targetInfos": { "targetId": "T", "type": "page" } }), None),
+            (json!([{ "targetId": "T", "type": "page" }]), None),
+            (json!({ "targetInfos": [null] }), None),
+            (json!({ "targetInfos": [{ "targetId": "T", "type": "page", "url": "https://example.test/" }, null] }), None),
+            (json!({ "targetInfos": [{ "targetId": "T", "type": "page", "url": "https://example.test/" }, { "targetId": "U", "url": "https://example.test/" }] }), None),
+            (json!({ "targetInfos": [] }), Some(0)),
+            (json!({ "targetInfos": [{ "targetId": "T", "type": "page", "url": "https://example.test/" }] }), Some(1)),
+        ] {
+            let (mut cdp, _) = scripted(vec![json!({ "id": 1, "result": result })]);
+            assert_eq!(super::listed_pages(&mut cdp).unwrap().map(|pages| pages.len()), listed, "{result}");
+            let (mut cdp, _) = scripted(vec![json!({ "id": 1, "result": result })]);
+            assert_eq!(super::list_pages(&mut cdp).unwrap().len(), listed.unwrap_or(0), "{result}");
+        }
     }
 
     #[test]

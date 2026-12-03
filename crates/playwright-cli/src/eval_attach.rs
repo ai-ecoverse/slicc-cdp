@@ -68,6 +68,7 @@ struct Tab {
     contexts: BTreeMap<i64, Value>,
     attempted: BTreeMap<String, Option<Installed>>,
     retries: BTreeMap<String, u8>,
+    reattempts: BTreeMap<String, u8>,
     moved: bool,
     ended: BTreeSet<String>,
     installed: Option<Installed>,
@@ -75,13 +76,22 @@ struct Tab {
 
 impl Tab {
     fn rollback(&mut self, previous: Option<&str>, unique: &str) -> bool {
-        let Some(previous) = previous.filter(|loader| !loader.is_empty()) else { return false };
-        if self.recovery.rollbacks >= RECOVERY_ATTEMPTS - 1 { return false }
-        self.recovery.rollbacks += 1;
-        previous.clone_into(&mut self.root_loader);
+        previous.is_some_and(|loader| !loader.is_empty()) && self.reattempt(previous, unique)
+    }
+
+    fn reattempt(&mut self, previous: Option<&str>, unique: &str) -> bool {
+        let previous = previous.filter(|loader| !loader.is_empty());
+        let spent = match previous { Some(_) => &mut self.recovery.rollbacks, None => self.reattempts.entry(unique.to_string()).or_default() };
+        if *spent >= RECOVERY_ATTEMPTS - 1 { return false }
+        *spent += 1;
+        if let Some(previous) = previous { previous.clone_into(&mut self.root_loader); }
         self.attempted.remove(unique);
         self.finish_early = false;
         true
+    }
+
+    fn recover(&mut self, early: bool, previous: Option<&str>, unique: &str) -> bool {
+        if early { self.rollback(previous, unique) } else { self.reattempt(previous, unique) }
     }
 }
 
@@ -149,10 +159,13 @@ impl Holder<'_> {
     }
 
     fn discover(&mut self, cdp: &mut Cdp) -> Result<(), String> {
-        let pages = browser::list_pages(cdp)?;
-        let mut live: BTreeSet<_> = pages.iter().map(|page| page.target_id.clone()).collect();
-        if let Scope::Tab(target) = &self.scope { live.insert(target.clone()); }
-        let removed: Vec<_> = self.tabs.keys().filter(|target| !live.contains(*target) || cdp.is_protected_target(target)).cloned().collect();
+        let pages = match browser::listed_pages(cdp) {
+            Err(message) if cdp::transport_error(&message) => return Err(message),
+            listed => listed.ok().flatten(),
+        };
+        let mut live: Option<BTreeSet<_>> = pages.as_ref().map(|pages| pages.iter().map(|page| page.target_id.clone()).collect());
+        if let (Scope::Tab(target), Some(live)) = (&self.scope, &mut live) { live.insert(target.clone()); }
+        let removed: Vec<_> = self.tabs.keys().filter(|target| live.as_ref().is_some_and(|live| !live.contains(*target)) || cdp.is_protected_target(target)).cloned().collect();
         for target in removed {
             let tab = self.tabs.remove(&target).unwrap();
             if cdp.is_protected_target(&target) { self.refuse(&target, "blocked", "guard")?; }
@@ -161,7 +174,7 @@ impl Holder<'_> {
             cdp::detach(cdp, &tab.session);
         }
         let candidates: Vec<_> = if let Scope::Tab(target) = &self.scope { vec![target.clone()] }
-            else { pages.iter().filter(|page| self.scope.matches(&page.target_id, &page.url)).map(|page| page.target_id.clone()).collect() };
+            else { pages.iter().flatten().filter(|page| self.scope.matches(&page.target_id, &page.url)).map(|page| page.target_id.clone()).collect() };
         for target in candidates {
             if self.tabs.contains_key(&target) { continue }
             let info = cdp.call("Target.getTargetInfo", json!({"targetId":target}), None);
@@ -183,7 +196,7 @@ impl Holder<'_> {
                 Ok(session)
             });
             match attached {
-                Ok(session) => { self.tabs.insert(target.clone(), Tab { target: target.clone(), children: BTreeMap::new(), session, seen, root_loader: String::new(), recovery: Recovery::default(), finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), moved: false, ended: BTreeSet::new(), installed: None }); }
+                Ok(session) => { self.tabs.insert(target.clone(), Tab { target: target.clone(), children: BTreeMap::new(), session, seen, root_loader: String::new(), recovery: Recovery::default(), finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), reattempts: BTreeMap::new(), moved: false, ended: BTreeSet::new(), installed: None }); }
                 Err(_) => self.refuse(&target, "blocked", "guard")?,
             }
         }
@@ -212,7 +225,12 @@ impl Holder<'_> {
             return Ok(());
         }
         let infos = if self.same_origin || !self.origins.is_empty() {
-            cdp.call("Target.getTargets", json!({}), None).ok().and_then(|value| value["targetInfos"].as_array().cloned()).unwrap_or_default()
+            let listed = match cdp.call("Target.getTargets", json!({}), None) {
+                Err(message) if cdp::transport_error(&message) => return Err(message),
+                listed => listed.ok().and_then(|value| value["targetInfos"].as_array().cloned()),
+            };
+            let Some(infos) = listed else { return self.visit(cdp, target, tab, &json!({"frame":frame}), &[], &[]) };
+            infos
         } else { Vec::new() };
         prune_children(cdp, tab, &infos);
         self.visit(cdp, target, tab, &tree["frameTree"], &[], &infos)
@@ -293,7 +311,7 @@ impl Holder<'_> {
                 cdp::attach(cdp, id).and_then(|session| {
                     let enabled = ["Page.enable", "Runtime.enable", "Network.enable"].iter().try_for_each(|method| cdp.call(method, json!({}), Some(&session)).map(|_| ()));
                     if let Err(message) = enabled { cdp::detach(cdp, &session); return Err(message) }
-                    Ok(Tab { target: id.to_string(), children: BTreeMap::new(), session, seen, root_loader: String::new(), recovery: Recovery::default(), finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), moved: false, ended: BTreeSet::new(), installed: None })
+                    Ok(Tab { target: id.to_string(), children: BTreeMap::new(), session, seen, root_loader: String::new(), recovery: Recovery::default(), finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), reattempts: BTreeMap::new(), moved: false, ended: BTreeSet::new(), installed: None })
                 })
             };
             match opened {
@@ -399,7 +417,7 @@ impl Holder<'_> {
                 absorb(cdp, tab);
                 match created {
                     Err(message) if message.starts_with("slicc: refused:") && tab.rollback(previous.as_deref(), unique) => return Ok(()),
-                    Err(message) if !recovering && !early && retry(tab, frame_id, unique, &message) => return Ok(()),
+                    Err(message) if !recovering && !early && retry(tab, frame_id, unique, &message) && tab.reattempt(previous.as_deref(), unique) => return Ok(()),
                     Err(err) => {
                         tab.attempted.insert(unique.to_string(), None);
                         return self.unverified_diag(target, frame, chain, unique, "create-world-failed", classify_cause(&err), frame_relation(cdp, target, &tab.session, frame_id, mark, &prior));
@@ -419,7 +437,7 @@ impl Holder<'_> {
                 let mark = cdp.events().len();
                 let prior = tab.contexts.clone();
                 let site = match cdp.call("Page.getFrameTree", json!({}), Some(&tab.session)) {
-                    Err(err) if err.starts_with("slicc: refused:") && tab.rollback(previous.as_deref(), unique) => return Ok(()),
+                    Err(err) if err.starts_with("slicc: refused:") && tab.recover(early, previous.as_deref(), unique) => return Ok(()),
                     Err(err) => {
                         return self.unverified_diag(target, frame, chain, unique, "tree-read-failed", classify_cause(&err), frame_relation(cdp, target, &tab.session, frame_id, mark, &prior));
                     }
@@ -439,7 +457,7 @@ impl Holder<'_> {
             } else { evaluate(cdp, &tab.session, context, &self.install_source(url)) });
             let outcome = match &installed { Ok(Value::Bool(true)) => Output::ok(""), _ => Output::err("eval-attach: installation refused or script threw\n") };
             report.finish(cdp, &outcome);
-            if !dispatched && installed.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")) && tab.rollback(previous.as_deref(), unique) {
+            if !dispatched && installed.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")) && tab.recover(early, previous.as_deref(), unique) {
                 return Ok(());
             }
             if !matches!(installed, Ok(Value::Bool(true))) {
@@ -546,6 +564,7 @@ fn absorb(cdp: &Cdp, tab: &mut Tab) {
     let live: BTreeSet<_> = tab.contexts.values().filter_map(|context| context["uniqueId"].as_str()).collect();
     tab.attempted.retain(|unique, _| live.contains(unique.as_str()));
     tab.retries.retain(|unique, _| live.contains(unique.as_str()));
+    tab.reattempts.retain(|unique, _| live.contains(unique.as_str()));
     tab.seen = cdp.events().len();
 }
 
