@@ -1706,13 +1706,14 @@ fn settling_attach_clears_on_error_nested_attach_and_panic() {
     }), "cleared settle must not leave settle_guard sticky: {:?}", &cdp.events()[mark..]);
 
     cdp.settling_attach.set(true);
-    let cell = std::ptr::from_ref(&cdp.settling_attach);
+    let cell = std::rc::Rc::clone(&cdp.settling_attach);
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _clear = SettlingAttachClear(cell);
         panic!("settling-attach-panic");
     }));
     assert!(panicked.is_err());
     assert!(!cdp.settling_attach.get(), "SettlingAttachClear must clear on unwind");
+    assert_eq!(std::rc::Rc::strong_count(&cdp.settling_attach), 1, "SettlingAttachClear must release its handle");
 }
 
 #[test]

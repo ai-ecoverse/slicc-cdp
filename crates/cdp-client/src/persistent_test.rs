@@ -112,7 +112,7 @@ fn persistent_capabilities_are_refused_for_calls_and_notifications() {
         ("Input.setIgnoreInputEvents", json!({"ignore":true})),
         ("Security.setIgnoreCertificateErrors", json!({"ignore":true})),
         ("Debugger.setInstrumentationBreakpoint", json!({"instrumentation":"beforeScriptExecution"})),
-        ("Debugger.enable", json!({})),
+        ("Debugger.setSkipAllPauses", json!({"skip":true})),
         ("Debugger.pause", json!({})),
         ("Debugger.setBreakpointByUrl", json!({"lineNumber":0,"urlRegex":".*"})),
         ("Runtime.setCustomObjectFormatterEnabled", json!({"enabled":true})),
@@ -150,8 +150,8 @@ fn scoped_bindings_are_refused_even_in_a_verified_page_world() {
     for selector in [json!({"executionContextId":1}), json!({"executionContextName":"page"})] {
         let mut params = selector;
         params["name"] = json!("persistentBinding");
-        assert!(cdp.call("Runtime.addBinding", params.clone(), Some("S")).unwrap_err().contains("persistent page capabilities"));
-        assert!(cdp.notify("Runtime.addBinding", params, Some("S")).unwrap_err().contains("persistent page capabilities"));
+        assert_eq!(cdp.call("Runtime.addBinding", params.clone(), Some("S")).unwrap_err(), super::PERSISTENT);
+        assert_eq!(cdp.notify("Runtime.addBinding", params, Some("S")).unwrap_err(), super::PERSISTENT);
     }
     assert!(!state.borrow().sent.iter().any(|command| command["method"] == "Runtime.addBinding"));
 }

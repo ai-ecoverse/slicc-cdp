@@ -25,7 +25,7 @@ pub(super) struct Arm {
 
 impl Cdp {
     pub fn eval_attach_early_arm(&mut self, session: &str) -> Result<(), String> {
-        if self.eval_early.arms.contains_key(session) { return Err(self.refusal()); }
+        if self.eval_early.arms.contains_key(session) || self.subscriptions.get(session).is_some_and(|sub| sub.debugger) { return Err(self.refusal()); }
         self.eval_early.arms.insert(session.to_string(), Arm::default());
         let result = (|| {
             self.call("Runtime.enable", json!({}), Some(session))?;

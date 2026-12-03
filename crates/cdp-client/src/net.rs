@@ -1806,6 +1806,10 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 mod receive_limit_test;
 
 #[cfg(test)]
+#[path = "transport_error_test.rs"]
+mod transport_error_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

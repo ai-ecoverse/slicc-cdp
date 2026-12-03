@@ -18,12 +18,12 @@ pub struct PageInfo {
 }
 
 pub fn list_pages(cdp: &mut Cdp) -> Result<Vec<PageInfo>, String> {
+    listed_pages(cdp).map(Option::unwrap_or_default)
+}
+
+pub fn listed_pages(cdp: &mut Cdp) -> Result<Option<Vec<PageInfo>>, String> {
     let result = cdp.call("Target.getTargets", json!({}), None)?;
-    let infos = result
-        .get("targetInfos")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let Some(infos) = result.get("targetInfos").and_then(Value::as_array).cloned() else { return Ok(None) };
     let mut pages = Vec::new();
     for info in infos {
         if info.get("type").and_then(|v| v.as_str()) != Some("page") {
@@ -49,14 +49,13 @@ pub fn list_pages(cdp: &mut Cdp) -> Result<Vec<PageInfo>, String> {
             title,
         });
     }
-    Ok(pages)
+    Ok(Some(pages))
 }
 
 pub fn is_internal(url: &str, title: &str) -> bool {
     let url = url.trim();
     let title = title.trim();
-    title == "Omnibox Popup"
-        || cdp_client::protected::Protected::default().url(url)
+    (title == "Omnibox Popup" && !url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")))        || cdp_client::protected::Protected::default().url(url)
         || url.starts_with("chrome-search://")
         || (url.is_empty() && title.to_ascii_lowercase().ends_with("popup"))
 }
@@ -1857,7 +1856,7 @@ pub fn lookup_ref<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{await_child_commits, cdp_error_response, committed_frame_url, frame_display_url, frame_tree, mime_from_name, navigation_commits, upload_call_args, upload_entry, validate_upload_path, MAX_UPLOAD_BYTES};
+    use super::{await_child_commits, cdp_error_response, committed_frame_url, frame_display_url, frame_tree, is_internal, mime_from_name, navigation_commits, upload_call_args, upload_entry, validate_upload_path, MAX_UPLOAD_BYTES};
     use crate::cdp::{Cdp, Transport};
     use crate::snapshot::FrameRec;
     use serde_json::{json, Value};
@@ -1865,6 +1864,19 @@ mod tests {
     use std::time::{Duration, Instant};
     #[cfg(not(target_arch = "wasm32"))]
     use super::upload_file_paths;
+
+    #[test]
+    fn a_browser_ui_title_hides_only_targets_without_a_web_url() {
+        for url in ["chrome://omnibox-popup.top-chrome/", "", "about:blank", "chrome-untrusted://omnibox/", "devtools://devtools/", "not a url"] {
+            assert!(is_internal(url, "Omnibox Popup"), "{url}");
+        }
+        for url in ["https://example.test/top", "http://example.test/", " https://example.test/a "] {
+            assert!(!is_internal(url, "Omnibox Popup"), "{url}");
+            assert!(!is_internal(url, " Omnibox Popup "), "{url}");
+        }
+        assert!(is_internal("", "Tab Search Popup"));
+        assert!(!is_internal("https://example.test/", "Tab Search Popup"));
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -1920,6 +1932,26 @@ mod tests {
 
     fn tree(child_url: &str) -> Value {
         json!({ "frameTree": { "frame": { "id": "M", "url": "http://a/page" }, "childFrames": [ { "frame": { "id": "C", "parentId": "M", "url": child_url } } ] } })
+    }
+
+    #[test]
+    fn a_tab_listing_without_a_target_array_is_unavailable_rather_than_empty() {
+        for (result, listed) in [
+            (json!({}), None),
+            (json!({ "targetInfos": null }), None),
+            (json!({ "targetInfos": { "targetId": "T", "type": "page" } }), None),
+            (json!([{ "targetId": "T", "type": "page" }]), None),
+            (json!({ "targetInfos": [null] }), None),
+            (json!({ "targetInfos": [{ "targetId": "T", "type": "page", "url": "https://example.test/" }, null] }), None),
+            (json!({ "targetInfos": [{ "targetId": "T", "type": "page", "url": "https://example.test/" }, { "targetId": "U", "url": "https://example.test/" }] }), None),
+            (json!({ "targetInfos": [] }), Some(0)),
+            (json!({ "targetInfos": [{ "targetId": "T", "type": "page", "url": "https://example.test/" }] }), Some(1)),
+        ] {
+            let (mut cdp, _) = scripted(vec![json!({ "id": 1, "result": result })]);
+            assert_eq!(super::listed_pages(&mut cdp).unwrap().map(|pages| pages.len()), listed, "{result}");
+            let (mut cdp, _) = scripted(vec![json!({ "id": 1, "result": result })]);
+            assert_eq!(super::list_pages(&mut cdp).unwrap().len(), listed.unwrap_or(0), "{result}");
+        }
     }
 
     #[test]
