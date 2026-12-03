@@ -342,6 +342,8 @@ playwright-cli -s capture har-stop
 
 A stop observed before `ready` publishes `stopped` without `ready` and with `checkpointWritten:false`; stdin EOF before `ready` is acted on right after `ready` as before. For `har-start`, `stopped` names the resolved tab, the requested `--tab` if resolution has not finished, or `null` if neither is known. For `record`, it names the created tab if known, otherwise `null`.
 
+The holder retries a periodic page check if it handles a main-frame navigation or verifies a document while processing events read by that check. After four stale rounds it checkpoints and pauses; a later fresh check can resume recording.
+
 #### What a recording contains and how to filter
 
 Current behaviour: an entry records request and response URLs and headers, subject to the omissions below. A hop to or from a sign-in origin is recorded like any other hop, with its URL, `queryString`, Location and `redirectURL`.

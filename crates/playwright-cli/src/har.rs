@@ -269,6 +269,11 @@ struct Pending {
     worker: bool,
 }
 
+struct VerifiedPage {
+    frame: String,
+    loader: String,
+}
+
 struct Holder {
     files: Files,
     id: String,
@@ -373,28 +378,43 @@ impl Holder {
         captured.and(saved).and(stored).and(emitted)
     }
 
-    fn verify(&mut self, cdp: &mut Cdp) -> Option<String> {
+    fn check_page(&mut self, cdp: &mut Cdp) -> Option<VerifiedPage> {
         let session = self.session.as_deref()?;
         if cdp.content_blocked(session) || cdp.is_protected_target(&self.target) { return None }
         let tree = cdp.call("Page.getFrameTree", json!({}), Some(session)).ok()?;
         let frame = tree.pointer("/frameTree/frame")?;
-        self.main_frame = text(frame, "id").to_string();
+        let id = text(frame, "id").to_string();
         let known = ordinary(cdp.guard(), text(frame, "url")) && ordinary(cdp.guard(), text(frame, "securityOrigin"))
-            && !text(frame, "id").is_empty() && !text(frame, "loaderId").is_empty() && text(frame, "unreachableUrl").is_empty();
-        if known { self.generation += 1; }
-        known.then(|| text(frame, "loaderId").to_string())
+            && !id.is_empty() && !text(frame, "loaderId").is_empty() && text(frame, "unreachableUrl").is_empty();
+        if !known { self.main_frame = id; return None }
+        Some(VerifiedPage { frame: id, loader: text(frame, "loaderId").to_string() })
+    }
+
+    fn accept_page(&mut self, page: VerifiedPage) -> String {
+        self.main_frame = page.frame;
+        self.generation += 1;
+        page.loader
+    }
+
+    fn verify(&mut self, cdp: &mut Cdp) -> Option<String> {
+        let page = self.check_page(cdp)?;
+        Some(self.accept_page(page))
     }
 
     fn recheck(&mut self, cdp: &mut Cdp) -> Result<bool, String> {
         for _ in 0..RECHECKS {
             let started = self.generation;
-            if let Some(loader) = self.verify(cdp) {
+            let before = cdp.events().len();
+            let page = self.check_page(cdp);
+            if (page.is_none() || cdp.events().len() != before) && self.absorb(cdp)? { return Ok(true) }
+            if self.generation != started { continue }
+            if let Some(page) = page {
+                let loader = self.accept_page(page);
                 self.set_paused(cdp, false)?;
                 self.release(cdp, &loader, false)?;
                 return Ok(false);
             }
-            if self.absorb(cdp)? { return Ok(true) }
-            if self.generation == started { break }
+            break;
         }
         let protected = self.session.as_deref().is_some_and(|session| cdp.content_blocked(session))
             || cdp.is_protected_target(&self.target);
