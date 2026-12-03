@@ -342,7 +342,7 @@ playwright-cli -s capture har-stop
 
 A stop observed before `ready` publishes `stopped` without `ready` and with `checkpointWritten:false`; stdin EOF before `ready` is acted on right after `ready` as before. For `har-start`, `stopped` names the resolved tab, the requested `--tab` if resolution has not finished, or `null` if neither is known. For `record`, it names the created tab if known, otherwise `null`.
 
-The holder retries a periodic page check if it handles a main-frame navigation or verifies a document while processing events read by that check. After four stale rounds it checkpoints and pauses; a later fresh check can resume recording.
+If a periodic page check fails or reads any events, the holder processes the unread event backlog before applying the result. The holder retries if it handles a main-frame navigation in that pass or if another page check in the pass disagrees with the periodic result: one succeeds and the other fails, or both succeed but their frame IDs or loader IDs differ. Traffic that verifies the same frame and loader does not trigger a retry. After four consecutive stale rounds the holder writes the archive without emitting a checkpoint event and pauses recording; a later fresh, successful check can resume it.
 
 #### What a recording contains and how to filter
 
