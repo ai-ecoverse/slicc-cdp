@@ -100,45 +100,66 @@ fn a_cookie_read_on_an_ordinary_zone_host_drops_the_parent_domain_cookies() {
     }
 }
 
-#[test]
-fn storage_events_commands_and_replies_take_the_engine_verdict_on_a_storage_key() {
-    let widget = "https://widget.example.test";
-    let corpus = slicc_browsers::protected::vectors();
-    let guard = crate::protected::Protected::new(&corpus.origins.iter().map(String::as_str).collect::<Vec<_>>());
-    let backend = || {
-        let mut cdp = zone_backend("about:blank", false);
-        cdp.guard = guard.clone();
-        cdp
-    };
-    let events = |origin: &str, key: &str| [
+fn storage_backend(guard: &crate::protected::Protected) -> Cdp {
+    let mut cdp = zone_backend("about:blank", false);
+    cdp.guard = guard.clone();
+    cdp
+}
+
+fn storage_events(origin: &str, key: &str) -> [Value; 5] {
+    [
         json!({"method":"DOMStorage.domStorageItemAdded","sessionId":"S","params":{"storageId":{"storageKey":key,"isLocalStorage":true},"key":"k","newValue":"PARTITION_VALUE"}}),
         json!({"method":"DOMStorage.domStorageItemUpdated","sessionId":"S","params":{"storageId":{"storageKey":key,"isLocalStorage":false},"key":"k","oldValue":"a","newValue":"PARTITION_VALUE"}}),
         json!({"method":"Storage.cacheStorageContentUpdated","params":{"origin":origin,"storageKey":key,"bucketId":"b","cacheName":"PARTITION_VALUE"}}),
         json!({"method":"Storage.indexedDBContentUpdated","params":{"origin":origin,"storageKey":key,"bucketId":"b","databaseName":"PARTITION_VALUE","objectStoreName":"o"}}),
         json!({"method":"Storage.storageBucketCreatedOrUpdated","params":{"bucketInfo":{"bucket":{"storageKey":key,"name":"PARTITION_VALUE"},"id":"b","expiration":0,"quota":0,"persistent":false,"durability":"relaxed"}}}),
-    ];
-    let delivered = |event: &Value| {
-        let mut cdp = Cdp::from_transport(Box::new(OrdinaryReviewTransport { inbox: VecDeque::new() }));
-        cdp.guard = guard.clone();
-        cdp.absorb(event.clone());
-        serde_json::to_string(cdp.events()).unwrap().contains("PARTITION_VALUE")
-    };
-    let commands = |key: &str| [
+    ]
+}
+
+fn storage_delivered(guard: &crate::protected::Protected, event: &Value) -> bool {
+    let mut cdp = Cdp::from_transport(Box::new(OrdinaryReviewTransport { inbox: VecDeque::new() }));
+    cdp.guard = guard.clone();
+    cdp.absorb(event.clone());
+    serde_json::to_string(cdp.events()).unwrap().contains("PARTITION_VALUE")
+}
+
+fn storage_key_paths(guard: &crate::protected::Protected, origin: &str, key: &str, refused: bool) {
+    let widget = "https://widget.example.test";
+    let commands = [
         (STORAGE_READ, json!({"storageId":{"storageKey":key,"isLocalStorage":true}})),
         ("IndexedDB.requestDatabaseNames", json!({"storageKey":key})),
         ("CacheStorage.requestEntries", json!({"cacheId":format!("{key}|cache"),"skipCount":0,"pageSize":10})),
         ("Storage.clearDataForStorageKey", json!({"storageKey":key,"storageTypes":"all"})),
         ("FileSystem.getDirectory", json!({"bucketFileSystemLocator":{"storageKey":key,"pathComponents":[]}})),
     ];
-    let frame_key = |key: &str| {
-        let mut cdp = backend();
-        cdp.after("Storage.getStorageKeyForFrame", &json!({"frameId":"F"}), Some("S"), json!({"storageKey":key}))
-    };
-    let cache_names = |key: &str| {
-        let mut cdp = backend();
-        let cache = json!({"cacheId":format!("{key}|cache"),"securityOrigin":widget,"storageKey":key,"cacheName":"PARTITION_VALUE"});
-        cdp.after("CacheStorage.requestCacheNames", &json!({"securityOrigin":widget}), Some("S"), json!({"caches":[cache]}))
-    };
+    for event in storage_events(origin, key) {
+        assert_eq!(storage_delivered(guard, &event), !refused, "{event}");
+    }
+    for (method, params) in commands {
+        let result = zone_send(&mut storage_backend(guard), method, params.clone(), Some("S"));
+        assert!(if refused { zone_refused(result) } else { result.is_ok() }, "{method} {params}");
+    }
+    let frame_key = storage_backend(guard).after("Storage.getStorageKeyForFrame", &json!({"frameId":"F"}), Some("S"), json!({"storageKey":key}));
+    let cache = json!({"cacheId":format!("{key}|cache"),"securityOrigin":widget,"storageKey":key,"cacheName":"PARTITION_VALUE"});
+    let cache_names = storage_backend(guard).after("CacheStorage.requestCacheNames", &json!({"securityOrigin":widget}), Some("S"), json!({"caches":[cache]}));
+    if refused {
+        assert!(zone_refused(frame_key), "{key}");
+        assert!(zone_refused(cache_names), "{key}");
+    } else {
+        assert_eq!(frame_key.unwrap(), json!({"storageKey":key}), "{key}");
+        assert!(cache_names.unwrap().to_string().contains("PARTITION_VALUE"), "{key}");
+    }
+    assert_eq!(guard.storage_key(key), refused, "{key}");
+}
+
+#[test]
+fn storage_events_commands_and_replies_take_the_engine_verdict_on_a_storage_key() {
+    let widget = "https://widget.example.test";
+    let corpus = slicc_browsers::protected::vectors();
+    let guard = crate::protected::Protected::new(&corpus.origins.iter().map(String::as_str).collect::<Vec<_>>());
+    let backend = || storage_backend(&guard);
+    let events = storage_events;
+    let delivered = |event: &Value| storage_delivered(&guard, event);
     let protected = [
         (widget, format!("{widget}/^0https://seven.sliccy.ai")),
         (widget, format!("{widget}/^0https://vault.sliccy.ai")),
@@ -159,23 +180,7 @@ fn storage_events_commands_and_replies_take_the_engine_verdict_on_a_storage_key(
         format!("{widget}/^41^52^6chrome://newtab"),
         format!("{widget}/^0https://get.sliccy.ai"),
     ];
-    let check = |origin: &str, key: &str, refused: bool| {
-        assert_eq!(guard.storage_key(key), refused, "{key}");
-        for event in events(origin, key) {
-            assert_eq!(delivered(&event), !refused, "{event}");
-        }
-        for (method, params) in commands(key) {
-            let result = zone_send(&mut backend(), method, params.clone(), Some("S"));
-            assert!(if refused { zone_refused(result) } else { result.is_ok() }, "{method} {params}");
-        }
-        if refused {
-            assert!(zone_refused(frame_key(key)), "{key}");
-            assert!(zone_refused(cache_names(key)), "{key}");
-        } else {
-            assert_eq!(frame_key(key).unwrap(), json!({"storageKey":key}), "{key}");
-            assert!(cache_names(key).unwrap().to_string().contains("PARTITION_VALUE"), "{key}");
-        }
-    };
+    let check = |origin: &str, key: &str, refused: bool| storage_key_paths(&guard, origin, key, refused);
     for (origin, key) in protected { check(origin, &key, true); }
     for key in ordinary { check(widget, &key, false); }
     for row in corpus.storage_keys { check(widget, &row.key, row.protected); }
@@ -220,6 +225,62 @@ fn storage_events_commands_and_replies_take_the_engine_verdict_on_a_storage_key(
     let mut cdp = Cdp::from_transport(Box::new(OrdinaryReviewTransport { inbox: VecDeque::new() }));
     cdp.absorb(handshake.clone());
     assert_eq!(cdp.events(), &[handshake]);
+}
+
+#[test]
+fn a_storage_key_host_that_spells_an_asterisk_as_percent_2a_takes_the_verdict_of_its_real_host() {
+    use slicc_browsers::engine::Role;
+    let widget = "https://widget.example.test";
+    let corpus = slicc_browsers::protected::vectors();
+    let guard = crate::protected::Protected::new(&corpus.origins.iter().map(String::as_str).collect::<Vec<_>>());
+    let role = |key: &str| guard.engine().unwrap().storage_key_class(key).role;
+    for (key, expected) in [
+        ("http://a%2Ab.example.test/".to_string(), Role::Ordinary),
+        ("http://a%2Ab.example.test/^31".to_string(), Role::Ordinary),
+        ("https://a%2Ab.echo.sliccy.ai/".to_string(), Role::Ordinary),
+        (format!("{widget}/^0http://a%2Ab.test"), Role::Ordinary),
+        ("https://get.sliccy.ai/^0https://a%2Ab.example.test".to_string(), Role::Ordinary),
+        (format!("{widget}/^41^52^6https://a%2Ab.test:8443"), Role::Ordinary),
+        (format!("{widget}/^41^52^6file://a%2Ab.test"), Role::Ordinary),
+        ("https://a%2Ab.sliccy.ai/".to_string(), Role::Slicc),
+        ("https://%2A%2A.sliccy.ai:8443/".to_string(), Role::Slicc),
+        (format!("{widget}/^0https://%2A.sliccy.ai"), Role::Slicc),
+        (format!("https://a%2Ab.sliccy.ai/^0{widget}"), Role::Slicc),
+        ("chrome://a%2Ab/".to_string(), Role::Browser),
+    ] {
+        storage_key_paths(&guard, widget, &key, expected != Role::Ordinary);
+        assert_eq!(role(&key), expected, "{key}");
+    }
+}
+
+#[test]
+fn a_storage_key_with_a_literal_asterisk_another_host_escape_or_a_file_host_is_unparseable() {
+    use slicc_browsers::engine::Role;
+    let widget = "https://widget.example.test";
+    let corpus = slicc_browsers::protected::vectors();
+    let guard = crate::protected::Protected::new(&corpus.origins.iter().map(String::as_str).collect::<Vec<_>>());
+    for key in [
+        "http://a*b.example.test/".to_string(),
+        "https://*.example.test/".to_string(),
+        format!("{widget}/^0http://a*b.test"),
+        format!("{widget}/^41^52^6https://a*b.test"),
+        "http://a%2ab.example.test/".to_string(),
+        "http://a%252Ab.example.test/".to_string(),
+        "http://a%20b.example.test/".to_string(),
+        "http://a%2Ab%2Eexample.test/".to_string(),
+        format!("{widget}/^41^52^6https://a%2ab.test"),
+        format!("{widget}/^41^52^6https://a%252Ab.test"),
+        "file://server/".to_string(),
+        format!("{widget}/^0file://server"),
+        "file://a%2Ab.test/".to_string(),
+    ] {
+        storage_key_paths(&guard, widget, &key, true);
+        assert_eq!(guard.engine().unwrap().storage_key_class(&key).role, Role::Unparseable, "{key}");
+    }
+    for key in ["file:///".to_string(), format!("{widget}/^0file://")] {
+        storage_key_paths(&guard, widget, &key, true);
+        assert_eq!(guard.engine().unwrap().storage_key_class(&key).role, Role::File, "{key}");
+    }
 }
 
 #[test]
