@@ -163,7 +163,15 @@ for (const world of ['main', 'isolated']) {
 
 test('eval-attach fake: repeatable URL matching, protected document refusal and stdin shutdown', async () => {
   const home = await mkdtemp(path.join(tmpdir(), 'slicc-eval-match-'));
-  const backend = await evalBackend();
+  let navigateOnTree;
+  const backend = await evalBackend({
+    onCommand({ method, sessionId }) {
+      if (method === 'Page.getFrameTree' && sessionId === navigateOnTree && navigateOnTree) {
+        navigateOnTree = undefined;
+        backend.navigate(tab, 'https://vault.sliccy.ai/SECRET?q=SECRET', 'PROTECTED');
+      }
+    },
+  });
   const tab = { targetId: 'TAB', url: 'https://example.test/allowed/a', loaderId: 'L' };
   backend.targets.push(tab, { targetId: 'MISS', url: 'https://example.test/miss', loaderId: 'M' });
   await writeFile(path.join(home, 'shim.js'), 'send("hello");');
@@ -189,12 +197,20 @@ test('eval-attach fake: repeatable URL matching, protected document refusal and 
     assert.equal(held.events().at(-1).reason, 'stdin');
     const protectedHolder = holder(backend.url, ['eval-attach', 'shim.js', '--tab', 'TAB'], home);
     try {
-      await protectedHolder.event('document-ready');
-      backend.navigate(tab, 'https://vault.sliccy.ai/SECRET?q=SECRET', 'PROTECTED');
-      const refused = await protectedHolder.event('refused');
-      assert.equal(refused.tab, 'TAB');
-      assert.equal(refused.url, undefined);
-      assert.ok(!JSON.stringify(refused).includes('SECRET'));
+      await protectedHolder.event('message');
+      navigateOnTree = backend.calls.findLast(installs).sessionId;
+      const { attachmentId } = await protectedHolder.event('ready');
+      assert.deepEqual(await protectedHolder.event('refused'), {
+        event: 'refused',
+        attachmentId,
+        tab: 'TAB',
+        frameId: 'TAB',
+        reason: 'guard',
+      });
+      const mark = backend.calls.length;
+      await until(() =>
+        backend.calls.slice(mark).some((call) => call.method === 'Target.getTargets')
+      );
       protectedHolder.child.stdin.end();
       assert.equal((await protectedHolder.ended).code, 0);
       assert.equal(protectedHolder.events().filter((event) => event.event === 'refused').length, 1);
@@ -209,6 +225,100 @@ test('eval-attach fake: repeatable URL matching, protected document refusal and 
     await backend.close();
     await rm(home, { recursive: true, force: true });
   }
+});
+
+for (const first of ['loader', 'blocked']) {
+  test(`eval-attach fake: ${first} first reports one root guard refusal per loader`, async (t) => {
+    const extension = {
+      ...childDocument('EXT'),
+      url: 'chrome-extension://extensionid/frame',
+      securityOrigin: 'chrome-extension://extensionid',
+    };
+    const hidden = {
+      ...childDocument('HIDDEN'),
+      parentId: 'EXT',
+      url: 'https://vault.sliccy.ai/frame',
+      securityOrigin: 'https://vault.sliccy.ai',
+    };
+    const tab = {
+      targetId: 'TAB',
+      loaderId: 'ONE',
+      url: 'https://example.test/top',
+      childFrames: [{ frame: extension, childFrames: [{ frame: hidden }] }],
+    };
+    let blocked = first === 'blocked';
+    const reads = new Set();
+    const { backend, held } = await recoveryHolder(
+      t,
+      tab,
+      {
+        refuseWhen({ method, sessionId }, calls) {
+          if (
+            method !== 'Page.getFrameTree' ||
+            calls.at(-1).target !== 'TAB' ||
+            !calls.some((c) => c.sessionId === sessionId && c.method === 'Network.enable') ||
+            calls.some((c) => c.sessionId === sessionId && c.method === 'Fetch.enable')
+          )
+            return false;
+          reads.add(blocked);
+          return blocked;
+        },
+      },
+      'main',
+      ['--host', 'example.test', '--frames', 'same-origin']
+    );
+    const checkpoint = async (id) => {
+      backend.targets.push({ targetId: id, loaderId: id, url: 'https://example.test/checkpoint' });
+      await held.event('message', (e) => e.tab === id);
+    };
+    const { attachmentId } = await held.event('ready');
+    const guard = { event: 'refused', attachmentId, tab: 'TAB', frameId: 'TAB', reason: 'guard' };
+    const refusals = () => held.events().filter((e) => e.event === 'refused');
+    assert.deepEqual(await held.event('refused'), guard);
+    blocked = !blocked;
+    await checkpoint('Z1');
+    assert.deepEqual(reads, new Set([false, true]));
+    assert.deepEqual(refusals(), [guard]);
+    blocked = false;
+    backend.navigate(tab, 'https://example.test/next', 'TWO');
+    await checkpoint('Z2');
+    held.child.stdin.end();
+    assert.equal((await held.ended).code, 0);
+    assert.deepEqual(refusals(), [guard, guard]);
+  });
+}
+
+test('eval-attach fake: a late context marker cannot suppress a later tab guard refusal', async (t) => {
+  const tab = { targetId: 'TAB', url: 'https://example.test/', loaderId: 'L' };
+  let refuseTree = false;
+  let refusedReads = 0;
+  const { held } = await recoveryHolder(
+    t,
+    tab,
+    {
+      intercept: (message, send) =>
+        message.method === 'Runtime.enable' && contextReply(message, send, true, 'blocked'),
+      refuseWhen(message) {
+        if (!refuseTree || message.method !== 'Page.getFrameTree') return false;
+        refusedReads++;
+        return true;
+      },
+    },
+    'main',
+    ['--tab', 'TAB', '--early']
+  );
+  await held.event('refused', (event) => event.reason === 'late');
+  refuseTree = true;
+  await until(() => refusedReads >= 3);
+  held.child.stdin.end();
+  assert.equal((await held.ended).code, 0);
+  assert.deepEqual(
+    held
+      .events()
+      .filter((event) => event.event === 'refused')
+      .map((event) => event.reason),
+    ['late', 'guard']
+  );
 });
 
 test('eval-attach precheck rejects protected scopes and child frames', async () => {
@@ -371,13 +481,14 @@ const trace = (calls, frameId) =>
     .slice(0, 40)
     .map((call) => `${call.method}@${call.sessionId ?? 'browser'}`)
     .join(' ');
-const contextWithoutUnique = (message, send, isDefault) => {
+const contextReply = (message, send, isDefault, uniqueId) => {
   send({
     method: 'Runtime.executionContextCreated',
     sessionId: message.sessionId,
     params: {
       context: {
         id: isDefault ? 1 : 999,
+        uniqueId,
         origin: 'https://example.test',
         name: '',
         auxData: { frameId: 'TAB', isDefault },
@@ -394,7 +505,7 @@ const contextWithoutUnique = (message, send, isDefault) => {
 const sites = {
   'default-no-uniqueId': () => ({
     intercept: (message, send) =>
-      message.method === 'Runtime.enable' && contextWithoutUnique(message, send, true),
+      message.method === 'Runtime.enable' && contextReply(message, send, true),
   }),
   'create-world-failed': () => ({ refuse: ['Page.createIsolatedWorld'] }),
   'context-not-absorbed': () => ({
@@ -406,7 +517,7 @@ const sites = {
   }),
   'isolated-no-uniqueId': () => ({
     intercept: (message, send) =>
-      message.method === 'Page.createIsolatedWorld' && contextWithoutUnique(message, send, false),
+      message.method === 'Page.createIsolatedWorld' && contextReply(message, send, false),
   }),
   'tree-read-failed': () => ({ refuseWhen: holderTreeRead('TAB', 1) }),
   'tree-mismatch': (tab) => ({
