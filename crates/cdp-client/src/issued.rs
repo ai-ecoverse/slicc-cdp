@@ -261,6 +261,9 @@ impl Cdp {
         if !self.issued.urls.contains_key(&key) { return }
         self.settle(session, id);
         self.paused.retain(|p| p.session_id != session || p.request_id != id);
+        for (owner, fallback, _) in self.decided.values_mut() {
+            if owner == session && fallback.as_deref() == Some(id) { *fallback = None; }
+        }
         if let Some(deferred) = self.issued.deferred.get_mut(session) { deferred.retain(|p| p.request_id != id); }
         self.issued.responses.remove(&key);
         self.issued.auth.remove(&key);

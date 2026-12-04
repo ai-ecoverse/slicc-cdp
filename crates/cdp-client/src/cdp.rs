@@ -136,6 +136,7 @@ struct PauseDocument {
 struct QueuedPause {
     value: Paused,
     document: Option<PauseDocument>,
+    published: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -279,7 +280,7 @@ pub struct Cdp {
     guard: Protected,
     paused: VecDeque<QueuedPause>,
     deciders: BTreeMap<String, Decider>,
-    decided: BTreeMap<i64, (String, String, ReplySource)>,
+    decided: BTreeMap<i64, (String, Option<String>, ReplySource)>,
     fetch_errors: Vec<String>,
     blocked: BTreeSet<String>,
     crashed_sessions: BTreeSet<String>,
@@ -476,7 +477,7 @@ impl Cdp {
             else { let _ = self.raw_call("Target.detachFromTarget", json!({"sessionId":session}), None, left.min(DOCUMENT_CHECK)); }
         }
         if self.receive_budget.is_some() {
-            while !self.detaching.is_empty() && matches!(self.pump(deadline), Ok(true)) {}
+            while !self.detaching.is_empty() && matches!(self.pump_message(deadline), Ok(true)) {}
         }
     }
 
@@ -782,13 +783,10 @@ impl Cdp {
         match decider {
             Some(decider) => {
                 self.deciders.insert(session_id.to_string(), decider);
-                let queued: Vec<_> = self.paused.drain(..).collect();
-                for paused in queued {
-                    if paused.session_id == session_id {
-                        self.decide_inline(paused);
-                    } else {
-                        self.paused.push_back(paused);
-                    }
+                while self.deciders.contains_key(session_id) {
+                    let Some(index) = self.paused.iter().position(|p| p.session_id == session_id) else { break };
+                    let paused = self.paused.remove(index).unwrap();
+                    self.decide_inline(paused);
                 }
             }
             None => {
@@ -1431,7 +1429,7 @@ impl Cdp {
             if let Some(session) = params.get("sessionId").and_then(Value::as_str) {
                 let settle = Instant::now() + OPTIONAL_STEP;
                 while self.detaching.values().any(|have| have == session) {
-                    if Instant::now() >= settle || !self.pump(settle)? {
+                    if Instant::now() >= settle || !self.pump_message(settle)? {
                         break;
                     }
                 }
@@ -2050,7 +2048,7 @@ impl Cdp {
                     let deadline = Instant::now() + Duration::from_secs(2);
                     let mut known = None;
                     while known.is_none() && Instant::now() < deadline {
-                        if !self.pump(deadline)? {
+                        if !self.pump_message(deadline)? {
                             break;
                         }
                         known = id.as_deref().and_then(|id| self.request_state(id));
@@ -3643,7 +3641,7 @@ impl Cdp {
                 return Ok(());
             }
             let left = deadline.saturating_duration_since(Instant::now());
-            self.pump(Instant::now() + left.min(Duration::from_millis(100)))?;
+            self.pump_message(Instant::now() + left.min(Duration::from_millis(100)))?;
         }
     }
 
@@ -5595,12 +5593,23 @@ impl Cdp {
     }
 
     fn settle_handoff(&mut self, key: (String, String), receipt: u64) {
-        if self.handed.get(&key).is_some_and(|(_, current)| *current == receipt) { self.settle(&key.0, &key.1); }
+        if self.handed.get(&key).is_some_and(|(_, current)| *current == receipt) {
+            self.paused.retain(|p| p.published != Some(receipt));
+            self.settle(&key.0, &key.1);
+        }
     }
 
-    fn hand_stage(&mut self, session: &str, id: &str, stage: DeliveredPause) {
+    fn hand_stage(&mut self, session: &str, id: &str, stage: DeliveredPause) -> u64 {
         self.handoff += 1;
         self.handed.insert((session.into(), id.into()), (stage, self.handoff));
+        self.handoff
+    }
+
+    fn hand_pause(&mut self, paused: &QueuedPause) -> u64 {
+        paused.published.unwrap_or_else(|| {
+            let stage = if paused.is_response() { DeliveredPause::Response } else { DeliveredPause::Request };
+            self.hand_stage(&paused.session_id, &paused.request_id, stage)
+        })
     }
 
     #[cfg(test)]
@@ -6200,14 +6209,6 @@ impl Cdp {
             .pointer("/params/requestId")
             .and_then(|v| v.as_str())
             .map(str::to_string);
-        let session = value.get("sessionId").and_then(|v| v.as_str());
-        if let (true, Some(session), Some(id)) = (method == "Fetch.authRequired", session, &id) {
-            let session = session.to_string();
-            if value.pointer("/params/resourceType").and_then(Value::as_str) == Some("Document") {
-                self.paused_documents.insert((session.clone(), id.clone()));
-            }
-            self.hand_stage(&session, id, DeliveredPause::Auth);
-        }
         let extra = method.ends_with("ExtraInfo");
         if extra && id.is_some() {
             if let Some(cookies) = value.pointer("/params/associatedCookies").and_then(Value::as_array) {
@@ -6239,6 +6240,12 @@ impl Cdp {
         }
         if !terminal { self.visible_network(&value); }
         if let Some(published) = subscription { *published = true; }
+        if value["method"] == "Fetch.authRequired" {
+            if let (Some(session), Some(id)) = (value["sessionId"].as_str(), &id) {
+                if value["params"]["resourceType"] == "Document" { self.paused_documents.insert((session.into(), id.clone())); }
+                self.hand_stage(session, id, DeliveredPause::Auth);
+            }
+        }
         self.events.push(value);
         if let Some(id) = id {
             if self.requests.get(&id) == Some(&false) {
@@ -6542,7 +6549,32 @@ impl Cdp {
         }
     }
 
+    fn publish_pauses(&mut self) -> bool {
+        let mut published = false;
+        let Some(from) = self.paused.iter().position(|p| p.published.is_none()) else { return false };
+        for mut paused in self.paused.split_off(from) {
+            if paused.published.is_some() { self.paused.push_back(paused); continue }
+            if !self.pause_current(&paused) {
+                self.continue_plain(&paused.session_id, &paused.request_id);
+                continue;
+            }
+            self.events.push(paused.event());
+            paused.published = Some(self.hand_pause(&paused));
+            self.paused.push_back(paused);
+            published = true;
+        }
+        published
+    }
+
     pub fn pump(&mut self, deadline: Instant) -> Result<bool, String> {
+        self.check_recording()?;
+        if self.publish_pauses() { return Ok(true) }
+        let received = self.pump_message(deadline)?;
+        self.publish_pauses();
+        Ok(received)
+    }
+
+    fn pump_message(&mut self, deadline: Instant) -> Result<bool, String> {
         self.eval_attach_early_sweep();
         let result = match self.recv(deadline)? {
             Some(text) => {
@@ -6571,16 +6603,15 @@ impl Cdp {
                 let placed = self.pause_current(&self.paused[index]);
                 if let Some(paused) = self.paused.remove(index) {
                     if placed {
-                        let stage = if paused.is_response() { DeliveredPause::Response } else { DeliveredPause::Request };
-                        self.hand_stage(&paused.session_id, &paused.request_id, stage);
+                        self.hand_pause(&paused);
                         return Ok(Some(paused.value));
                     }
-                    self.continue_plain(&paused.session_id, &paused.request_id);
+                    if paused.published.is_none() { self.continue_plain(&paused.session_id, &paused.request_id); }
                 }
                 continue;
             }
             if session_id.is_some_and(|session| self.content_blocked(session)) { return Err(self.refusal()) }
-            if Instant::now() >= deadline || !self.pump(deadline)? {
+            if Instant::now() >= deadline || !self.pump_message(deadline)? {
                 return Ok(None);
             }
         }
@@ -6743,7 +6774,7 @@ impl Cdp {
                     let (text, _) = shield::redact_text(&self.guard, text);
                     let message = if matches!(document, ReplySource::Document(_) | ReplySource::Unobserved(_)) && document == self.reply_document(Some(&session)) { format!("Fetch: {text}\n") } else { "Fetch: CDP error\n".into() };
                     self.fetch_errors.push(message);
-                    self.continue_plain(&session, &request);
+                    if let Some(request) = request { self.continue_plain(&session, &request); }
                 }
             }
             return;
@@ -6923,7 +6954,7 @@ impl Cdp {
     }
 
     fn stamp_pause(&self, value: Paused) -> QueuedPause {
-        QueuedPause { document:self.pause_document(&value), value }
+        QueuedPause { document:self.pause_document(&value), value, published:None }
     }
 
     fn sealed_pause(&self, paused: &Paused) -> bool {
@@ -6931,7 +6962,8 @@ impl Cdp {
     }
 
     fn pause_current(&self, paused: &QueuedPause) -> bool {
-        !self.sealed_pause(paused) && !self.content_blocked(&paused.session_id) && !self.sealed_event_session(&paused.session_id) && paused.document == self.pause_document(paused)
+        paused.published.is_none_or(|receipt| self.handed.get(&(paused.session_id.clone(), paused.request_id.clone())).is_some_and(|(_, current)| *current == receipt))
+            && !self.sealed_pause(paused) && !self.content_blocked(&paused.session_id) && !self.sealed_event_session(&paused.session_id) && paused.document == self.pause_document(paused)
     }
 
     fn decide_inline(&mut self, paused: QueuedPause) {
@@ -6939,13 +6971,18 @@ impl Cdp {
             self.answer_protected(&paused);
             return;
         }
-        if !self.pause_current(&paused) { self.continue_plain(&paused.session_id, &paused.request_id); return }
+        if !self.pause_current(&paused) {
+            if paused.published.is_none() { self.continue_plain(&paused.session_id, &paused.request_id); }
+            return;
+        }
         if self.defer_issued(&paused) { return }
-        let Some(decider) = self.deciders.get_mut(&paused.session_id) else {
+        if !self.deciders.contains_key(&paused.session_id) {
             self.paused.push_back(paused);
             return;
-        };
-        let decision = decider(&paused);
+        }
+        let key = (paused.session_id.clone(), paused.request_id.clone());
+        let receipt = self.hand_pause(&paused);
+        let decision = self.deciders.get_mut(&paused.session_id).unwrap()(&paused);
         let (method, params, issued) = match fetch::command(&self.guard, &paused, &decision)
             .and_then(|(method, params)| self.client_issued(method, &params, Some(&paused.session_id)).map(|issued| (method, params, issued))) {
             Ok(command) => command,
@@ -6959,14 +6996,16 @@ impl Cdp {
         if issued {
             if let Err(message) = self.issue(method, &params, &paused.session_id) {
                 self.fetch_errors.push(message);
-                self.continue_plain(&paused.session_id, &paused.request_id);
+                if self.handed.get(&key).is_some_and(|(_, current)| *current == receipt) {
+                    self.continue_plain(&paused.session_id, &paused.request_id);
+                }
                 return;
             }
         }
         self.settle(&paused.session_id, &paused.request_id);
         if let Ok(id) = self.send(method, params, Some(&paused.session_id)) {
             self.decided
-                .insert(id, (paused.session_id.clone(), paused.request_id.clone(), self.reply_document(Some(&paused.session_id))));
+                .insert(id, (paused.session_id.clone(), Some(paused.request_id.clone()), self.reply_document(Some(&paused.session_id))));
         }
     }
 
@@ -7003,7 +7042,7 @@ impl Cdp {
             if Instant::now() >= deadline {
                 return Ok(());
             }
-            if !self.pump(deadline)? {
+            if !self.pump_message(deadline)? {
                 return Ok(());
             }
         }
@@ -7021,7 +7060,7 @@ impl Cdp {
             if Instant::now() >= deadline {
                 return Ok(());
             }
-            if !self.pump(deadline)? {
+            if !self.pump_message(deadline)? {
                 return Ok(());
             }
         }

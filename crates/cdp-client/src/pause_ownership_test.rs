@@ -108,6 +108,104 @@ fn check_pause_settlements(state: &str) {
 }
 
 #[test]
+fn pause_handoff_events_and_wait_event_offer_one_receipt_per_stage() {
+    for stage in ["request", "response", "auth"] {
+        for typed in [false, true] {
+            let (mut cdp, wire) = pause_page();
+            let from = cdp.events().len();
+            let event = pause_notice(stage, PAUSE_URL, "F");
+            let method = event["method"].clone();
+            cdp.absorb(event);
+            if stage != "auth" {
+                assert!(cdp.take_notices().is_empty());
+                assert_eq!(cdp.events().len(), from);
+                pause_refused(&mut cdp, &wire, "Fetch.failRequest", json!({"requestId":"R","errorReason":"Failed"}), "S");
+            }
+            let notice = cdp.wait_event(from, Duration::from_millis(100), |e| e["method"] == method).unwrap().expect(stage);
+            assert_eq!(notice["params"]["requestId"], "R");
+            let (answer, params) = match stage {
+                "auth" => ("Fetch.continueWithAuth", json!({"requestId":"R","authChallengeResponse":{"response":"Default"}})),
+                "response" => ("Fetch.continueResponse", json!({"requestId":"R"})),
+                _ => ("Fetch.continueRequest", json!({"requestId":"R"})),
+            };
+            cdp.notify(answer, params.clone(), Some("S")).unwrap();
+            if typed && stage != "auth" {
+                assert_eq!(cdp.next_paused(None, Duration::ZERO).unwrap().unwrap().request_id, "R");
+            }
+            while cdp.pump(Instant::now()).unwrap() {}
+            assert_eq!(cdp.events()[from..].iter().filter(|e| e["method"] == method).count(), 1);
+            assert!(cdp.next_paused(None, Duration::ZERO).unwrap().is_none());
+            pause_refused(&mut cdp, &wire, answer, params, "S");
+        }
+    }
+}
+
+#[test]
+fn pause_handoff_a_published_event_keeps_its_owner_when_the_typed_view_expires() {
+    let (mut cdp, wire) = pause_page();
+    cdp.absorb(pause_notice("request", PAUSE_URL, "F"));
+    assert!(cdp.pump(Instant::now()).unwrap());
+    assert!(cdp.events().iter().any(|e| e["method"] == "Fetch.requestPaused"));
+    move_pause_frame(&mut cdp, "sealed");
+    wire.borrow_mut().clear();
+    assert!(cdp.next_paused(None, Duration::ZERO).unwrap().is_none());
+    let params = json!({"requestId":"R","method":"PUT"});
+    assert_eq!(cdp.call("Fetch.continueRequest", params.clone(), Some("S")), Ok(json!({})));
+    assert_eq!(wire.borrow().iter().filter(|c| c["method"] == "Fetch.continueRequest").map(|c| &c["params"]).collect::<Vec<_>>(), [&params]);
+}
+
+#[test]
+fn pause_handoff_interception_and_auth_consumers_share_the_public_event_receipt() {
+    use crate::fetch::{Decision, Interception, Pattern};
+    let (mut cdp, _) = pause_page();
+    let mut client = Interception::on_session(&mut cdp, "T", "S", &[Pattern::request("*")]).unwrap();
+    client.absorb(pause_notice("auth", PAUSE_URL, "F"));
+    assert_eq!(client.events().last().unwrap()["method"], "Fetch.authRequired");
+    client.notify("Fetch.continueWithAuth", json!({"requestId":"R","authChallengeResponse":{"response":"Default"}}), Some("S")).unwrap();
+    client.absorb(pause_notice("response", PAUSE_URL, "F"));
+    while client.pump(Instant::now()).unwrap() {}
+    assert_eq!(client.events().last().unwrap()["method"], "Fetch.requestPaused");
+    let paused = client.next(Duration::ZERO).unwrap().unwrap();
+    assert!(paused.is_response());
+    client.decide(&paused, &Decision::default()).unwrap();
+    assert!(client.decide(&paused, &Decision::default()).is_err());
+}
+
+#[test]
+fn pause_handoff_inline_and_drained_deciders_own_only_the_stage_they_receive() {
+    for queued in [false, true] {
+        let (mut cdp, _) = pause_page();
+        let mut pause = Some(pause_notice("request", PAUSE_URL, "F"));
+        if queued { cdp.absorb(pause.take().unwrap()); }
+        let before = cdp.handoff;
+        cdp.ws = Box::new(Pending { inbox:VecDeque::new(), answer: |c| {
+            if c["method"] == "Fetch.enable" {
+                vec![pause_notice("auth", PAUSE_URL, "F"), json!({"id":c["id"],"result":{}})]
+            } else { vec![json!({"id":c["id"],"result":{}})] }
+        }});
+        cdp.set_decider("S", Some(Box::new(|_| crate::fetch::Decision::Continue(crate::fetch::Overrides { url:Some(PAUSE_URL.into()), ..Default::default() }))));
+        if let Some(pause) = pause { cdp.absorb(pause); }
+        assert_eq!(cdp.handoff - before, 2);
+        assert!(cdp.events().iter().any(|e| e["method"] == "Fetch.authRequired"));
+        assert_eq!(cdp.call("Fetch.continueWithAuth", json!({"requestId":"R","authChallengeResponse":{"response":"Default"}}), Some("S")), Ok(json!({})));
+    }
+}
+
+#[test]
+fn pause_handoff_a_late_decider_error_reports_a_notice_without_answering_the_next_stage() {
+    let (mut cdp, wire) = pause_page();
+    cdp.set_decider("S", Some(Box::new(|_| crate::fetch::Decision::default())));
+    cdp.absorb(pause_notice("request", PAUSE_URL, "F"));
+    let previous = cdp.next_id;
+    cdp.absorb(pause_notice("auth", PAUSE_URL, "F"));
+    wire.borrow_mut().clear();
+    cdp.absorb(json!({"id":previous,"error":{"message":"old decision"}}));
+    assert_eq!(cdp.take_fetch_errors().len(), 1);
+    assert!(wire.borrow().is_empty());
+    assert_eq!(cdp.call("Fetch.continueWithAuth", json!({"requestId":"R","authChallengeResponse":{"response":"Default"}}), Some("S")), Ok(json!({})));
+}
+
+#[test]
 fn pause_ownership_settles_only_the_delivered_stage() {
     for state in ["ordinary", "pending", "sealed", "failed-read"] { check_pause_settlements(state); }
 }

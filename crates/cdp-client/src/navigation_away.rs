@@ -120,7 +120,7 @@ impl Cdp {
                         return Ok(frame);
                     }
                 }
-                if Instant::now() >= deadline || !self.pump(deadline)? { return Err(self.refusal()) }
+                if Instant::now() >= deadline || !self.pump_message(deadline)? { return Err(self.refusal()) }
             }
         })();
         let detached = self.connected().and_then(|_| self.raw_call("Target.detachFromTarget", json!({"sessionId":session}), None, DOCUMENT_CHECK));

@@ -144,6 +144,17 @@ impl Paused {
         })
     }
 
+    pub(crate) fn event(&self) -> Value {
+        let headers: std::collections::BTreeMap<_, _> = self.headers.iter().map(|(name, value)| (name, value)).collect();
+        let mut event = json!({"method":"Fetch.requestPaused","sessionId":self.session_id,"params":{
+            "requestId":self.request_id,"networkId":self.network_id,"frameId":self.frame_id,"resourceType":self.resource_type,
+            "responseStatusCode":self.status,"responseHeaders":self.response_headers.as_deref().map(header_list),
+            "request":{"url":self.url,"method":self.method,"headers":headers}
+        }});
+        if let Some(reason) = &self.error_reason { event["params"]["responseErrorReason"] = json!(reason); }
+        event
+    }
+
     pub fn is_response(&self) -> bool {
         self.status.is_some() || self.error_reason.is_some()
     }

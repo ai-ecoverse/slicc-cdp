@@ -341,13 +341,6 @@ fn main() {
             None => {}
         }
         busy |= cdp.pump(Instant::now() + wait).unwrap_or(false);
-        while let Ok(Some(paused)) = cdp.next_paused(None, Duration::ZERO) {
-            busy = true;
-            let headers: BTreeMap<String, String> = paused.headers.into_iter().collect();
-            emit(
-                json!({"event":{"method":"Fetch.requestPaused","sessionId":paused.session_id,"params":{"requestId":paused.request_id,"networkId":paused.network_id,"frameId":paused.frame_id,"resourceType":paused.resource_type,"responseStatusCode":paused.status,"responseHeaders":paused.response_headers.as_ref().map(|headers| headers.iter().map(|(name, value)| json!({"name":name,"value":value})).collect::<Vec<_>>()),"request":{"url":paused.url,"method":paused.method,"headers":headers}}}}),
-            );
-        }
         for event in &cdp.events()[seen..] {
             emit(json!({"event":event}));
         }
