@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -20,7 +20,7 @@ test('native upload gives Chrome absolute CLI-cwd paths instead of ungrantable r
     }),
   });
   const runner = nativeRunner(exe('playwright-cli'), exe('curlwright'), backend.url);
-  const cwd = await mkdtemp(path.join(tmpdir(), 'slicc-upload-path-'));
+  const cwd = await realpath(await mkdtemp(path.join(tmpdir(), 'slicc-upload-path-')));
   try {
     await runner.write(cwd, 'attachment.txt', 'fixture bytes');
     await runner.write(cwd, 'nested/other.txt', 'other bytes');

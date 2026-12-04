@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -37,13 +38,27 @@ function run(file, args, env) {
   });
 }
 
-async function harnessEnv() {
+const launchers = ['slicc', 'slicc.exe', 'slicc.cmd', 'slicc.bat', 'slicc.com', 'slicc.ps1'];
+
+function withoutSlicc(search) {
+  return search
+    .split(path.delimiter)
+    .filter((dir) => path.isAbsolute(dir))
+    .filter((dir) => !launchers.some((name) => existsSync(path.join(dir, name))))
+    .join(path.delimiter);
+}
+
+async function harnessEnv(base = process.env) {
   const home = await realpath(await mkdtemp(path.join(tmpdir(), 'slicc-cdp-harness-')));
-  const env = { ...process.env };
+  const env = { ...base };
   delete env.SLICC_CDP_URL;
   delete env.PLAYWRIGHT_CLI_SESSION;
+  const keys = Object.keys(env).filter((key) => key.toUpperCase() === 'PATH');
+  const search = keys.map((key) => env[key] ?? '').join(path.delimiter);
+  for (const key of keys) delete env[key];
   return {
     ...env,
+    PATH: withoutSlicc(search),
     HOME: home,
     USERPROFILE: home,
     APPDATA: path.join(home, 'AppData', 'Roaming'),
@@ -115,7 +130,15 @@ test('every test process starts with the harness range and the debug-port guard'
 test('the CLIs find a browser on the harness range by default', async () => {
   assert.equal(process.env.SLICC_CDP_PORTS, '9300-9309');
   const browser = await fakeBrowser();
-  const env = await harnessEnv();
+  const decoy = await realpath(await mkdtemp(path.join(tmpdir(), 'slicc-cdp-decoy-')));
+  const calls = path.join(decoy, 'calls');
+  await writeFile(path.join(decoy, 'slicc'), `#!/bin/sh\nprintf . >> '${calls}'\nexit 1\n`, {
+    mode: 0o755,
+  });
+  const env = await harnessEnv({
+    ...process.env,
+    PATH: `${decoy}${path.delimiter}${process.env.PATH ?? ''}`,
+  });
   try {
     const listed = await run(playwright, ['list', '--json'], env);
     assert.equal(listed.code, 0, listed.stderr);
@@ -129,9 +152,11 @@ test('the CLIs find a browser on the harness range by default', async () => {
     const fetched = await run(curlwright, ['-s', 'http://personal.test/api'], env);
     assert.notEqual(fetched.code, 0);
     assert.ok(browser.seen.includes('upgrade /devtools/browser/harness'), browser.seen.join('\n'));
+    assert.equal(existsSync(calls), false, 'a slicc on PATH ran under the harness');
   } finally {
     await browser.close();
     await rm(env.HOME, { recursive: true, force: true });
+    await rm(decoy, { recursive: true, force: true });
   }
 });
 
