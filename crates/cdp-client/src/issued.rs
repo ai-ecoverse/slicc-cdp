@@ -1,24 +1,37 @@
-use super::{Cdp, QueuedPause};
+use super::{Cdp, FetchReceipt, PendingAnswer, QueuedPause};
 use crate::fetch::Paused;
 use crate::net::base64_decode;
 use crate::protected::Protected;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ARM: Duration = Duration::from_secs(10);
 const FETCH_LIKE: [&str; 3] = ["XHR", "Fetch", "EventSource"];
 const NAMED: [&str; 12] = ["Document", "Stylesheet", "Image", "Media", "Font", "Script", "XHR", "Fetch", "EventSource", "Prefetch", "Ping", "CSPViolationReport"];
 
+pub(super) enum FetchConfig {
+    Arm,
+    Enable { filter: Value, keep_armed: bool },
+    Disable { cutoff: u64, keep_armed: bool },
+}
+
+impl FetchConfig {
+    fn catch_all(&self) -> bool {
+        matches!(self, Self::Arm | Self::Enable { keep_armed: true, .. } | Self::Disable { keep_armed: true, .. })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Issued {
+    pending: BTreeMap<i64, (String, FetchConfig)>,
     client: BTreeMap<String, Value>,
     armed: BTreeSet<String>,
+    confirmed: BTreeMap<String, i64>,
     chains: BTreeSet<(String, String)>,
     urls: BTreeMap<(String, String), String>,
     auth: BTreeSet<(String, String)>,
     responses: BTreeMap<(String, String), (u64, Vec<String>)>,
-    arming: BTreeSet<String>,
     deferred: BTreeMap<String, Vec<QueuedPause>>,
 }
 
@@ -33,7 +46,8 @@ impl Issued {
     pub(super) fn forget(&mut self, session: &str) {
         self.client.remove(session);
         self.armed.remove(session);
-        self.arming.remove(session);
+        self.confirmed.remove(session);
+        self.pending.retain(|_, (owner, _)| owner != session);
         self.deferred.remove(session);
         self.chains.retain(|(owner, _)| owner != session);
         self.urls.retain(|(owner, _), _| owner != session);
@@ -192,8 +206,7 @@ impl Cdp {
         }
     }
 
-    fn armed_params(&self, session: &str) -> Value {
-        let client = self.issued.client.get(session);
+    fn armed_params(client: Option<&Value>) -> Value {
         let mut patterns = match client.and_then(|params| params.get("patterns")) {
             Some(Value::Array(list)) => list.clone(),
             None | Some(Value::Null) if client.is_some() => vec![json!({ "urlPattern": "*", "requestStage": "Request" })],
@@ -206,22 +219,36 @@ impl Cdp {
 
     fn arm_fetch(&mut self, session: &str) -> Result<(), String> {
         if self.issued.armed.contains(session) { return Ok(()) }
-        let params = self.armed_params(session);
-        self.issued.arming.insert(session.to_string());
-        let result = self.raw_call("Fetch.enable", params, Some(session), ARM).map_err(|_| self.refusal());
-        self.issued.arming.remove(session);
-        if result.is_ok() { self.issued.armed.insert(session.to_string()); }
-        let deferred = self.issued.deferred.remove(session).unwrap_or_default();
-        for paused in deferred {
+        if self.guarding_fetch(session) || self.issued.deferred.contains_key(session) { return Err(self.refusal()) }
+        self.issued.deferred.insert(session.into(), Vec::new());
+        let deadline = Instant::now() + ARM;
+        let result = (|| {
+            while self.pending_fetch(session).next().is_some() {
+                if Instant::now() >= deadline || !self.pump_message(deadline)? { return Err(self.refusal()) }
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || !self.issued.deferred.contains_key(session) || self.blocked.contains(session) { return Err(self.refusal()) }
+            let params = Self::armed_params(self.issued.client.get(session));
+            let receipt = FetchReceipt::Config(session.into(), FetchConfig::Arm);
+            self.fetch_exchange("Fetch.enable", params, Some(session), left, receipt, &mut None)?;
+            self.issued.armed.contains(session).then_some(()).ok_or_else(|| self.refusal())
+        })().map_err(|_| self.refusal());
+        for paused in self.issued.deferred.remove(session).unwrap_or_default() {
+            if let Some(receipt) = paused.published {
+                let key = (session.to_string(), paused.request_id.clone());
+                if !self.handed.get(&key).is_some_and(|(_, current)| *current == receipt) { continue }
+                if self.pending_answer(&key).is_some() { self.paused.push_back(paused); continue }
+            }
             if result.is_ok() { self.decide_inline(paused); }
-            else { self.continue_plain(&paused.session_id, &paused.request_id); }
+            else if self.blocked.contains(session) { self.answer_protected(&paused); }
+            else { self.continue_plain(session, &paused.request_id); }
         }
-        result.map(|_| ())
+        result
     }
 
     pub(super) fn defer_issued(&mut self, paused: &QueuedPause) -> bool {
-        if !self.issued.arming.contains(&paused.session_id) { return false }
-        self.issued.deferred.entry(paused.session_id.clone()).or_default().push(paused.clone());
+        let Some(deferred) = self.issued.deferred.get_mut(&paused.session_id) else { return false };
+        deferred.push(paused.clone());
         true
     }
 
@@ -236,16 +263,25 @@ impl Cdp {
         if !self.issued.armed.contains(session) {
             let handoff = self.answer_handoff(method, params, Some(session));
             self.arm_fetch(session)?;
-            if self.blocked.contains(session) || self.requests.get(&id) == Some(&true) || self.answer_handoff(method, params, Some(session)) != handoff { return Err(super::UNSEEN.into()); }
+            if self.blocked.contains(session) || self.requests.get(&id) == Some(&true) || self.answer_pending(session, &id) || self.answer_handoff(method, params, Some(session)) != handoff { return Err(super::UNSEEN.into()); }
             self.client_issued(method, params, Some(session))?;
         }
         self.track_issued(session, &id);
         Ok(())
     }
 
-    fn client_matches(&self, session: &str, url: &str, kind: &str) -> bool {
-        match self.issued.client.get(session).and_then(|params| params.get("patterns")) {
-            _ if !self.issued.client.contains_key(session) => false,
+    fn pending_fetch<'a>(&'a self, session: &'a str) -> impl Iterator<Item = &'a FetchConfig> {
+        let confirmed = self.issued.confirmed.get(session).copied().unwrap_or(0);
+        self.issued.pending.range((confirmed + 1)..).filter_map(move |(_, (s, config))| (s == session).then_some(config))
+    }
+
+    fn guarding_fetch(&self, session: &str) -> bool {
+        self.issued.armed.contains(session) || self.pending_fetch(session).any(FetchConfig::catch_all)
+    }
+
+    fn config_matches(config: &Value, url: &str, kind: &str, auth: bool) -> bool {
+        if auth && config["handleAuthRequests"].as_bool() != Some(true) { return false }
+        match config.get("patterns") {
             None | Some(Value::Null) => true,
             Some(Value::Array(list)) => list.iter().any(|pattern| {
                 pattern.get("requestStage").and_then(Value::as_str).unwrap_or("Request") == "Request"
@@ -254,6 +290,15 @@ impl Cdp {
             }),
             Some(_) => false,
         }
+    }
+
+    fn client_matches(&self, session: &str, url: &str, kind: &str, auth: bool) -> bool {
+        self.issued.client.get(session).is_some_and(|c| Self::config_matches(c, url, kind, auth))
+            && self.pending_fetch(session).all(|pending| match pending {
+                FetchConfig::Disable { .. } => false,
+                FetchConfig::Enable { filter, .. } => Self::config_matches(filter, url, kind, auth),
+                FetchConfig::Arm => true,
+            })
     }
 
     pub(super) fn replace_pause_stage(&mut self, session: &str, id: &str) {
@@ -271,7 +316,7 @@ impl Cdp {
 
     pub(super) fn guard_only(&self, paused: &Paused) -> bool {
         let session = &paused.session_id;
-        (self.issued.armed.contains(session) || self.issued.arming.contains(session)) && !paused.is_response() && !self.client_matches(session, &paused.url, &paused.resource_type)
+        !paused.is_response() && self.guarding_fetch(session) && !self.client_matches(session, &paused.url, &paused.resource_type, false)
     }
 
     pub(super) fn guard_auth(&mut self, value: &Value) -> bool {
@@ -282,9 +327,7 @@ impl Cdp {
             self.issued.urls.insert((session.clone(), id.clone()), url.to_string());
         }
         self.issued.auth.insert((session.clone(), id.clone()));
-        let wanted = self.issued.client.get(&session).and_then(|params| params.get("handleAuthRequests")).and_then(Value::as_bool) == Some(true)
-            && self.client_matches(&session, params.pointer("/request/url").and_then(Value::as_str).unwrap_or(""), params.get("resourceType").and_then(Value::as_str).unwrap_or(""));
-        if !self.issued.armed.contains(&session) || wanted { return false }
+        if !self.guarding_fetch(&session) || self.client_matches(&session, params.pointer("/request/url").and_then(Value::as_str).unwrap_or(""), params.get("resourceType").and_then(Value::as_str).unwrap_or(""), true) { return false }
         let _ = self.send("Fetch.continueWithAuth", json!({ "requestId": id, "authChallengeResponse": { "response": "Default" } }), Some(&session));
         true
     }
@@ -319,50 +362,89 @@ impl Cdp {
         true
     }
 
-    pub(super) fn fetch_command(&mut self, method: &str, params: Value, session: Option<&str>) -> (String, Value) {
-        let Some(session) = session else { return (method.to_string(), params) };
-        let armed = self.issued.armed.contains(session);
-        match method {
+    pub(super) fn fetch_command<'a>(&self, method: &'a str, params: Value, session: Option<&str>) -> Result<(&'a str, Value, Option<FetchReceipt>), String> {
+        let Some(session) = session else { return Ok((method, params, None)) };
+        let receipt = match method {
             "Fetch.enable" => {
-                self.issued.client.insert(session.to_string(), params.clone());
-                if armed { return (method.to_string(), self.armed_params(session)) }
+                let keep_armed = self.guarding_fetch(session);
+                let sent = if keep_armed { Self::armed_params(Some(&params)) } else { params.clone() };
+                let config = FetchConfig::Enable { filter: params, keep_armed };
+                return Ok((method, sent, Some(FetchReceipt::Config(session.into(), config))))
             }
-            "Fetch.disable" => {
-                self.issued.client.remove(session);
-                if armed && !self.blocked.contains(session) {
-                    self.release_pauses(session, true);
-                    return ("Fetch.enable".to_string(), self.armed_params(session));
-                }
-                self.issued.armed.remove(session);
+            "Fetch.disable" if self.guarding_fetch(session) && !self.blocked.contains(session) => {
+                let config = FetchConfig::Disable { cutoff: self.handoff, keep_armed: true };
+                return Ok(("Fetch.enable", Self::armed_params(None), Some(FetchReceipt::Config(session.into(), config))))
             }
-            _ => {}
-        }
-        (method.to_string(), params)
+            _ if crate::shield::answers_interception(method) => {
+                let (key, receipt) = self.answer_handoff(method, &params, Some(session)).ok_or(super::UNSEEN)?;
+                if self.pending_answer(&key).is_some() { return Err(super::UNSEEN.into()) }
+                Some(FetchReceipt::Answer(PendingAnswer { key, receipt, release_on_error: false }))
+            }
+            _ => None,
+        };
+        Ok((method, params, receipt))
     }
 
-    pub(super) fn release_pauses(&mut self, session: &str, keep_armed: bool) {
-        let mut held: BTreeSet<String> = self.handed.keys().filter(|(peer, _)| peer == session).map(|(_, id)| id.clone()).collect();
+    pub(super) fn track_fetch(&mut self, id: i64, receipt: FetchReceipt) {
+        match receipt {
+            FetchReceipt::Answer(answer) => { self.answering.insert(id, answer); }
+            FetchReceipt::Config(session, config) => { self.issued.pending.insert(id, (session, config)); }
+        }
+    }
+
+    pub(super) fn take_fetch_receipt(&mut self, id: i64, value: &Value) -> Option<FetchReceipt> {
+        let owner = self.answering.get(&id).map(|p| &p.key.0).or_else(|| self.issued.pending.get(&id).map(|(s, _)| s))?;
+        if value.get("sessionId").is_some_and(|s| s.as_str() != Some(owner)) || value.get("error").is_none() && value.get("result").is_none() { return None }
+        self.answering.remove(&id).map(FetchReceipt::Answer).or_else(|| self.issued.pending.remove(&id).map(|(s, c)| FetchReceipt::Config(s, c)))
+    }
+
+    pub(super) fn confirm_fetch_config(&mut self, id: i64, session: String, config: FetchConfig) {
+        let last = self.issued.confirmed.entry(session.clone()).or_default();
+        let current = id > *last;
+        if current {
+            *last = id;
+            if config.catch_all() { self.issued.armed.insert(session.clone()); }
+            else { self.issued.armed.remove(&session); }
+        }
+        match config {
+            FetchConfig::Enable { filter, .. } if current => { self.issued.client.insert(session, filter); }
+            FetchConfig::Disable { cutoff, keep_armed } => {
+                if current { self.issued.client.remove(&session); }
+                self.release_pauses(&session, id, cutoff, keep_armed);
+            }
+            _ => (),
+        }
+    }
+
+    fn release_pauses(&mut self, session: &str, command: i64, cutoff: u64, keep_armed: bool) {
+        let mut held: BTreeSet<String> = self.handed.iter().filter(|((peer, _), (_, receipt))| peer == session && *receipt <= cutoff).map(|((_, id), _)| id.clone()).collect();
         self.paused.retain(|paused| {
-            if paused.session_id != session { return true }
+            if paused.session_id != session || paused.received_after >= command || paused.published.is_some_and(|r| r > cutoff) { return true }
             held.insert(paused.request_id.clone());
             false
         });
         for id in held {
             if !keep_armed { self.settle(session, &id); }
-            else if self.issued.auth.contains(&(session.to_string(), id.clone())) {
-                self.settle(session, &id);
-                let _ = self.send("Fetch.continueWithAuth", json!({ "requestId": id, "authChallengeResponse": { "response": "Default" } }), Some(session));
-            } else {
-                self.continue_plain(session, &id);
-            }
+            else if let Some(pending) = self.pending_answer(&(session.into(), id.clone())) {
+                self.answering.get_mut(&pending).unwrap().release_on_error = true;
+            } else { self.release_pause(session, &id); }
         }
+    }
+
+    pub(super) fn release_pause(&mut self, session: &str, id: &str) {
+        if self.issued.auth.contains(&(session.into(), id.into())) {
+            self.settle(session, id);
+            let _ = self.send("Fetch.continueWithAuth", json!({ "requestId": id, "authChallengeResponse": { "response": "Default" } }), Some(session));
+        } else if self.blocked.contains(session) && self.paused_documents.contains(&(session.into(), id.into())) {
+            self.settle(session, id);
+            let _ = self.send("Fetch.failRequest", json!({ "requestId": id, "errorReason": "BlockedByClient" }), Some(session));
+        } else { self.continue_plain(session, id); }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     include!("client_issued_test.rs");
 
