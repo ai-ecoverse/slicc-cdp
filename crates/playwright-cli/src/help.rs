@@ -846,6 +846,7 @@ fn implemented_page(name: &str) -> Option<String> {
                 "Watch navigations and report agent-facing web standards",
                 "",
                 "Attaches to the running CDP session, watches every page target, and emits one event per finding. Runs until interrupted unless --once is given.",
+                "For a document response, page is the responding URL, including after redirects. Link discovery is top-frame only. A subresource 401 or 402 uses its request's documentURL or the document with the same frame and loader; without either, page is empty.",
                 "",
                 "Sinks:",
                 "  stdout (default): NDJSON, one event per line.",

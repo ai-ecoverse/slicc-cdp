@@ -165,6 +165,18 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     assert.ok(!classified.has(event), event);
   }
   const scripted = {
+    '../../playwright-cli/src/discover_header_pages_test.rs': {
+      sent: [],
+      events: [
+        'Page.frameDetached',
+        'Page.frameNavigated',
+        'Network.requestWillBeSent',
+        'Network.responseReceived',
+        'Network.loadingFinished',
+        'Network.loadingFailed',
+        'Target.targetInfoChanged',
+      ],
+    },
     'zone_rows_test.rs': {
       sent: [
         'DOMStorage.getDOMStorageItems',
