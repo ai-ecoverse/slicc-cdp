@@ -1322,7 +1322,7 @@ fn an_attached_session_hides_frame_name_and_history_title_for_a_protected_failed
     cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":guard,"params":{"frame":own_error_frame_named("LP", STALE_PROTECTED),"type":"Navigation"}}));
     let tree = cdp.call("Page.getFrameTree", json!({}), Some(&live)).unwrap();
     assert_no_failed_host("getFrameTree", &tree, host, STALE_MARKER);
-    assert_ne!(tree.pointer("/frameTree/frame/name").and_then(Value::as_str).unwrap_or(host), host, "getFrameTree frame.name must not be the failed host");
+    assert!(tree.pointer("/frameTree/frame/name").is_none());
     match cdp.call("Page.getResourceTree", json!({}), Some(&live)) {
         Ok(resources) => assert_no_failed_host("getResourceTree", &resources, host, STALE_MARKER),
         Err(error) => assert!(error.contains("seven") || error.contains("refused"), "getResourceTree must refuse or scrub: {error}"),
@@ -1372,7 +1372,7 @@ fn a_stale_ordinary_proof_must_not_release_frame_name_or_history_title_on_a_late
     cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":live,"params":{"frame":own_error_frame_named("L2", STALE_PROTECTED),"type":"Navigation"}}));
     let tree = cdp.call("Page.getFrameTree", json!({}), Some(&live)).unwrap();
     assert_no_failed_host("stale-proof-tree", &tree, host, STALE_MARKER);
-    assert_ne!(tree.pointer("/frameTree/frame/name").and_then(Value::as_str).unwrap_or(host), host);
+    assert!(tree.pointer("/frameTree/frame/name").is_none());
     let history = cdp.call("Page.getNavigationHistory", json!({}), Some(&live)).unwrap();
     for entry in history["entries"].as_array().unwrap() {
         assert_no_failed_host("stale-proof-history", entry, host, STALE_MARKER);
@@ -1457,14 +1457,14 @@ fn an_ordinary_iframe_named_like_a_protected_host_keeps_its_frame_name() {
 }
 
 #[test]
-fn an_ordinary_iframe_name_survives_next_to_a_protected_sibling_iframe() {
+fn a_locked_root_does_not_disclose_the_names_it_gave_either_iframe() {
     let start = own_info("https://example.test/start", "start");
     let tree = json!({
         "frameTree": {
             "frame": {"id":"T","loaderId":"L0","url":"https://example.test/start","securityOrigin":"https://example.test","mimeType":"text/html","name":""},
             "childFrames": [
-                {"frame": {"id":"PLAIN","loaderId":"LP","url":"https://example.test/plain","securityOrigin":"https://example.test","mimeType":"text/html","name":"plain-frame"}},
-                {"frame": {"id":"PROT","loaderId":"LR","url":"https://seven.sliccy.ai/path/STALE_PROOF_MARKER","securityOrigin":"https://seven.sliccy.ai","mimeType":"text/html","name":"seven.sliccy.ai"}}
+                {"frame": {"id":"PLAIN","parentId":"T","loaderId":"LP","url":"https://example.test/plain","securityOrigin":"https://example.test","mimeType":"text/html","name":"plain-frame"}},
+                {"frame": {"id":"PROT","parentId":"T","loaderId":"LR","url":"https://seven.sliccy.ai/path/STALE_PROOF_MARKER","securityOrigin":"https://seven.sliccy.ai","mimeType":"text/html","name":"seven.sliccy.ai"}}
             ]
         }
     });
@@ -1476,8 +1476,9 @@ fn an_ordinary_iframe_name_survives_next_to_a_protected_sibling_iframe() {
     let children = listed.pointer("/frameTree/childFrames").and_then(Value::as_array).expect("children");
     let plain = children.iter().find(|node| node.pointer("/frame/id") == Some(&json!("PLAIN"))).expect("plain");
     let protected = children.iter().find(|node| node.pointer("/frame/id") == Some(&json!("PROT"))).expect("protected");
-    assert_eq!(plain.pointer("/frame/name").and_then(Value::as_str), Some("plain-frame"));
-    assert_eq!(protected.pointer("/frame/name").and_then(Value::as_str), Some(""));
+    assert_eq!(plain["frame"]["url"], "https://example.test/plain");
+    assert!(plain.pointer("/frame/name").is_none());
+    assert!(protected.pointer("/frame/name").is_none());
     assert!(!listed.to_string().contains("STALE_PROOF_MARKER"), "{listed}");
     assert!(!cdp.is_protected_target("T"));
     assert!(!cdp.session_blocked(&live));

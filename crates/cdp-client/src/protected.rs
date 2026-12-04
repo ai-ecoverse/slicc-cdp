@@ -195,6 +195,15 @@ impl Protected {
         self.engine.as_ref().and_then(|e| e.url_class(url).origin).unwrap_or_else(|| "about:blank".into())
     }
 
+    pub(crate) fn engine(&self) -> Option<&Engine> {
+        self.engine.as_deref()
+    }
+
+    pub(crate) fn projected_tree_read(&self, method: &str) -> bool {
+        self.rules.document_lock.as_ref().and_then(|lock| lock.projected_tree_reads.as_ref())
+            .is_some_and(|reads| reads.iter().any(|read| read == method))
+    }
+
     pub(crate) fn sealed_allowed(&self, method: &str) -> bool {
         self.engine.is_some() && self.rules.sealed_allowed.iter().flatten().any(|allowed| method == allowed)
     }

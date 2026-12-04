@@ -257,6 +257,7 @@ test('no mandatory row requires autoAttach or can take its skip', () => {
   const rows = published.vectors.filter((vector) => mandatory(vector.id));
   const ids = rows.map((vector) => vector.id);
   for (const id of protectedBfcacheRows) assert.ok(ids.includes(id), id);
+  assert.ok(ids.includes('C8.sealed-attach.trees'));
   assert.ok(ids.includes('X1.after-exit'));
   assert.ok(ids.some((id) => id.startsWith('C2.redirect-')));
   assert.ok(ids.some((id) => /^C4\.iframe-preattach\..*\.shared$/.test(id)));

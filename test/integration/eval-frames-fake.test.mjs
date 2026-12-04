@@ -15,6 +15,20 @@ const frame = (id, parentId, origin = 'https://example.test', loaderId = `${id}-
   url: `${origin}/${id}`,
 });
 
+async function childGuard(held, frameId, parentFrameId) {
+  const { attachmentId } = await held.event('ready');
+  const event = await held.event('refused', (item) => item.frameId === frameId);
+  assert.deepEqual(event, {
+    event: 'refused',
+    attachmentId,
+    tab: 'TAB',
+    frameId,
+    parentFrameId,
+    origin: null,
+    reason: 'guard',
+  });
+}
+
 for (const world of ['main', 'isolated']) {
   test(`eval frames fake ${world}: local, nested, OOPIF, send, calls and child navigation`, async () => {
     const home = await mkdtemp(path.join(tmpdir(), 'slicc-eval-frames-'));
@@ -367,13 +381,13 @@ async function recoverRoot(
       },
     });
   notice();
-  await held.event('refused', (e) => e.frameId === 'CHILD' && e.reason === 'guard');
+  await childGuard(held, 'CHILD', 'TAB');
   if (midVisit) {
     let tree = false;
     await new Promise((resolve) => {
       barrier = (message, send) => {
         if (message.method === 'Page.getFrameTree' && message.sessionId === client) tree = true;
-        if (!tree || message.method !== 'Target.getTargets' || message.params?.filter) return false;
+        if (!tree || message.method !== 'Target.getTargets') return false;
         barrier = undefined;
         releaseListing = () =>
           send({ id: message.id, result: { targetInfos: [{ ...root, type: 'page' }] } });
@@ -634,8 +648,7 @@ for (const origin of [
       [
         'eval-attach',
         'shim.js',
-        '--tab',
-        'TAB',
+        ...(origin.includes('vault') ? ['--match', 'https://example.test/top'] : ['--tab', 'TAB']),
         '--frames',
         'same-origin',
         '--frames',
@@ -644,11 +657,19 @@ for (const origin of [
       home
     );
     try {
-      await held.event('refused', (event) => event.frameId === 'BLOCKED');
-      if (origin.startsWith('https:')) {
-        const refusal = await held.event('refused', (event) => event.frameId === 'DESCENDANT');
-        assert.equal(refusal.reason, 'guard');
-        assert.equal(refusal.origin, null);
+      if (origin.startsWith('chrome-extension:')) {
+        const { attachmentId } = await held.event('ready');
+        assert.deepEqual(await held.event('refused'), {
+          event: 'refused',
+          attachmentId,
+          tab: 'TAB',
+          frameId: 'TAB',
+          reason: 'guard',
+        });
+        assert.doesNotMatch(JSON.stringify(held.events()), /BLOCKED|DESCENDANT/);
+      } else {
+        await childGuard(held, 'BLOCKED', 'TAB');
+        if (origin.startsWith('https:')) await childGuard(held, 'DESCENDANT', 'BLOCKED');
       }
       held.child.stdin.end();
       assert.equal((await held.ended).code, 0);
@@ -673,6 +694,44 @@ for (const origin of [
     }
   });
 }
+
+test('eval frames fake: listed siblings keep separate refusals when their child trees do not match', async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), 'slicc-eval-child-trees-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const backend = await evalBackend();
+  t.after(() => backend.close());
+  backend.targets.push({ targetId: 'TAB', url: 'https://example.test/top', loaderId: 'L' });
+  for (const id of ['FIRST', 'SECOND']) {
+    const mismatched = frame(id + '-ALIAS', 'TAB');
+    backend.targets.push({
+      targetId: id,
+      parentFrameId: 'TAB',
+      type: 'iframe',
+      url: mismatched.url,
+      frame: mismatched,
+    });
+  }
+  await writeFile(path.join(home, 'shim.js'), 'send(location.href);');
+  const held = holder(
+    backend.url,
+    ['eval-attach', 'shim.js', '--tab', 'TAB', '--frames', 'same-origin'],
+    home
+  );
+  t.after(() => held.child.kill('SIGKILL'));
+  await held.event('document-ready', (e) => e.frameId === 'TAB');
+  await childGuard(held, 'FIRST', 'TAB');
+  await childGuard(held, 'SECOND', 'TAB');
+  held.child.stdin.end();
+  assert.equal((await held.ended).code, 0);
+  assert.deepEqual(
+    held
+      .events()
+      .filter((e) => e.event === 'refused')
+      .map((e) => e.frameId)
+      .sort(),
+    ['FIRST', 'SECOND']
+  );
+});
 
 test('eval frames fake: navigation during child world creation refuses installation', async () => {
   const home = await mkdtemp(path.join(tmpdir(), 'slicc-eval-frame-race-'));

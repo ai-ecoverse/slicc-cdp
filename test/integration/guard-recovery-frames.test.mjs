@@ -6,12 +6,17 @@ import { guarded } from './guard-client.mjs';
 const ordinary = 'https://example.test/page';
 const failed = 'https://protected.test/failed';
 
-for (const securityOrigin of ['https://protected.test', undefined]) {
-  test(`frame reads remain refused after an allowed error-page recovery with ${securityOrigin ? 'protected' : 'unknown'} child metadata`, async () => {
+for (const [metadata, securityOrigin, loaderId] of [
+  ['protected', 'https://protected.test', 'CHILD-LOADER'],
+  ['unplaced protected', 'https://protected.test', undefined],
+  ['unknown', undefined, undefined],
+]) {
+  test(`content reads remain refused after error-page recovery with ${metadata} child metadata`, async () => {
     const childFrames = [
       {
         frame: {
           id: 'CHILD',
+          loaderId,
           parentId: 'RECOVERY',
           url: 'https://example.test/child',
           securityOrigin,
@@ -51,7 +56,17 @@ for (const securityOrigin of ['https://protected.test', undefined]) {
       await client.send('Page.reload', {}, sessionId);
       await client.send('Page.navigate', { url: ordinary }, sessionId);
       await client.send('Page.getFrameTree', {}, sessionId).catch(() => {});
-      await client.send('Page.getFrameTree', {}, sessionId);
+      const read = client.send('Page.getFrameTree', {}, sessionId);
+      if (securityOrigin && !loaderId) {
+        await assert.rejects(read, /slicc: refused:/);
+      } else {
+        const { frameTree } = await read;
+        if (securityOrigin) {
+          assert.equal(frameTree.frame.securityOrigin, '');
+          assert.equal(frameTree.childFrames[0].frame.url, securityOrigin);
+          assert.doesNotMatch(JSON.stringify(frameTree), /example\.test\/child/);
+        }
+      }
       const before = backend.calls.length;
       await assert.rejects(
         client.send('Accessibility.getFullAXTree', { frameId: 'CHILD' }, sessionId),

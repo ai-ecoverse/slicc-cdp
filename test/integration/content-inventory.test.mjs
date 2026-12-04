@@ -140,6 +140,7 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     'Target.getTargets',
     'Target.getTargetInfo',
     'Page.getFrameTree',
+    'Page.getResourceTree',
     'Page.navigateToHistoryEntry',
     'Runtime.enable',
     'Fetch.disable',
@@ -186,6 +187,18 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Runtime.executionContextCreated',
         'Target.detachedFromTarget',
         'Target.targetCreated',
+        'Target.targetInfoChanged',
+      ],
+    },
+    '../../playwright-cli/src/discover_header_pages_test.rs': {
+      sent: [],
+      events: [
+        'Page.frameDetached',
+        'Page.frameNavigated',
+        'Network.requestWillBeSent',
+        'Network.responseReceived',
+        'Network.loadingFinished',
+        'Network.loadingFailed',
         'Target.targetInfoChanged',
       ],
     },
@@ -433,6 +446,7 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Emulation.setDeviceMetricsOverride',
         'Debugger.enable',
         'Page.getFrameTree',
+        'Page.getResourceTree',
         'Emulation.setFocusEmulationEnabled',
         'Emulation.setEmulatedMedia',
         'Fetch.enable',
@@ -478,6 +492,10 @@ test('every Rust CLI and client method has an explicit content policy', async ()
   };
   const swapPeer = 'iframe_error_swap_test.rs';
   assert.ok(scripted[swapPeer], `${swapPeer} needs a per-file inventory`);
+  const treeReads = ['Page.getFrameTree', 'Page.getResourceTree'];
+  const dispatch = client.split('fn tree_read(', 2)[1]?.split('\n}', 1)[0];
+  assert.deepEqual(literals(dispatch ?? '').sort(), treeReads);
+  for (const method of treeReads) assert.ok(scripted['sealed_test.rs'].sent.includes(method));
   for (const [file, { sent, events: scriptedEvents }] of Object.entries(scripted)) {
     const text = await readFile(path.join(root, 'crates/cdp-client/src', file), 'utf8');
     const found = new Set(literals(text));
