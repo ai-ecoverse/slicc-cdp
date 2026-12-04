@@ -255,9 +255,9 @@ fn an_armed_session_keeps_page_traffic_live_and_disable_releases_what_it_held() 
         call("Fetch.enable", json!({ "handleAuthRequests": true })),
         armed(json!([catch_all]), true),
         call("Fetch.continueRequest", json!({ "requestId": "R1", "url": "https://app.example/hop" })),
+        armed(json!([]), false),
         auth_default("A1"),
         plain("R2"),
-        armed(json!([]), false),
         plain("R3"),
         armed(json!([]), false),
         plain("R4"),
@@ -360,6 +360,158 @@ fn inline_routes_wait_for_a_successful_arm_before_issuing_a_redirect() {
             assert!(cdp.issued.chains.is_empty());
         }
     }
+}
+
+fn arming_pauses(ok: bool) -> Reply {
+    Box::new(move |message| {
+        if message["method"] != "Fetch.enable" || message["params"]["patterns"].as_array().is_none_or(|list| list.len() < 2) { return answer(message) }
+        let reply = if ok { json!({ "id": message["id"], "result": {} }) } else { json!({ "id": message["id"], "error": { "message": "no" } }) };
+        vec![pause("G1", "NG", "https://app.example/page", "Image"), pause("D2", "N2", "https://app.example/start/again", "Fetch"), reply]
+    })
+}
+
+#[test]
+fn a_pause_that_arrives_while_the_guard_arms_stays_guard_only() {
+    let patterns = json!([{ "urlPattern": "https://app.example/start*" }]);
+    let hop = || crate::fetch::Decision::Continue(crate::fetch::Overrides { url: Some("https://app.example/hop".into()), ..Default::default() });
+    for ok in [true, false] {
+        for inline in [false, true] {
+            let (mut cdp, log) = wire(arming_pauses(ok));
+            let decided = Rc::new(RefCell::new(Vec::new()));
+            if inline {
+                cdp.call("Fetch.enable", json!({ "patterns": patterns }), Some("S")).unwrap();
+                let seen = decided.clone();
+                cdp.set_decider("S", Some(Box::new(move |paused: &Paused| { seen.borrow_mut().push(paused.request_id.clone()); hop() })));
+                fetch_calls(&log);
+                cdp.absorb(pause("D1", "N1", "https://app.example/start", "Fetch"));
+                let wanted: &[&str] = if ok { &["D1", "D2"] } else { &["D1"] };
+                assert_eq!(*decided.borrow(), wanted, "{ok}");
+            } else {
+                start(&mut cdp, &log, patterns.clone());
+                let issued = cdp.call("Fetch.continueRequest", json!({ "requestId": "R1", "url": "https://app.example/hop" }), Some("S"));
+                assert_eq!(issued.is_ok(), ok, "{issued:?}");
+                while cdp.pump(Instant::now()).unwrap() {}
+                let published: Vec<_> = cdp.events().iter().filter(|e| e["method"] == "Fetch.requestPaused").map(|e| e["params"]["requestId"].clone()).collect();
+                assert_eq!(published, ["D2"], "{ok}");
+                while let Some(paused) = cdp.next_paused(Some("S"), Duration::ZERO).unwrap() { decided.borrow_mut().push(paused.request_id); }
+                assert_eq!(*decided.borrow(), ["D2"], "{ok}");
+            }
+            let calls = fetch_calls(&log);
+            assert_eq!(calls[0], armed(patterns.clone(), false), "{ok} {inline}");
+            assert_eq!(calls.iter().filter(|(_, params)| params["requestId"] == "G1").collect::<Vec<_>>(), [&plain("G1")], "{ok} {inline}");
+            assert!(!cdp.events().iter().any(|e| e["params"]["requestId"] == "G1"), "{ok} {inline}");
+            assert!(!cdp.handed.contains_key(&("S".to_string(), "G1".to_string())), "{ok} {inline}");
+            assert_eq!(cdp.call("Fetch.continueRequest", json!({ "requestId": "G1" }), Some("S")).unwrap_err(), crate::cdp::UNSEEN);
+        }
+    }
+}
+
+#[test]
+fn arming_timeout_keeps_unmatched_pauses_private_until_and_after_late_success() {
+    for inline in [false, true] {
+        let (mut cdp, log) = wire(Box::new(|m| if m["method"] == "Fetch.enable" && m["params"]["handleAuthRequests"] == false { vec![] } else { answer(m) }));
+        start(&mut cdp, &log, json!([{ "urlPattern": "https://app.example/start*" }]));
+        let change = json!({ "requestId": "R1", "url": "https://app.example/hop" });
+        assert!(refused(cdp.call("Fetch.continueRequest", change.clone(), Some("S"))));
+        let enable = log.borrow().last().unwrap()["id"].clone();
+        if inline { cdp.set_decider("S", Some(Box::new(|_| panic!("unmatched pause reached the decider")))); }
+        for (id, late) in [("before", false), ("after", true)] {
+            if late { cdp.absorb(json!({"id":enable,"sessionId":"S","result":{}})); }
+            cdp.absorb(pause(id, id, "https://app.example/image", "Image"));
+            while cdp.pump(Instant::now()).unwrap() {}
+            assert!(!cdp.events().iter().any(|e| e["params"]["requestId"] == id));
+            assert!(cdp.next_paused(Some("S"), Duration::ZERO).unwrap().is_none());
+            assert_eq!(log.borrow().iter().filter(|c| c["method"] == "Fetch.continueRequest" && c["params"]["requestId"] == id).count(), 1);
+            if !late { assert!(refused(cdp.call("Fetch.continueRequest", change.clone(), Some("S")))); }
+        }
+        cdp.call("Fetch.continueRequest", change, Some("S")).unwrap();
+        assert_eq!(log.borrow().iter().filter(|c| c["method"] == "Fetch.enable").count(), 1);
+    }
+}
+
+#[test]
+fn a_late_arm_error_allows_a_fresh_arm_without_replaying_the_answer() {
+    let mut first = true;
+    let (mut cdp, log) = wire(Box::new(move |m| {
+        if m["method"] == "Fetch.enable" && m["params"]["handleAuthRequests"] == false && std::mem::take(&mut first) { return vec![] }
+        answer(m)
+    }));
+    start(&mut cdp, &log, json!([{ "urlPattern": "https://app.example/start*" }]));
+    let change = json!({"requestId":"R1","url":"https://app.example/hop"});
+    assert!(refused(cdp.call("Fetch.continueRequest", change.clone(), Some("S"))));
+    let enable = log.borrow().last().unwrap()["id"].clone();
+    cdp.absorb(json!({"id":enable,"sessionId":"other","result":{}}));
+    assert!(refused(cdp.call("Fetch.continueRequest", change.clone(), Some("S"))));
+    cdp.absorb(json!({"id":enable,"sessionId":"S","error":{"message":"rejected"}}));
+    cdp.call("Fetch.continueRequest", change, Some("S")).unwrap();
+    assert_eq!(log.borrow().iter().filter(|c| c["method"] == "Fetch.continueRequest").count(), 1);
+    assert_eq!(log.borrow().iter().filter(|c| c["method"] == "Fetch.enable").count(), 2);
+}
+
+#[test]
+fn a_new_filter_can_finish_arming_after_the_first_enable_times_out() {
+    let (mut cdp, log) = wire(Box::new(|m| if m["method"] == "Fetch.enable" && m["params"]["handleAuthRequests"] == false { vec![] } else { answer(m) }));
+    start(&mut cdp, &log, json!([{ "urlPattern": "https://app.example/start*" }]));
+    let change = json!({"requestId":"R1","url":"https://app.example/hop"});
+    assert!(refused(cdp.call("Fetch.continueRequest", change.clone(), Some("S"))));
+    let own = log.borrow().last().unwrap()["id"].clone();
+    cdp.notify("Fetch.enable", json!({"patterns":[{"urlPattern":"https://app.example/next"}]}), Some("S")).unwrap();
+    let next = log.borrow().last().unwrap()["id"].clone();
+    cdp.absorb(json!({"id":own,"error":{"message":"rejected"}}));
+    cdp.absorb(pause("before", "N2", "https://app.example/next", "Fetch"));
+    assert!(cdp.next_paused(Some("S"), Duration::ZERO).unwrap().is_none());
+    cdp.absorb(json!({"id":next,"result":{}}));
+    cdp.absorb(pause("after", "N3", "https://app.example/next", "Fetch"));
+    assert_eq!(cdp.next_paused(Some("S"), Duration::ZERO).unwrap().unwrap().request_id, "after");
+    cdp.call("Fetch.continueRequest", change, Some("S")).unwrap();
+    let enables: Vec<_> = fetch_calls(&log).into_iter().filter(|(m, _)| m == "Fetch.enable").collect();
+    assert_eq!(enables.len(), 2);
+    assert_eq!(enables[1], armed(json!([{ "urlPattern": "https://app.example/next" }]), false));
+}
+
+#[test]
+fn arming_rejected_configuration_keeps_the_confirmed_filter_and_ownership() {
+    for method in ["Fetch.enable", "Fetch.disable"] {
+        for notify in [false, true] {
+            let (mut cdp, log) = wire(Box::new(|m| {
+                if m["method"] == "Fetch.enable" && m["params"]["patterns"].as_array().is_some_and(|p| p.last().is_some_and(|p| p["requestStage"] == "Request") && !p.iter().any(|p| p["urlPattern"] == "https://app.example/start*")) {
+                    vec![json!({"id":m["id"],"error":{"message":"rejected"}})]
+                } else { answer(m) }
+            }));
+            start(&mut cdp, &log, json!([{ "urlPattern": "https://app.example/start*" }]));
+            cdp.call("Fetch.continueRequest", json!({"requestId":"R1","url":"https://app.example/hop"}), Some("S")).unwrap();
+            cdp.absorb(pause("held", "N2", "https://app.example/start", "Fetch"));
+            cdp.next_paused(Some("S"), Duration::ZERO).unwrap().unwrap();
+            let params = if method == "Fetch.enable" { json!({"patterns":[{"urlPattern":"*"}]}) } else { json!({}) };
+            if notify { cdp.notify(method, params, Some("S")).unwrap(); while cdp.pump(Instant::now()).unwrap() {} }
+            else { assert!(cdp.call(method, params, Some("S")).is_err()); }
+            cdp.absorb(pause("image", "N3", "https://app.example/image", "Image"));
+            cdp.absorb(pause("wanted", "N4", "https://app.example/start", "Fetch"));
+            assert_eq!(cdp.next_paused(Some("S"), Duration::ZERO).unwrap().unwrap().request_id, "wanted", "{method} {notify}");
+            assert!(cdp.next_paused(Some("S"), Duration::ZERO).unwrap().is_none());
+            cdp.call("Fetch.continueRequest", json!({"requestId":"held"}), Some("S")).unwrap();
+        }
+    }
+}
+
+#[test]
+fn arming_unmatched_auth_gets_one_private_default() {
+    let (mut cdp, log) = wire(Box::new(|m| {
+        let mut replies = answer(m);
+        if m["method"] == "Fetch.enable" && m["params"]["patterns"].as_array().is_some_and(|p| p.len() == 2) {
+            replies.insert(0, auth("wanted", "https://app.example/start"));
+            replies.insert(0, auth("private", "https://app.example/image"));
+        }
+        replies
+    }));
+    cdp.call("Fetch.enable", json!({"patterns":[{"urlPattern":"https://app.example/start*"}],"handleAuthRequests":true}), Some("S")).unwrap();
+    cdp.absorb(pause("R1", "N1", "https://app.example/start", "Fetch"));
+    cdp.next_paused(Some("S"), Duration::ZERO).unwrap().unwrap();
+    cdp.call("Fetch.continueRequest", json!({"requestId":"R1","url":"https://app.example/hop"}), Some("S")).unwrap();
+    let delivered: Vec<_> = cdp.events().iter().filter(|e| e["method"] == "Fetch.authRequired").map(|e| e["params"]["requestId"].clone()).collect();
+    assert_eq!(delivered, ["wanted"]);
+    assert!(!cdp.handed.contains_key(&("S".into(), "private".into())));
+    assert_eq!(log.borrow().iter().filter(|c| c["method"] == "Fetch.continueWithAuth" && c["params"] == json!({"requestId":"private","authChallengeResponse":{"response":"Default"}})).count(), 1);
 }
 
 #[test]

@@ -175,6 +175,7 @@ fn pause_handoff_interception_and_auth_consumers_share_the_public_event_receipt(
 fn pause_handoff_inline_and_drained_deciders_own_only_the_stage_they_receive() {
     for queued in [false, true] {
         let (mut cdp, _) = pause_page();
+        cdp.call("Fetch.enable", json!({"handleAuthRequests":true}), Some("S")).unwrap();
         let mut pause = Some(pause_notice("request", PAUSE_URL, "F"));
         if queued { cdp.absorb(pause.take().unwrap()); }
         let before = cdp.handoff;
@@ -379,5 +380,176 @@ fn pause_ownership_continued_requests_do_not_publish_a_protected_hop() {
     assert!(cdp.next_paused(None, Duration::ZERO).unwrap().is_none());
     for (method, id) in [("Fetch.continueResponse", "R2"), ("Fetch.getResponseBody", "R2"), ("Network.getResponseBody", "N")] {
         pause_refused(&mut cdp, &wire, method, json!({"requestId":id}), "S");
+    }
+}
+
+fn pause_hold_answers(cdp: &mut Cdp, wire: &PauseWire) {
+    let inner = Box::new(Pending { inbox:VecDeque::new(), answer: |c| {
+        if matches!(c["method"].as_str(), Some("Fetch.continueRequest" | "Fetch.continueResponse" | "Fetch.continueWithAuth" | "Fetch.fulfillRequest" | "Fetch.failRequest")) { return vec![] }
+        vec![json!({"id":c["id"],"result":{}})]
+    }});
+    cdp.ws = Box::new(PausePeer { inner, wire: wire.clone() });
+}
+
+fn pause_sent_answer(wire: &PauseWire, method: &str) -> i64 {
+    wire.borrow().iter().rev().find(|c| c["method"] == method).and_then(|c| c["id"].as_i64()).unwrap()
+}
+
+fn pause_forwarded(wire: &PauseWire, method: &str) -> usize {
+    wire.borrow().iter().filter(|c| c["method"] == method && c["sessionId"] == "S").count()
+}
+
+fn pause_second_refused(cdp: &mut Cdp, wire: &PauseWire, method: &str, params: &Value) {
+    wire.borrow_mut().clear();
+    let notified = cdp.notify(method, params.clone(), Some("S")).expect_err(method);
+    assert!(notified.starts_with("slicc: refused:"), "{method}: {notified}");
+    let called = cdp.call(method, params.clone(), Some("S")).expect_err(method);
+    assert!(called.starts_with("slicc: refused:"), "{method}: {called}");
+    assert_eq!(pause_forwarded(wire, method), 0, "{method}: a second answer reached the browser before the first was acknowledged");
+}
+
+#[test]
+fn pause_ownership_refuses_a_second_answer_until_the_first_is_acknowledged() {
+    for (stage, method, params) in [
+        ("request", "Fetch.continueRequest", json!({"requestId":"R"})),
+        ("request", "Fetch.failRequest", json!({"requestId":"R","errorReason":"Aborted"})),
+        ("response", "Fetch.continueResponse", json!({"requestId":"R"})),
+        ("response", "Fetch.fulfillRequest", json!({"requestId":"R","responseCode":204})),
+        ("auth", "Fetch.continueWithAuth", json!({"requestId":"R","authChallengeResponse":{"response":"Default"}})),
+    ] {
+        for first in ["notify", "timed-out call"] {
+            for ack in ["result", "error"] {
+                let (mut cdp, wire) = pause_page();
+                deliver_pause(&mut cdp, stage, "F");
+                pause_hold_answers(&mut cdp, &wire);
+                if first == "notify" {
+                    cdp.notify(method, params.clone(), Some("S")).unwrap();
+                } else {
+                    let error = cdp.call_for(method, params.clone(), Some("S"), Duration::from_millis(50)).unwrap_err();
+                    assert!(error.ends_with(" timed out\n"), "{error}");
+                }
+                let id = pause_sent_answer(&wire, method);
+                pause_second_refused(&mut cdp, &wire, method, &params);
+                let reply = if ack == "result" { json!({"id":id,"result":{}}) } else { json!({"id":id,"error":{"message":"Invalid InterceptionId."}}) };
+                cdp.absorb(reply);
+                wire.borrow_mut().clear();
+                let again = cdp.notify(method, params.clone(), Some("S"));
+                assert_eq!(again.is_ok(), ack == "error", "{stage} {method} {first} {ack}: {again:?}");
+                assert_eq!(pause_forwarded(&wire, method), usize::from(ack == "error"), "{stage} {method} {first} {ack}");
+            }
+        }
+    }
+}
+
+#[test]
+fn pause_ownership_a_stage_delivered_before_the_first_acknowledgement_stays_answerable() {
+    for first in ["notify", "timed-out call"] {
+        let (mut cdp, wire) = pause_page();
+        deliver_pause(&mut cdp, "request", "F");
+        pause_hold_answers(&mut cdp, &wire);
+        let request = json!({"requestId":"R","interceptResponse":true});
+        if first == "notify" {
+            cdp.notify("Fetch.continueRequest", request.clone(), Some("S")).unwrap();
+        } else {
+            assert!(cdp.call_for("Fetch.continueRequest", request.clone(), Some("S"), Duration::from_millis(50)).is_err());
+        }
+        let continued = pause_sent_answer(&wire, "Fetch.continueRequest");
+        pause_second_refused(&mut cdp, &wire, "Fetch.continueRequest", &request);
+        deliver_pause(&mut cdp, "response", "F");
+        let response = json!({"requestId":"R"});
+        cdp.notify("Fetch.continueResponse", response.clone(), Some("S")).unwrap();
+        let answered = pause_sent_answer(&wire, "Fetch.continueResponse");
+        pause_second_refused(&mut cdp, &wire, "Fetch.continueResponse", &response);
+        cdp.absorb(json!({"id":continued,"result":{}}));
+        assert_eq!(cdp.handed.len(), 1, "{first}: the request acknowledgement consumed the response delivery");
+        pause_second_refused(&mut cdp, &wire, "Fetch.continueResponse", &response);
+        cdp.absorb(json!({"id":answered,"error":{"message":"Invalid InterceptionId."}}));
+        wire.borrow_mut().clear();
+        cdp.notify("Fetch.continueResponse", response.clone(), Some("S")).unwrap();
+        assert_eq!(pause_forwarded(&wire, "Fetch.continueResponse"), 1, "{first}");
+    }
+}
+
+#[test]
+fn pause_cleanup_armed_disable_does_not_race_an_answer() {
+    for error in [false, true] {
+        let (mut cdp, wire) = pause_page();
+        cdp.call("Fetch.enable", json!({}), Some("S")).unwrap();
+        deliver_pause(&mut cdp, "request", "F");
+        pause_hold_answers(&mut cdp, &wire);
+        cdp.notify("Fetch.continueRequest", json!({"requestId":"R","url":PAUSE_URL}), Some("S")).unwrap();
+        let answer = pause_sent_answer(&wire, "Fetch.continueRequest");
+        cdp.call("Fetch.disable", json!({}), Some("S")).unwrap();
+        assert_eq!(pause_forwarded(&wire, "Fetch.continueRequest"), 1);
+        cdp.absorb(if error { json!({"id":answer,"error":{"message":"rejected"}}) } else { json!({"id":answer,"result":{}}) });
+        assert_eq!(pause_forwarded(&wire, "Fetch.continueRequest"), if error {2} else {1});
+        pause_second_refused(&mut cdp, &wire, "Fetch.continueRequest", &json!({"requestId":"R"}));
+    }
+}
+
+#[test]
+fn pause_cleanup_block_does_not_answer_a_pending_published_stage() {
+    let (mut cdp, wire) = pause_page();
+    cdp.absorb(pause_notice("request", PAUSE_URL, "F"));
+    assert!(cdp.pump(Instant::now()).unwrap());
+    pause_hold_answers(&mut cdp, &wire);
+    cdp.notify("Fetch.continueRequest", json!({"requestId":"R"}), Some("S")).unwrap();
+    cdp.block("S");
+    assert_eq!(pause_forwarded(&wire, "Fetch.continueRequest"), 1);
+    assert_eq!(pause_forwarded(&wire, "Fetch.disable"), 1);
+}
+
+#[test]
+fn pause_cleanup_real_disable_only_retires_pre_send_stages() {
+    for published in [false, true] {
+        let (mut cdp, wire) = pause_page();
+        deliver_pause(&mut cdp, "request", "F");
+        pause_hold_answers(&mut cdp, &wire);
+        cdp.notify("Fetch.continueRequest", json!({"requestId":"R"}), Some("S")).unwrap();
+        let answer = pause_sent_answer(&wire, "Fetch.continueRequest");
+        cdp.notify("Fetch.disable", json!({}), Some("S")).unwrap();
+        let disable = pause_sent_answer(&wire, "Fetch.disable");
+        cdp.absorb(pause_notice("response", PAUSE_URL, "F"));
+        if published { cdp.publish_pauses(); }
+        cdp.absorb(json!({"id":disable,"sessionId":"S","result":{}}));
+        cdp.absorb(json!({"id":answer,"sessionId":"S","result":{}}));
+        assert!(cdp.next_paused(Some("S"), Duration::ZERO).unwrap().is_some(), "published={published}");
+        cdp.notify("Fetch.continueResponse", json!({"requestId":"R"}), Some("S")).unwrap();
+    }
+}
+
+#[test]
+fn pause_wrong_session_reply_does_not_unlock_the_owner() {
+    for error in [false, true] {
+        let (mut cdp, wire) = pause_page();
+        deliver_pause(&mut cdp, "request", "F");
+        pause_hold_answers(&mut cdp, &wire);
+        let params = json!({"requestId":"R"});
+        cdp.notify("Fetch.continueRequest", params.clone(), Some("S")).unwrap();
+        let id = pause_sent_answer(&wire, "Fetch.continueRequest");
+        cdp.absorb(if error { json!({"id":id,"sessionId":"OTHER","error":{"message":"rejected"}}) } else { json!({"id":id,"sessionId":"OTHER","result":{}}) });
+        pause_second_refused(&mut cdp, &wire, "Fetch.continueRequest", &params);
+        cdp.absorb(json!({"id":id,"sessionId":"S","error":{"message":"rejected"}}));
+        cdp.notify("Fetch.continueRequest", params, Some("S")).unwrap();
+    }
+}
+
+#[test]
+fn pause_ownership_a_drained_decider_does_not_answer_a_stage_already_answered() {
+    for ack in ["result", "error"] {
+        let (mut cdp, wire) = pause_page();
+        cdp.absorb(pause_notice("request", PAUSE_URL, "F"));
+        assert!(cdp.pump(Instant::now()).unwrap());
+        pause_hold_answers(&mut cdp, &wire);
+        cdp.notify("Fetch.continueRequest", json!({"requestId":"R"}), Some("S")).unwrap();
+        let id = pause_sent_answer(&wire, "Fetch.continueRequest");
+        wire.borrow_mut().clear();
+        cdp.set_decider("S", Some(Box::new(|_| crate::fetch::Decision::default())));
+        assert_eq!(pause_forwarded(&wire, "Fetch.continueRequest"), 0, "{ack}: the decider answered a stage the client already answered");
+        let reply = if ack == "result" { json!({"id":id,"result":{}}) } else { json!({"id":id,"error":{"message":"Invalid InterceptionId."}}) };
+        cdp.absorb(reply);
+        assert_eq!(pause_forwarded(&wire, "Fetch.continueRequest"), usize::from(ack == "error"), "{ack}");
+        assert!(cdp.paused.is_empty() && cdp.handed.is_empty(), "{ack}");
+        pause_second_refused(&mut cdp, &wire, "Fetch.continueRequest", &json!({"requestId":"R"}));
     }
 }
