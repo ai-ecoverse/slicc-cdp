@@ -211,6 +211,7 @@ pub(super) fn hold_inner(
                     if let Some(target) = &created {
                         let _ = browser::close_target(cdp, target);
                         state.owned.retain(|owned| owned != target);
+                        state.forget_opened(target);
                         state.created_blanks.remove(target);
                     }
                 },
@@ -227,6 +228,7 @@ pub(super) fn hold_inner(
     latest.provenance = state.provenance.clone();
     latest.current = Some(holder.target.clone());
     if alias {
+        latest.browser_key = state.browser_key.clone();
         session::note_owned(&mut latest, &holder.target);
         if let Some(proof) = state.created_blanks.get(&holder.target) {
             latest.created_blanks.insert(holder.target, proof.clone());

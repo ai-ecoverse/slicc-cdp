@@ -275,6 +275,8 @@ struct RootObservation {
 pub struct Cdp {
     ws: Box<dyn Transport>,
     next_id: i64,
+    #[cfg(feature = "playwright-tab-commands")]
+    selection_connection: std::rc::Rc<()>,
     last_evaluation: i64,
     detaching: BTreeMap<i64, String>,
     detach_attempts: BTreeMap<String, u8>,
@@ -303,6 +305,8 @@ pub struct Cdp {
     latched_iframe_origins: BTreeMap<String, String>,
     attach_content_ok: BTreeSet<String>,
     client_targets: BTreeSet<String>,
+    created_pages: BTreeSet<String>,
+    worker_versions: BTreeMap<String, BTreeMap<String, WorkerControl>>,
     client_sessions: BTreeSet<String>,
     kept_url_latch: BTreeSet<String>,
     close_kept: BTreeSet<String>,
@@ -372,6 +376,7 @@ pub struct Cdp {
     paused_documents: BTreeSet<(String, String)>,
     executing_sessions: BTreeSet<String>,
     contexts: BTreeSet<String>,
+    disposable_contexts: BTreeSet<String>,
     targets: Targets,
     listing_withheld: Option<Vec<String>>,
     worlds: Worlds,
@@ -532,6 +537,8 @@ impl Cdp {
         Self {
             ws,
             next_id: 0,
+            #[cfg(feature = "playwright-tab-commands")]
+            selection_connection: std::rc::Rc::new(()),
             last_evaluation: 0,
             detaching: BTreeMap::new(),
             detach_attempts: BTreeMap::new(),
@@ -560,6 +567,8 @@ impl Cdp {
             latched_iframe_origins: BTreeMap::new(),
             attach_content_ok: BTreeSet::new(),
             client_targets: BTreeSet::new(),
+            created_pages: BTreeSet::new(),
+            worker_versions: BTreeMap::new(),
             client_sessions: BTreeSet::new(),
             kept_url_latch: BTreeSet::new(),
             close_kept: BTreeSet::new(),
@@ -629,6 +638,7 @@ impl Cdp {
             paused_documents: BTreeSet::new(),
             executing_sessions: BTreeSet::new(),
             contexts: BTreeSet::new(),
+            disposable_contexts: BTreeSet::new(),
             targets: Targets::default(),
             listing_withheld: None,
             worlds: Worlds::default(),
@@ -1600,6 +1610,7 @@ impl Cdp {
         self.runtime_stage(method, "complete");
         Ok(result)
         })();
+        if method == "ServiceWorker.enable" && admitted.is_err() { self.worker_versions.remove(session_id.unwrap_or("")); }
         if subscription {
             let reply = if method == "Debugger.enable" && admitted.is_err() { Reply::Failure } else { reply };
             self.finish_subscription(method, session_id.unwrap_or(""), added, reply);
@@ -1927,6 +1938,10 @@ impl Cdp {
         if let Some(reason) = shield::browser_wide(method, params, session_id, &self.contexts) {
             return Err(reason);
         }
+        if method == "Browser.cancelDownload" {
+            let route = self.raw_call("Target.getTargetInfo", json!({}), None, DOCUMENT_CHECK).map_err(|_| self.unverified())?;
+            if !target_record(&route["targetInfo"]) || route["targetInfo"]["type"] != "browser" { return Err("slicc: refused: download cancellation requires a browser route\n".into()) }
+        }
         if method == "Browser.setWindowBounds" {
             self.admit_window(params, session_id)?;
         } else if shield::persistent_capability(method) && debugger_lifetime(method) != Some(DebuggerLifetime::Persistent) && !coverage::command(method) && !self.locked_setup(method, session_id) && !self.network_state_admitted(method, params, session_id) {
@@ -1999,7 +2014,9 @@ impl Cdp {
                 return Err(format!("{}\n", self.guard.refusal_for_url(url)));
             }
         }
-        if method == "Target.getTargetInfo" {
+        if matches!(method, "Target.activateTarget" | "Target.closeTarget" | "Page.close") {
+            self.admit_page_action(method, params, session_id)?;
+        } else if method == "Target.getTargetInfo" {
             if let Some(target) = params.get("targetId").and_then(Value::as_str) {
                 if let Some(info) = self.targets.get(target).cloned() {
                     if self.iframe_cycle(&info) {
@@ -2011,19 +2028,7 @@ impl Cdp {
             for key in ["targetId"] {
                 if let Some(target) = params.get(key).and_then(|v| v.as_str()) {
                     let target = target.to_string();
-                    if method == "Target.closeTarget" {
-                        let protected = self.target_protected(&target, false)?;
-                        match self.closable_tab_for(&target, protected) {
-                            Some(true) => {}
-                            Some(false) => {
-                                return Err(self.close_refusal(&target));
-                            }
-                            None if protected => {
-                                return Err(self.close_refusal(&target));
-                            }
-                            None => {}
-                        }
-                    } else if method == "Target.attachToTarget" {
+                    if method == "Target.attachToTarget" {
                         if self.protected_targets.contains(&target) {
                             if let Some(info) = self.targets.get(&target).cloned() { self.probe_error(&info)?; }
                         }
@@ -2685,9 +2690,14 @@ impl Cdp {
                 }
             }
             "Target.createBrowserContext" => {
-                if let Some(id) = result.get("browserContextId").and_then(|v| v.as_str()) {
+                if let Some(id) = result.get("browserContextId").and_then(Value::as_str) {
                     self.contexts.insert(id.to_string());
+                    if !id.is_empty() { self.disposable_contexts.insert(id.to_string()); }
                 }
+            }
+            "Target.getBrowserContexts" => {
+                let ids = context_inventory(&result);
+                self.disposable_contexts.retain(|known| ids.as_ref().is_some_and(|live| live.contains(known.as_str())));
             }
             "Target.getTargets" if target_inventory(&result).is_none() => result = json!({}),
             "Target.getTargets" => {
@@ -3067,7 +3077,11 @@ impl Cdp {
     }
 
     fn closable_tab_for(&mut self, target_id: &str, protected: bool) -> Option<bool> {
-        let Some((url, doc)) = self.refresh_close_proof(target_id)? else {
+        self.check_tab_close(target_id, protected, false)
+    }
+
+    fn check_tab_close(&mut self, target_id: &str, protected: bool, require_root: bool) -> Option<bool> {
+        let Some((url, doc)) = self.refresh_close_proof(target_id, require_root)? else {
             return Some(false);
         };
         if protected && doc.frame_id.is_empty() || self.probed_roots.contains_key(target_id) && (!frame_text_known(&doc.url) || !Self::reported_probe_origin(&doc.origin)) { return Some(false) }
@@ -3106,7 +3120,7 @@ impl Cdp {
         }
     }
 
-    fn refresh_close_proof(&mut self, target_id: &str) -> Option<Option<(String, MainDocument)>> {
+    fn refresh_close_proof(&mut self, target_id: &str, require_root: bool) -> Option<Option<(String, MainDocument)>> {
         let prior_url = self.targets.get(target_id).and_then(|info| info.get("url")).and_then(Value::as_str).unwrap_or("").to_string();
         self.latch_kept_target_url(target_id, &prior_url);
         let info = match self.raw_call("Target.getTargetInfo", json!({ "targetId": target_id }), None, DOCUMENT_CHECK) {
@@ -3114,6 +3128,7 @@ impl Cdp {
             Err(_) => return Some(None),
         };
         let Some(info) = info else { return Some(None) };
+        if info["targetId"] != target_id { return Some(None) }
         self.targets.insert(target_id.to_string(), info.clone());
         if info.get("type").and_then(Value::as_str) != Some("page") {
             return None;
@@ -3121,9 +3136,28 @@ impl Cdp {
         let url = info.get("url").and_then(Value::as_str).unwrap_or("").to_string();
         self.latch_kept_target_url(target_id, &url);
         let fail_closed = self.close_fail_closed(target_id);
+        let epoch = self.document_epochs.get(target_id).copied();
         let Some(frame) = self.read_close_frame_with_retries(target_id, fail_closed) else {
-            return self.failed_close_frame(target_id, &url);
+            return if require_root { Some(None) } else { self.failed_close_frame(target_id, &url) };
         };
+        let movement = self.document_epochs.get(target_id).copied() != epoch;
+        if movement {
+            if require_root { return Some(None) }
+            if let Some(doc) = self.documents.get(target_id).filter(|doc| !doc.navigating && frame_text_known(&doc.frame_id) && frame_text_known(&doc.loader_id)
+                && self.document_versions.get(&(target_id.into(), doc.frame_id.clone())) == Some(&doc.loader_id)) {
+                return Some(Some((url, doc.clone())));
+            }
+        }
+        if require_root {
+            let current_url = frame["url"].as_str().filter(|s| frame_text_known(s));
+            let origin = frame["securityOrigin"].as_str();
+            let failed = frame["unreachableUrl"].as_str().unwrap_or("");
+            if !frame_text_known(&url) || !frame["id"].as_str().is_some_and(frame_text_known) || frame.get("parentId").is_some() || current_url.is_none()
+                || !frame["loaderId"].as_str().is_some_and(frame_text_known)
+                || !origin.is_some_and(|s| Self::reported_probe_origin(s) || s == "://" &&
+                    (self.guard.error_page_url(current_url.unwrap_or("")) && frame_text_known(failed) || !fail_closed && current_url.is_some_and(opaque_document)))
+            { return Some(None) }
+        }
         let Some(frame_id) = frame.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_string) else {
             return self.failed_close_frame(target_id, &url);
         };
@@ -3360,8 +3394,11 @@ impl Cdp {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        if target.is_empty() { return Err(self.unverified()) }
+        self.created_pages.insert(target.clone());
         let touched = self.touch(&target).and_then(|()| if self.abandoned.contains(&target) { Err(UNGUARDED.to_string()) } else { Ok(()) });
         if let Err(message) = touched {
+            if !self.created_pages.remove(&target) { return Err(message) }
             let closed = self
                 .raw_call(
                     "Target.closeTarget",
@@ -3381,6 +3418,7 @@ impl Cdp {
             });
         }
         self.record_initial_blank(&target);
+        if !self.created_pages.contains(&target) { return Err(self.unverified()) }
         self.note_client_target(&target);
         if !url.eq_ignore_ascii_case("about:blank") {
             let guard = self.guards.get(&target).cloned();
@@ -5424,6 +5462,7 @@ impl Cdp {
                     let navigation_url = params.get("url").and_then(Value::as_str).unwrap_or("").to_string();
                     let matched = self.documents.get(&target).is_some_and(|doc| doc.frame_id == frame_id);
                     if matched {
+                        if !self.ordinary_http_document_url(&navigation_url) { self.targets.note_action_boundary(&target); }
                         if let Some(peer) = session.as_deref() { self.note_abortable_start(peer, &target, loader.as_deref(), &navigation_url); }
                         if let Some(doc) = self.documents.get_mut(&target) {
                             doc.navigating = true;
@@ -5477,6 +5516,9 @@ impl Cdp {
                 let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
                 if !target.is_empty() {
                     if method == "Target.targetCreated" && info["type"] == "iframe" { self.removed_frames.retain(|_, marker| !matches!(marker, document_order::FrameRemoval::IframeGone { target: old, .. } if old == &target)); }
+                    if (url.is_empty() || self.guard.url(url)) && self.targets.get(&target).is_some_and(|old| old["url"] != url) {
+                        self.targets.note_action_boundary(&target);
+                    }
                     self.targets.insert(target.clone(), info.clone());
                     self.latch_kept_target_url(&target, url);
                 }
@@ -5522,6 +5564,7 @@ impl Cdp {
                         self.bind_proven_iframe_frames();
                     }
                     let nested = session.as_deref().is_some_and(|s| self.session_targets.contains_key(s));
+                    if self.session_targets.get(child).is_some_and(|previous| previous != target) { self.client_sessions.remove(child); }
                     if (nested || matches!(kind, "iframe" | "worker" | "service_worker" | "shared_worker"))
                         && !child.is_empty()
                         && !target.is_empty()
@@ -5587,6 +5630,12 @@ impl Cdp {
                     self.kept_url_latch.remove(target);
                     self.close_kept.remove(target);
                     self.client_targets.remove(target);
+                    self.created_pages.remove(target);
+                    self.worker_versions.retain(|session, versions| {
+                        versions.retain(|_, c| c.worker.target != target && c.page.target != target);
+                        self.session_targets.get(session).is_none_or(|owner| owner != target)
+                    });
+                    self.client_sessions.retain(|s| self.session_targets.get(s).is_none_or(|owner| owner != target));
                     self.probing.remove(target);
                     self.probed_roots.remove(target);
                     self.created_blanks.remove(target);
@@ -6569,6 +6618,14 @@ impl Cdp {
 
     fn send(&mut self, method: &str, params: Value, session_id: Option<&str>) -> Result<i64, String> {
         self.check_recording()?;
+        if method == "Target.disposeBrowserContext" {
+            let id = params["browserContextId"].as_str().ok_or_else(|| self.unverified())?;
+            if !self.disposable_contexts.remove(id) { return Err("slicc: refused: no live browser context creation record\n".into()) }
+            let live = self.raw_call("Target.getBrowserContexts", json!({}), None, DOCUMENT_CHECK).map_err(|_| self.unverified())?;
+            let ids = context_inventory(&live).ok_or_else(|| self.unverified())?;
+            self.disposable_contexts.retain(|known| ids.contains(known.as_str()));
+            if !ids.contains(id) { return Err(self.unverified()) }
+        }
         if self.next_id >= (1 << 30) - 1 { return Err(IDS_EXHAUSTED.into()) }
         self.next_id += 1;
         let id = self.next_id;
@@ -6585,6 +6642,16 @@ impl Cdp {
                 if self.detaching.values().any(|have| have == session) {
                     return Ok(id);
                 }
+            }
+        }
+        if method == "ServiceWorker.stopWorker" && !self.consume_worker_stop(&message["params"], session_id) {
+            return Err("slicc: refused: no current worker version control mapping\n".into());
+        }
+        if let Some(s) = session_id {
+            match method {
+                "ServiceWorker.enable" if self.client_sessions.contains(s) => { self.worker_versions.entry(s.into()).or_default(); }
+                "ServiceWorker.disable" => { self.worker_versions.remove(s); }
+                _ => {}
             }
         }
         if method == "Runtime.evaluate" { self.last_evaluation = id; }
@@ -6747,6 +6814,8 @@ impl Cdp {
     }
 
     fn forget_session(&mut self, session: &str) {
+        self.worker_versions.remove(session);
+        for versions in self.worker_versions.values_mut() { versions.retain(|_, c| c.attachment != session); }
         let admitted = self.client_sessions.remove(session);
         if (admitted || self.settling_attach.get()) && !self.blocked.contains(session) && !self.guard_sessions.contains(session) {
             self.detached_ordinary.insert(session.to_string());
@@ -6859,6 +6928,7 @@ impl Cdp {
         }
         if matches!(value["method"].as_str(), Some("Runtime.bindingCalled" | "Profiler.preciseCoverageDeltaUpdate")) { return }
         if let Some(id) = value.pointer("/params/frameId").and_then(Value::as_str) { self.targets.seen(id); }
+        if matches!(value["method"].as_str(), Some("ServiceWorker.workerVersionUpdated" | "ServiceWorker.workerRegistrationUpdated")) { self.observe_worker_versions(&value); }
         self.observe_coverage_source(&value);
         self.adopt_guard_attach(&value);
         self.observe_renderer_crash(&value);
@@ -7156,6 +7226,15 @@ fn tree_read(method: &str) -> bool {
 
 fn target_record(info: &Value) -> bool {
     info.get("targetId").and_then(Value::as_str).is_some_and(|id| !id.is_empty()) && info.get("type").is_some_and(Value::is_string)
+}
+
+fn context_inventory(result: &Value) -> Option<BTreeSet<&str>> {
+    let mut ids = BTreeSet::new();
+    for value in result["browserContextIds"].as_array()? {
+        let id = value.as_str()?;
+        if id.is_empty() || !ids.insert(id) { return None }
+    }
+    Some(ids)
 }
 
 fn target_inventory(result: &Value) -> Option<&Vec<Value>> {
@@ -7711,6 +7790,8 @@ pub fn open_dialed_with(
 
 include!("dialog.rs");
 include!("front.rs");
+include!("page_action.rs");
+include!("worker_control.rs");
 include!("window.rs");
 
 #[cfg(test)]
@@ -7754,6 +7835,7 @@ mod tests {
     include!("close_latch_test.rs");
     include!("recording_close_test.rs");
     include!("protected_close_test.rs");
+    include!("browser_close_parity_test.rs");
     include!("page_scope_retry_test.rs");
     include!("iframe_ancestor_test.rs");
     include!("origin_revision_test.rs");
@@ -7779,6 +7861,8 @@ mod tests {
     include!("pause_disable_test.rs");
     include!("iframe_error_swap_test.rs");
     include!("browser_cache_test.rs");
+    include!("command_ownership_test.rs");
+    include!("tab_control_lifetime_test.rs");
 
     #[test]
     fn queued_raw_replies_keep_pinned_execution_and_guard_denial_semantics() {

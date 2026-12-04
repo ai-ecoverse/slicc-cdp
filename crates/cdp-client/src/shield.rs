@@ -97,8 +97,10 @@ pub fn browser_wide(
         "Target.attachToBrowserTarget" => {
             "Target.attachToBrowserTarget would give a page the whole browser"
         }
-        "Tracing.start" => "Tracing.start records every target, seven's included",
-        "Extensions.loadUnpacked" => "Extensions.loadUnpacked can reach seven's origin",
+        _ if method.starts_with("Tracing.") || method.starts_with("Extensions.") => "client routes do not control browser tracing or extensions",
+        "Browser.close" | "Browser.executeBrowserCommand" | "Browser.setDockTile"
+        | "PWA.install" | "PWA.launch" | "PWA.uninstall" | "ServiceWorker.stopAllWorkers" => "this command changes shared browser state",
+        "Browser.cancelDownload" if session_id.is_some() => "download cancellation requires a browser route",
         "Network.clearBrowserCookies" => "Network.clearBrowserCookies would clear seven's cookies",
         "Network.clearBrowserCache" => "Network.clearBrowserCache would clear seven's cache",
         "Storage.clearCookies" if !own => "Storage.clearCookies would clear seven's cookies",

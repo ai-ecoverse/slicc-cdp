@@ -18,7 +18,7 @@ fn production_cdp_methods_have_a_lifetime_classification() {
     let origin = set(&["Network.deleteCookies", "Network.getAllCookies", "Network.setCookie"]);
     let target = set(&[
         "Target.activateTarget", "Target.attachToTarget", "Target.closeTarget", "Target.createTarget",
-        "Target.detachFromTarget", "Target.getTargetInfo", "Target.getTargets",
+        "Target.detachFromTarget", "Target.getTargetInfo", "Target.getTargets", "Target.getBrowserContexts",
     ]);
     let internal = set(&["Browser.getVersion", "Slicc.action", "Fetch.enable", "Fetch.disable", "Network.setBypassServiceWorker", "Inspector.enable", "Target.setAutoAttach", "Runtime.runIfWaitingForDebugger"]);
     let debugger_control = set(&["Debugger.pause"]);

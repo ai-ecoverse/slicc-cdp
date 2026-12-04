@@ -166,7 +166,7 @@ fn run_picked(invocation: &Invocation, env_url: Option<&str>, picked: &mut Picke
             }
         }
     }
-    let (_, connected) = match opened {
+    let (dialed, connected) = match opened {
         Ok(pair) => pair,
         Err(message) => return picked.failed(message),
     };
@@ -175,6 +175,7 @@ fn run_picked(invocation: &Invocation, env_url: Option<&str>, picked: &mut Picke
     };
     let mut cdp = connected;
     let mut state = session::load_in(invocation.session.as_deref(), invocation.cwd.as_deref());
+    state.browser_key = Some(cdp_client::hash::sha256_hex(dialed.as_bytes()));
     let loaded_kind = state.provenance.clone();
     match saved_provenance(
         explicit,
@@ -396,9 +397,9 @@ fn cmd_close(
     } else {
         None
     };
-    let target = match indexed {
+    let (target, protected) = match indexed {
         Some(index) => match pages.get(index - 1) {
-            Some(page) => page.target_id.clone(),
+            Some(page) => (page.target_id.clone(), false),
             None => {
                 let noun = if pages.len() == 1 { "tab" } else { "tabs" };
                 return Output::err(format!(
@@ -408,18 +409,24 @@ fn cmd_close(
             }
         },
         None => match protected_tab(cdp, invocation, state, &pages) {
-            Ok(Some(target)) => target,
+            Ok(Some(target)) => (target, true),
             Ok(None) => match resolve_target(cdp, invocation, state, &pages, false) {
-                Ok(target) => target,
+                Ok(target) if !invocation.flags.contains_key("tab") && state.current.as_ref() != Some(&target)
+                    && (state.current.is_some() || !state.opened_here(&target)) => {
+                    return Output::err("Error: --tab <targetId> is required. Run 'playwright-cli tab-list' to get tab IDs.\n");
+                }
+                Ok(target) => (target, false),
                 Err(message) => return Output::err(message),
             },
             Err(message) => return Output::err(message),
         },
     };
     report.tab(&target);
+    let selection = cdp.select_playwright_tab(cdp::TabAction::Close, &target, protected);
     report.begin(cdp);
-    match browser::close_target(cdp, &target) {
+    match selection.and_then(|selected| cdp.dispatch_playwright_tab(selected)) {
         Ok(()) => {
+            state.forget_opened(&target);
             state.snapshots.remove(&target);
             session::clear_console(state, &target);
             session::clear_requests(state, &target);
@@ -568,12 +575,12 @@ fn cmd_tab_select(
             pages.len()
         ));
     };
+    let foreground = flag_true(&invocation.flags, "foreground") || flag_true(&invocation.flags, "fg");
     report.tab(&page.target_id);
+    let selection = foreground.then(|| cdp.select_playwright_tab(cdp::TabAction::Activate, &page.target_id, false));
     report.begin(cdp);
-    let foreground =
-        flag_true(&invocation.flags, "foreground") || flag_true(&invocation.flags, "fg");
-    if foreground {
-        if let Err(message) = browser::activate(cdp, &page.target_id) {
+    if let Some(selection) = selection {
+        if let Err(message) = selection.and_then(|selected| cdp.dispatch_playwright_tab(selected)) {
             return Output::err(message);
         }
     }

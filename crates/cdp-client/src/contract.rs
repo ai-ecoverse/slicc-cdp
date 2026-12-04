@@ -1,6 +1,7 @@
 pub const BROWSER_METHODS: &[&str] = &[
     "Target.getTargets",
     "Target.getTargetInfo",
+    "Target.getBrowserContexts",
     "Target.setDiscoverTargets",
     "Target.createTarget",
     "Target.attachToTarget",
@@ -431,6 +432,7 @@ mod tests {
     #[test]
     fn readme_matches_the_contract() {
         assert_eq!(readme_section("Browser-level methods"), BROWSER_METHODS);
+        assert!(contract().contains("`Target.getBrowserContexts` still lists it"));
         assert_eq!(readme_section("Browser-level events"), BROWSER_EVENTS);
         assert_eq!(readme_section("Session-level domains"), SESSION_DOMAINS);
     }
@@ -484,6 +486,25 @@ mod tests {
             })
             .map_or(lines.len(), |end| at + 1 + end);
         Some(lines[at..=end.min(lines.len() - 1)].join("\n"))
+    }
+
+    #[test]
+    fn only_tab_commands_issue_a_playwright_tab_action() {
+        let caller = "select_playwright_tab";
+        let mut count = 0;
+        for (file, source) in sources() {
+            if file == "crates/cdp-client/src/page_action.rs" { continue }
+            let calls = source.matches(caller).count();
+            assert_eq!(source.matches("dispatch_playwright_tab").count(), calls, "{file}");
+            if calls == 0 { continue }
+            assert_eq!(file, "crates/playwright-cli/src/commands.rs");
+            for (command, action) in [("cmd_close", "Close"), ("cmd_tab_select", "Activate")] {
+                let body = item_body(&source, command).unwrap();
+                assert!(body.contains(&format!("cdp.{caller}(cdp::TabAction::{action},")));
+            }
+            count += calls;
+        }
+        assert_eq!(count, 2);
     }
 
     #[test]

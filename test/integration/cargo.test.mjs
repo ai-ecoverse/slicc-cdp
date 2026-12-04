@@ -64,7 +64,10 @@ test('shipped builds resolve slicc-cdp-client without the dial guard', () => {
       { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }
     );
     assert.equal(tested.status, 0, tested.stderr);
-    assert.match(tested.stdout, /slicc-cdp-client v\S+ \(\S+\) \[dial-guard\]/);
+    assert.match(
+      tested.stdout,
+      /slicc-cdp-client v\S+ \(\S+\) \[dial-guard,playwright-tab-commands\]/
+    );
   }
 });
 

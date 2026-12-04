@@ -73,6 +73,7 @@ const events = new Set([
   'Runtime.executionContextDestroyed',
   'Runtime.executionContextsCleared',
   'Runtime.inspectRequested',
+  'ServiceWorker.workerRegistrationUpdated',
   'ServiceWorker.workerVersionUpdated',
   'Storage.cacheStorageContentUpdated',
   'Storage.cacheStorageListUpdated',
@@ -166,6 +167,77 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     assert.ok(!classified.has(event), event);
   }
   const scripted = {
+    'browser_close_parity_test.rs': {
+      sent: ['Page.getFrameTree', 'Target.closeTarget', 'Target.createTarget'],
+      events: ['Target.targetInfoChanged'],
+    },
+    'tab_control_lifetime_test.rs': {
+      sent: [
+        'Browser.cancelDownload',
+        'Page.close',
+        'Page.getFrameTree',
+        'Page.navigate',
+        'ServiceWorker.enable',
+        'ServiceWorker.stopWorker',
+        'Target.activateTarget',
+        'Target.closeTarget',
+        'Target.createTarget',
+        'Target.getTargetInfo',
+        'Target.getTargets',
+      ],
+      events: [
+        'Page.frameNavigated',
+        'Page.frameStartedNavigating',
+        'ServiceWorker.workerVersionUpdated',
+        'Target.attachedToTarget',
+        'Target.detachedFromTarget',
+        'Target.targetDestroyed',
+        'Target.targetInfoChanged',
+      ],
+    },
+    'command_ownership_test.rs': {
+      sent: [
+        'Browser.close',
+        'Browser.executeBrowserCommand',
+        'Browser.getVersion',
+        'Browser.grantPermissions',
+        'Browser.resetPermissions',
+        'Browser.setDockTile',
+        'Browser.setPermission',
+        'DOM.getDocument',
+        'Extensions.getExtensions',
+        'Extensions.loadUnpacked',
+        'Extensions.uninstall',
+        'PWA.install',
+        'PWA.launch',
+        'PWA.uninstall',
+        'Page.close',
+        'Page.getFrameTree',
+        'ServiceWorker.disable',
+        'ServiceWorker.enable',
+        'ServiceWorker.startWorker',
+        'ServiceWorker.stopAllWorkers',
+        'ServiceWorker.stopWorker',
+        'ServiceWorker.unregister',
+        'Storage.clearCookies',
+        'Target.activateTarget',
+        'Target.attachToTarget',
+        'Target.closeTarget',
+        'Target.disposeBrowserContext',
+        'Target.getTargetInfo',
+        'Target.getTargets',
+        'Tracing.end',
+        'Tracing.getCategories',
+        'Tracing.recordClockSyncMarker',
+        'Tracing.requestMemoryDump',
+        'Tracing.start',
+      ],
+      events: [
+        'ServiceWorker.workerRegistrationUpdated',
+        'ServiceWorker.workerVersionUpdated',
+        'Target.detachedFromTarget',
+      ],
+    },
     'browser_cache_test.rs': {
       sent: [
         'Network.clearBrowserCache',
@@ -173,6 +245,7 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Network.deleteCookies',
         'Network.setCacheDisabled',
         'Storage.clearCookies',
+        'Target.getBrowserContexts',
       ],
       events: ['Page.frameNavigated', 'Target.targetInfoChanged'],
     },
@@ -550,6 +623,9 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     },
   };
   const exactPeers = [
+    'browser_close_parity_test.rs',
+    'tab_control_lifetime_test.rs',
+    'command_ownership_test.rs',
     'browser_cache_test.rs',
     'iframe_error_swap_test.rs',
     'client_issued_test.rs',
@@ -557,6 +633,10 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     'pause_disable_test.rs',
   ];
   for (const file of exactPeers) assert.ok(scripted[file], `${file} needs a per-file inventory`);
+  for (const method of ['Target.createTarget', 'Target.closeTarget', 'Page.getFrameTree'])
+    assert.ok(scripted['tab_control_lifetime_test.rs'].sent.includes(method));
+  for (const method of ['Target.activateTarget', 'Target.closeTarget', 'Page.close'])
+    assert.ok(scripted['command_ownership_test.rs'].sent.includes(method));
   const treeReads = ['Page.getFrameTree', 'Page.getResourceTree'];
   const dispatch = client.split('fn tree_read(', 2)[1]?.split('\n}', 1)[0];
   assert.deepEqual(literals(dispatch ?? '').sort(), treeReads);

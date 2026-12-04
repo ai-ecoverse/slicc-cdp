@@ -37,6 +37,7 @@ path = "../../test/integration/browsers-discovery-cache.rs"
 
 [features]
 dial-guard = []
+playwright-tab-commands = []
 
 [dependencies]
 serde_json = "1"

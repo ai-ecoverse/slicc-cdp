@@ -1,9 +1,12 @@
+type TabReply = Box<dyn FnMut(&Value, &mut Value) -> Option<Value>>;
+
 struct TabsBackend {
+    reply: TabReply,
     inbox: VecDeque<String>,
     sent: std::rc::Rc<std::cell::RefCell<Vec<Value>>>,
 }
 
-const TABS: [(&str, &str, &str); 14] = [
+const TABS: [(&str, &str, &str); 15] = [
     ("P", "page", "http://127.0.0.1:8085/?code=SECRETCODE"),
     ("C", "page", "https://seven.sliccy.ai/os/callback.html"),
     ("W", "page", "https://www.sliccy.ai/?code=SECRETCODE"),
@@ -18,13 +21,14 @@ const TABS: [(&str, &str, &str); 14] = [
     ("H", "page", "http://vault.sliccy.ai:8080/"),
     ("U", "browser_ui", "chrome://omnibox-popup.top-chrome/"),
     ("T", "page", "https://example.test/"),
+    ("OTHER", "page", "https://other.example/"),
 ];
 const CLOSABLE: [&str; 4] = ["P", "C", "W", "G"];
 const KEPT: [&str; 8] = ["O", "D", "M", "L", "V", "X", "H", "N"];
 
 fn tab_info(target: &str) -> Value {
     let (id, kind, url) = TABS.iter().find(|(id, _, _)| *id == target).copied().unwrap_or(("T", "page", "https://example.test/"));
-    json!({"targetId":id,"type":kind,"url":url,"title":if id == "T" { "ordinary" } else { "SECRETTITLE" }})
+    json!({"targetId":id,"type":kind,"url":url,"title":if matches!(id, "T" | "OTHER") { "ordinary" } else { "SECRETTITLE" }})
 }
 
 impl Transport for TabsBackend {
@@ -33,12 +37,13 @@ impl Transport for TabsBackend {
         self.sent.borrow_mut().push(message.clone());
         let target = message["params"]["targetId"]
             .as_str()
-            .or_else(|| message["sessionId"].as_str().and_then(|session| session.strip_prefix('S')))
+            .or_else(|| message["sessionId"].as_str().and_then(|session| session.strip_prefix('S')?.split(':').next()))
             .unwrap_or("T");
-        let result = match message["method"].as_str().unwrap() {
+        let mut result = match message["method"].as_str().unwrap() {
+            "Target.getTargetInfo" if message["params"]["targetId"].is_null() && message["sessionId"].is_null() => json!({"targetInfo":{"targetId":"B","type":"browser","url":""}}),
             "Target.getTargetInfo" => json!({"targetInfo":tab_info(target)}),
             "Target.getTargets" => json!({"targetInfos":Value::Array(TABS.iter().map(|(id, _, _)| tab_info(id)).collect())}),
-            "Target.attachToTarget" => json!({"sessionId":format!("S{target}")}),
+            "Target.attachToTarget" => json!({"sessionId":format!("S{target}:{}", self.sent.borrow().len())}),
             "Page.getFrameTree" => {
                 let info = tab_info(target);
                 let url = info["url"].as_str().unwrap_or("");
@@ -48,6 +53,7 @@ impl Transport for TabsBackend {
             "Target.detachFromTarget" => json!({}),
             _ => json!({}),
         };
+        if let Some(event) = (self.reply)(&message, &mut result) { self.inbox.push_back(event.to_string()); }
         self.inbox.push_back(json!({"id":message["id"],"result":result}).to_string());
         Ok(())
     }
@@ -58,8 +64,12 @@ impl Transport for TabsBackend {
 }
 
 fn tabs_client() -> (Cdp, std::rc::Rc<std::cell::RefCell<Vec<Value>>>) {
+    tabs_with_reply(|_, _| None)
+}
+
+fn tabs_with_reply(reply: impl FnMut(&Value, &mut Value) -> Option<Value> + 'static) -> (Cdp, std::rc::Rc<std::cell::RefCell<Vec<Value>>>) {
     let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    let mut cdp = Cdp::from_transport(Box::new(TabsBackend { inbox: VecDeque::new(), sent: std::rc::Rc::clone(&sent) }));
+    let mut cdp = Cdp::from_transport(Box::new(TabsBackend { reply: Box::new(reply), inbox: VecDeque::new(), sent: std::rc::Rc::clone(&sent) }));
     cdp.protect_origins(&["http://127.0.0.1:8085"]);
     (cdp, sent)
 }
@@ -76,6 +86,7 @@ enum ProbeMode {
 }
 
 struct CloseProbe {
+    browser_route: bool,
     inbox: VecDeque<String>,
     sent: std::rc::Rc<std::cell::RefCell<Vec<Value>>>,
     info: std::rc::Rc<std::cell::RefCell<Value>>,
@@ -130,6 +141,8 @@ impl Transport for CloseProbe {
             ProbeMode::Ok => {}
         }
         let result = match method {
+            "Target.createTarget" if self.browser_route => json!({"targetId":"T"}),
+            "Target.getTargetInfo" if self.browser_route && message["sessionId"].is_null() && message["params"]["targetId"].is_null() => json!({"targetInfo":{"targetId":"B","type":"browser","url":""}}),
             "Target.getTargetInfo" => {
                 let queued = self.info_queue.borrow_mut().pop_front();
                 let target_info = queued.unwrap_or_else(|| self.info.borrow().clone());
@@ -160,7 +173,7 @@ fn close_probe(url: &str) -> (Cdp, std::rc::Rc<std::cell::RefCell<Vec<Value>>>, 
     (cdp, sent, info, frame)
 }
 
-fn close_probe_modes(url: &str) -> (
+type CloseProbeModes = (
     Cdp,
     std::rc::Rc<std::cell::RefCell<Vec<Value>>>,
     std::rc::Rc<std::cell::RefCell<Value>>,
@@ -171,7 +184,13 @@ fn close_probe_modes(url: &str) -> (
     std::rc::Rc<std::cell::RefCell<usize>>,
     std::rc::Rc<std::cell::RefCell<Option<Value>>>,
     std::rc::Rc<std::cell::RefCell<Option<Value>>>,
-) {
+);
+
+fn close_probe_modes(url: &str) -> CloseProbeModes {
+    close_probe_route(url, false)
+}
+
+fn close_probe_route(url: &str, browser_route: bool) -> CloseProbeModes {
     let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let info = std::rc::Rc::new(std::cell::RefCell::new(json!({"targetId":"T","type":"page","url":url,"title":"SECRETTITLE"})));
     let frame = std::rc::Rc::new(std::cell::RefCell::new(json!({"id":"F","url":url,"securityOrigin":origin_of(url),"loaderId":"L"})));
@@ -194,6 +213,7 @@ fn close_probe_modes(url: &str) -> (
         info_queue: std::rc::Rc::clone(&info_queue),
         frame_changed: std::rc::Rc::clone(&frame_changed),
         opener: std::rc::Rc::clone(&opener),
+        browser_route,
     }));
     cdp.protect_origins(&["http://127.0.0.1:8085"]);
     (cdp, sent, info, frame, info_mode, frame_mode, attach_mode, frame_fails, frame_changed, opener)
@@ -231,6 +251,7 @@ fn close_probe_queue(url: &str) -> (
         info_queue: std::rc::Rc::clone(&info_queue),
         frame_changed: std::rc::Rc::clone(&frame_changed),
         opener: std::rc::Rc::clone(&opener),
+        browser_route: false,
     }));
     cdp.protect_origins(&["http://127.0.0.1:8085"]);
     (cdp, sent, frame, frame_mode, attach_mode, frame_fails, frame_changed, info_queue)
@@ -289,7 +310,7 @@ fn a_protected_tab_can_be_closed_but_not_reached() {
 }
 
 #[test]
-fn a_protected_tab_found_only_by_id_can_be_closed() {
+fn a_browser_route_can_close_an_eligible_protected_tab_found_only_by_id() {
     let (mut cdp, sent) = tabs_client();
     cdp.protect_target("P");
     assert!(!cdp.targets.get("P").is_some());

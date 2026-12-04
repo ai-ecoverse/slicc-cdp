@@ -388,7 +388,7 @@ mod tests {
         ));
         for line in [
             "  open [url]                  open the browser",
-            "  close                       close the browser",
+            "  close                       close the selected tab",
             "  goto <url>                  navigate to a url",
             "  navigate <url>              navigate to a url",
             "  type <text>                 type text into editable element",
@@ -507,8 +507,8 @@ mod tests {
         );
         assert_page(
             "close",
-            "playwright-cli close \n\nClose the browser\n",
-            &[],
+            "playwright-cli close \n\nClose the selected tab\n",
+            &["closing requires --tab <targetId> unless the only listed tab has an opening record for this CLI session on this endpoint", "If the saved current tab is stale, closing is refused instead of selecting another tab."],
             &["-s="],
         );
         assert_page(
@@ -593,7 +593,7 @@ mod tests {
         assert_page(
             "tab-close",
             "playwright-cli tab-close [index]\n\nClose a browser tab\n",
-            &["  [index]                     tab index. if omitted, current tab is closed."],
+            &["closing requires --tab <targetId> unless the only listed tab has an opening record for this CLI session on this endpoint", "If the saved current tab is stale, closing is refused instead of selecting another tab.", "  [index]                     tab index. if omitted, use --tab or the saved current tab."],
             &[],
         );
 

@@ -3,6 +3,8 @@ use crate::spec::{self, Spec};
 #[cfg(test)]
 pub const UPSTREAM_PLAYWRIGHT_CLI: &str = "0.1.22";
 
+const IMPLICIT_CLOSE: &str = "Without an ID, index or saved current tab, closing requires --tab <targetId> unless the only listed tab has an opening record for this CLI session on this endpoint (up to 4096 saved records). If the saved current tab is stale, closing is refused instead of selecting another tab.";
+
 pub fn global_help() -> String {
     let mut lines = vec![
         "playwright-cli - run playwright mcp commands from terminal".to_string(),
@@ -28,7 +30,7 @@ pub fn global_help() -> String {
         String::new(),
         "Core:".to_string(),
         row("open [url]", "open the browser"),
-        row("close", "close the browser"),
+        row("close", "close the selected tab"),
         row("goto <url>", "navigate to a url"),
         row("navigate <url>", "navigate to a url"),
         row("type <text>", "type text into editable element"),
@@ -330,7 +332,7 @@ fn implemented_page(name: &str) -> Option<String> {
                 ("--profile", "filesystem path that replaces the shared profile directory. it is not a profile name."),
             ],
         ),
-        "close" => page("close ", &["Close the browser"], &[], &[]),
+        "close" => page("close ", &["Close the selected tab", IMPLICIT_CLOSE], &[], &[("--tab <targetId>", "close the named tab instead of the saved current tab")]),
         "goto" => page(
             "goto <url>",
             &["Navigate to a URL"],
@@ -455,9 +457,9 @@ fn implemented_page(name: &str) -> Option<String> {
         ),
         "tab-close" => page(
             "tab-close [index]",
-            &["Close a browser tab"],
-            &[("[index]", "tab index. if omitted, current tab is closed.")],
-            &[],
+            &["Close a browser tab", IMPLICIT_CLOSE],
+            &[("[index]", "tab index. if omitted, use --tab or the saved current tab.")],
+            &[("--tab <targetId>", "close the named tab instead of using an index")],
         ),
         "console" => page(
             "console [min-level]",

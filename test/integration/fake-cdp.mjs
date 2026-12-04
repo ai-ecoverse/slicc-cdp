@@ -174,10 +174,10 @@ export async function fakeCdp({
     type: target.type ?? 'page',
     ...(target.openerId ? { openerId: target.openerId } : {}),
     url: target.url,
-    title: target.url,
+    title: target.title ?? target.url,
     attached: false,
     canAccessOpener: false,
-    browserContextId: 'CTX',
+    browserContextId: target.browserContextId ?? 'CTX',
     ...(target.parentFrameId ? { parentFrameId: target.parentFrameId } : {}),
   });
   const serve = (handler) => (tls ? createSecureServer(tls, handler) : createServer(handler));
@@ -287,6 +287,8 @@ export async function fakeCdp({
         case 'Target.getTargets':
           return answer({ targetInfos: targets.map(info) });
         case 'Target.getTargetInfo': {
+          if (!sessionId && params.targetId === undefined)
+            return answer({ targetInfo: { targetId: 'BROWSER', type: 'browser', url: '' } });
           const found =
             targets.find((item) => item.targetId === params.targetId) ??
             (childFrames.some((child) => child.frame.id === params.targetId) ? undefined : target);

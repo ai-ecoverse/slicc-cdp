@@ -78,6 +78,9 @@ export async function exercise(run, { jkt, calls }, { leaseKernel = false } = {}
     ['--lease', 'L1', 'snapshot', '--tab', 'T'],
     ['--lease', 'L1', 'upgrade'],
     ['--lease', 'L1', 'tab-list'],
+    ['close', '--tab', 'EXISTING'],
+    ['tab-close', '1'],
+    ['tab-select', '1', '--foreground'],
     ['--cdp', 'auto', '--lease', 'L1', 'snapshot'],
     ['snapshot'],
   ]) {

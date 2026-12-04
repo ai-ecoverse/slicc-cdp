@@ -40,13 +40,16 @@ struct AbsenceCheck {
 }
 
 #[derive(Default)]
+struct Revision { info: u64, action: u64, location: u64 }
+
+#[derive(Default)]
 pub(super) struct Targets {
     infos: BTreeMap<String, Value>,
     absence_checks: BTreeMap<String, AbsenceCheck>,
     changed: BTreeSet<String>,
     lifetimes: BTreeMap<String, u64>,
     next_lifetime: u64,
-    revisions: BTreeMap<String, u64>,
+    revisions: BTreeMap<String, Revision>,
     verdicts: RefCell<BTreeMap<String, (String, Verdicts)>>,
 }
 
@@ -84,8 +87,14 @@ impl Targets {
             self.next_lifetime += 1;
             self.lifetimes.insert(key.clone(), self.next_lifetime);
         }
-        if self.infos.get(&key).is_none_or(|old| ["url", "title", "type", "parentFrameId", "openerId", "openerFrameId", "browserContextId"].iter().any(|k| old.get(k) != info.get(k))) {
-            *self.revisions.entry(key.clone()).or_default() += 1;
+        let old = self.infos.get(&key);
+        let identity_changed = old.is_none_or(|record| ["type", "parentFrameId", "openerId", "openerFrameId", "browserContextId"].iter().any(|k| record.get(k) != info.get(k)));
+        let url_changed = old.is_none_or(|record| record.get("url") != info.get("url"));
+        if identity_changed || url_changed || old.is_some_and(|record| record.get("title") != info.get("title")) {
+            let revision = self.revisions.entry(key.clone()).or_default();
+            revision.info += 1;
+            if identity_changed { revision.action += 1; }
+            if url_changed { revision.location += 1; }
         }
         self.changed.insert(key.clone());
         self.infos.insert(key, info)
@@ -103,7 +112,15 @@ impl Targets {
         previous
     }
 
-    pub(super) fn revision(&self, key: &str) -> u64 { self.revisions.get(key).copied().unwrap_or(0) }
+    pub(super) fn revision(&self, key: &str) -> u64 { self.revisions.get(key).map_or(0, |r| r.info) }
+
+    pub(super) fn note_action_boundary(&mut self, target: &str) {
+        if let Some(revision) = self.revisions.get_mut(target) { revision.action += 1; }
+    }
+
+    pub(super) fn action_revision(&self, key: &str) -> u64 { self.revisions.get(key).map_or(0, |r| r.action) }
+
+    pub(super) fn location_revision(&self, key: &str) -> u64 { self.revisions.get(key).map_or(0, |r| r.location) }
 
     pub(super) fn lifetime(&self, key: &str) -> Option<u64> {
         self.lifetimes.get(key).copied()
