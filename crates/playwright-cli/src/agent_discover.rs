@@ -102,6 +102,7 @@ const PAYMENT_EVENTS_PER_TAB: usize = 50;
 
 struct PendingBody {
     session_id: String,
+    page: String,
     url: String,
     headers: Vec<(String, String)>,
 }
@@ -114,7 +115,12 @@ struct Payments {
     answered: BTreeSet<(String, String)>,
 }
 
+#[path = "discover_documents.rs"]
+mod documents;
+use documents::Documents;
+
 struct SessionState {
+    documents: Documents,
     target_id: String,
     top_frame_id: Option<String>,
     page_url: String,
@@ -239,23 +245,8 @@ pub fn run(invocation: &Invocation, cdp_env: Option<&str>) -> Output {
             cdp::detach(&mut cdp, &session);
             return Output::err(message);
         }
-        let frame_tree = cdp
-            .call("Page.getFrameTree", json!({}), Some(&session))
-            .ok()
-            .and_then(|result| {
-                result
-                    .pointer("/frameTree/frame/id")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-            });
-        state.sessions.insert(
-            session.clone(),
-            SessionState {
-                target_id: target.clone(),
-                top_frame_id: frame_tree,
-                page_url: String::new(),
-            },
-        );
+        let attached = attached_session(&mut cdp, &session, &target, "");
+        state.sessions.insert(session.clone(), attached);
         if let Err(message) = cdp.call(
             "Page.navigate",
             json!({ "url": url }),
@@ -337,7 +328,9 @@ pub fn run(invocation: &Invocation, cdp_env: Option<&str>) -> Output {
                     output.push_str(&run_probes(&mut cdp, &mut state, &session, &origin));
                 }
                 if state.follow_mode {
-                    output.push_str(&follow_links(&mut cdp, &mut state, &session));
+                    if let Some(frame) = frame_tree_result.as_ref().and_then(|r| r.pointer("/frameTree/frame")) {
+                        output.push_str(&follow_links(&mut cdp, &mut state, &session, frame));
+                    }
                 }
                 break;
             }
@@ -361,23 +354,8 @@ pub fn run(invocation: &Invocation, cdp_env: Option<&str>) -> Output {
         }
         if let Ok(session) = cdp::attach(&mut cdp, &page.target_id) {
             if setup_session(&mut cdp, &session).is_ok() {
-                let frame_tree = cdp
-                    .call("Page.getFrameTree", json!({}), Some(&session))
-                    .ok()
-                    .and_then(|result| {
-                        result
-                            .pointer("/frameTree/frame/id")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                    });
-                state.sessions.insert(
-                    session,
-                    SessionState {
-                        target_id: page.target_id.clone(),
-                        top_frame_id: frame_tree,
-                        page_url: page.url.clone(),
-                    },
-                );
+                let attached = attached_session(&mut cdp, &session, &page.target_id, &page.url);
+                state.sessions.insert(session, attached);
             }
         }
     }
@@ -601,6 +579,18 @@ fn resolve_once_tab(
     }
 }
 
+fn attached_session(cdp: &mut Cdp, session: &str, target: &str, page_url: &str) -> SessionState {
+    let tree = cdp.call("Page.getFrameTree", json!({}), Some(session)).unwrap_or_default();
+    let mut documents = Documents::default();
+    documents.tree(&tree["frameTree"]);
+    SessionState {
+        documents,
+        target_id: target.into(),
+        top_frame_id: tree.pointer("/frameTree/frame/id").and_then(Value::as_str).map(str::to_owned),
+        page_url: page_url.into(),
+    }
+}
+
 fn setup_session(cdp: &mut Cdp, session: &str) -> Result<(), String> {
     cdp.call("Page.enable", json!({}), Some(session))?;
     cdp.call("Network.enable", json!({}), Some(session))?;
@@ -609,37 +599,34 @@ fn setup_session(cdp: &mut Cdp, session: &str) -> Result<(), String> {
 }
 
 fn process_events(cdp: &mut Cdp, state: &mut WatcherState) -> String {
-    let mut output = String::new();
-    let events: Vec<Value> = cdp.events()[state.event_cursor..].to_vec();
+    let events = cdp.events()[state.event_cursor..].to_vec();
     state.event_cursor = cdp.events().len();
-    for event in &events {
+    process_event_batch(cdp, state, &events)
+}
+
+fn process_event_batch(cdp: &mut Cdp, state: &mut WatcherState, events: &[Value]) -> String {
+    let mut output = String::new();
+    for event in events {
         let method = event
             .get("method")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let session_id = event
-            .get("sessionId")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let params = event.get("params").cloned().unwrap_or(Value::Null);
+        let params = &event["params"];
 
         match method {
-            "Page.frameNavigated" => {
-                handle_frame_navigated(state, session_id, &params);
-            }
             "Target.targetCreated" => {
-                handle_target_created(cdp, state, &params);
+                handle_target_created(cdp, state, params);
             }
             "Target.targetInfoChanged" => {
-                handle_target_info_changed(cdp, state, &params);
+                retire_protected_target(cdp, state, &params["targetInfo"]);
             }
             "Target.targetDestroyed" => {
-                handle_target_destroyed(state, &params);
+                handle_target_destroyed(state, params);
             }
             _ => {}
         }
     }
-    for event in &events {
+    for event in events {
         let method = event
             .get("method")
             .and_then(|v| v.as_str())
@@ -648,23 +635,34 @@ fn process_events(cdp: &mut Cdp, state: &mut WatcherState) -> String {
             .get("sessionId")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let params = event.get("params").cloned().unwrap_or(Value::Null);
+        let params = &event["params"];
 
-        let request = request_key(state, session_id, &params);
         match method {
+            "Target.targetInfoChanged" => update_target_url(state, &params["targetInfo"]),
+            "Page.frameNavigated" => handle_frame_navigated(state, session_id, params),
+            "Page.frameDetached" => {
+                if let Some(sess) = state.sessions.get_mut(session_id) {
+                    sess.documents.detach(params);
+                }
+            }
             "Network.requestWillBeSent" => {
-                state.payments.inflight.entry(request).or_insert_with(|| session_id.to_string());
+                if let Some(sess) = state.sessions.get_mut(session_id) {
+                    sess.documents.request(params);
+                }
+                let key = request_key(state, session_id, params);
+                state.payments.inflight.entry(key).or_insert_with(|| session_id.to_string());
             }
             "Network.responseReceived" => {
-                output.push_str(&handle_response(cdp, state, session_id, &params));
+                output.push_str(&handle_response(cdp, state, session_id, params));
             }
-            "Network.loadingFinished" => {
-                let reader = state.payments.inflight.remove(&request);
-                output.push_str(&handle_payment_body(cdp, state, session_id, &params, reader, true));
-            }
-            "Network.loadingFailed" => {
-                let reader = state.payments.inflight.remove(&request);
-                output.push_str(&handle_payment_body(cdp, state, session_id, &params, reader, false));
+            "Network.loadingFinished" | "Network.loadingFailed" => {
+                if let Some(sess) = state.sessions.get_mut(session_id) {
+                    sess.documents.finish(params);
+                }
+                let key = request_key(state, session_id, params);
+                let reader = state.payments.inflight.remove(&key);
+                let finished = method == "Network.loadingFinished";
+                output.push_str(&handle_payment_body(cdp, state, session_id, params, reader, finished));
             }
             _ => {}
         }
@@ -678,8 +676,9 @@ fn handle_frame_navigated(state: &mut WatcherState, session_id: &str, params: &V
     let parent_id = frame.get("parentId").and_then(|v| v.as_str());
     let url = frame.get("url").and_then(|v| v.as_str()).unwrap_or("");
 
-    if parent_id.is_none() {
-        if let Some(sess) = state.sessions.get_mut(session_id) {
+    if let Some(sess) = state.sessions.get_mut(session_id) {
+        sess.documents.frame(frame);
+        if parent_id.is_none() {
             sess.top_frame_id = Some(frame_id.to_string());
             sess.page_url = url.to_string();
         }
@@ -697,38 +696,14 @@ fn handle_target_created(cdp: &mut Cdp, state: &mut WatcherState, params: &Value
     }
     if let Ok(session) = cdp::attach(cdp, target_id) {
         if setup_session(cdp, &session).is_ok() {
-            let frame_tree = cdp
-                .call("Page.getFrameTree", json!({}), Some(&session))
-                .ok()
-                .and_then(|result| {
-                    result
-                        .pointer("/frameTree/frame/id")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                });
-            state.sessions.insert(
-                session,
-                SessionState {
-                    target_id: target_id.to_string(),
-                    top_frame_id: frame_tree,
-                    page_url: info
-                        .get("url")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                },
-            );
+            let attached = attached_session(cdp, &session, target_id, info["url"].as_str().unwrap_or_default());
+            state.sessions.insert(session, attached);
         }
     }
 }
 
-fn handle_target_info_changed(cdp: &mut Cdp, state: &mut WatcherState, params: &Value) {
-    let Some(info) = params.get("targetInfo") else { return };
-    let target_id = info
-        .get("targetId")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
+fn retire_protected_target(cdp: &mut Cdp, state: &mut WatcherState, info: &Value) {
+    let Some(target_id) = info["targetId"].as_str() else { return };
     if cdp.is_protected_target(target_id) {
         let sessions_to_remove: Vec<String> = state
             .sessions
@@ -740,12 +715,14 @@ fn handle_target_info_changed(cdp: &mut Cdp, state: &mut WatcherState, params: &
             cdp::detach(cdp, &sid);
             state.sessions.remove(&sid);
         }
-    } else {
-        for (_, sess) in state.sessions.iter_mut() {
-            if sess.target_id == target_id {
-                sess.page_url = url.to_string();
-            }
-        }
+    }
+}
+
+fn update_target_url(state: &mut WatcherState, info: &Value) {
+    let Some(target_id) = info["targetId"].as_str() else { return };
+    let url = info["url"].as_str().unwrap_or_default();
+    for sess in state.sessions.values_mut().filter(|s| s.target_id == target_id) {
+        sess.page_url = url.into();
     }
 }
 
@@ -828,6 +805,7 @@ fn handle_response(
         .unwrap_or("");
 
     let is_top_frame_document = resource_type == "Document"
+        && !frame_id.is_empty()
         && state
             .sessions
             .get(session_id)
@@ -881,7 +859,7 @@ fn handle_response(
         None => return output,
     };
     let target_id = sess.target_id.clone();
-    let page_url = sess.page_url.clone();
+    let page_url = sess.documents.page(params).filter(|page| !cdp.guard().url(page)).unwrap_or_default().to_owned();
 
     let headers: Vec<(String, String)> = headers_obj
         .iter()
@@ -961,7 +939,7 @@ fn handle_response(
 
     if status == 402 {
         let request_id = params.get("requestId").and_then(|v| v.as_str()).unwrap_or("");
-        output.push_str(&handle_payment(state, session_id, request_id, &url, headers.clone()));
+        output.push_str(&handle_payment(state, session_id, request_id, &url, &page_url, headers.clone()));
     }
 
     let response_signals = classify_response(status, &headers, Some(&url));
@@ -1023,6 +1001,7 @@ fn handle_payment(
     session_id: &str,
     request_id: &str,
     url: &str,
+    page: &str,
     headers: Vec<(String, String)>,
 ) -> String {
     if !state.sessions.contains_key(session_id) {
@@ -1035,13 +1014,14 @@ fn handle_payment(
     let classification = classify_payment(&headers, url);
     let mut output = String::new();
     for signal in classification.signals {
-        output.push_str(&emit_payment(state, session_id, url, signal));
+        output.push_str(&emit_payment(state, session_id, url, page, signal));
     }
     if classification.read_body && !request_id.is_empty() {
         state.payments.pending.insert(
             key,
             PendingBody {
                 session_id: session_id.to_string(),
+                page: page.into(),
                 url: url.to_string(),
                 headers,
             },
@@ -1083,7 +1063,7 @@ fn handle_payment_body(
         None
     };
     match classify_x402_body(body.as_deref(), &pending.headers, &pending.url) {
-        Some(signal) => emit_payment(state, &pending.session_id, &pending.url, signal),
+        Some(signal) => emit_payment(state, &pending.session_id, &pending.url, &pending.page, signal),
         None => String::new(),
     }
 }
@@ -1101,7 +1081,7 @@ fn response_text(result: &Value) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn emit_payment(state: &mut WatcherState, session_id: &str, url: &str, signal: PaymentSignal) -> String {
+fn emit_payment(state: &mut WatcherState, session_id: &str, url: &str, page: &str, signal: PaymentSignal) -> String {
     let Some(origin) = extract_origin(url) else {
         return String::new();
     };
@@ -1109,7 +1089,6 @@ fn emit_payment(state: &mut WatcherState, session_id: &str, url: &str, signal: P
         return String::new();
     };
     let target_id = sess.target_id.clone();
-    let page_url = sess.page_url.clone();
     if !state.dedup.is_new(&origin, &signal.standard, &signal.resource) {
         return String::new();
     }
@@ -1130,7 +1109,7 @@ fn emit_payment(state: &mut WatcherState, session_id: &str, url: &str, signal: P
         origin,
         url: url.to_string(),
         via: Via::Response,
-        page: page_url,
+        page: page.into(),
         target_id,
         status,
         summary: signal.summary,
@@ -1815,23 +1794,8 @@ fn attach_new_targets(cdp: &mut Cdp, state: &mut WatcherState) {
         }
         if let Ok(session) = cdp::attach(cdp, &page.target_id) {
             if setup_session(cdp, &session).is_ok() {
-                let frame_tree = cdp
-                    .call("Page.getFrameTree", json!({}), Some(&session))
-                    .ok()
-                    .and_then(|result| {
-                        result
-                            .pointer("/frameTree/frame/id")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                    });
-                state.sessions.insert(
-                    session,
-                    SessionState {
-                        target_id: page.target_id.clone(),
-                        top_frame_id: frame_tree,
-                        page_url: page.url.clone(),
-                    },
-                );
+                let attached = attached_session(cdp, &session, &page.target_id, &page.url);
+                state.sessions.insert(session, attached);
             }
         }
     }
@@ -2058,61 +2022,21 @@ fn follow_links(
     cdp: &mut Cdp,
     state: &mut WatcherState,
     session_id: &str,
+    frame: &Value,
 ) -> String {
     let mut output = String::new();
-    let sess = match state.sessions.get(session_id) {
-        Some(s) => s,
-        None => return output,
-    };
-    let frame_id = match &sess.top_frame_id {
-        Some(id) => id.clone(),
-        None => return output,
-    };
-    let page_url = sess.page_url.clone();
+    let Some(sess) = state.sessions.get(session_id) else { return output };
+    let Some(response) = documents::document_response(cdp.events(), session_id, frame) else { return output };
+    let Some(page_url) = response["url"].as_str() else { return output };
+    let Some(origin) = extract_origin(page_url) else { return output };
+    if cdp.guard().url(page_url) { return output }
+    let Ok(base) = Url::parse(page_url) else { return output };
+    let frame_id = frame["id"].as_str().unwrap_or_default().to_owned();
+    let page_url = page_url.to_owned();
     let target_id = sess.target_id.clone();
-    let origin = extract_origin(&page_url).unwrap_or_default();
-    if origin.is_empty() {
-        return output;
-    }
-
-    let link_header_raw = {
-        let mut raw = String::new();
-        for event in cdp.events().iter().rev().take(200) {
-            let method = event.get("method").and_then(|v| v.as_str()).unwrap_or("");
-            if method != "Network.responseReceived" {
-                continue;
-            }
-            let sid = event.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
-            if sid != session_id {
-                continue;
-            }
-            let resp = event.get("params")
-                .and_then(|p| p.get("response"));
-            if let Some(resp) = resp {
-                if let Some(headers) = resp.get("headers").and_then(|h| h.as_object()) {
-                    for (name, val) in headers {
-                        if name.eq_ignore_ascii_case("link") {
-                            if !raw.is_empty() {
-                                raw.push('\n');
-                            }
-                            raw.push_str(val.as_str().unwrap_or(""));
-                        }
-                    }
-                }
-            }
-            break;
-        }
-        raw
-    };
-
-    if link_header_raw.is_empty() {
-        return output;
-    }
-
-    let base = match Url::parse(&page_url) {
-        Ok(b) => b,
-        Err(_) => return output,
-    };
+    let link_header_raw = response["headers"].as_object().into_iter().flatten()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("link"))
+        .filter_map(|(_, value)| value.as_str()).collect::<Vec<_>>().join("\n");
     let links = parse_link_header(&link_header_raw, &base);
     let followable: Vec<_> = links.iter()
         .filter(|l| {
@@ -2707,6 +2631,7 @@ mod tests {
         state.sessions.insert(
             "S1".to_string(),
             SessionState {
+                documents: Documents::default(),
                 target_id: "T1".to_string(),
                 top_frame_id: Some("F1".to_string()),
                 page_url: "about:blank".to_string(),
@@ -2743,6 +2668,7 @@ mod tests {
         state.sessions.insert(
             "S1".to_string(),
             SessionState {
+                documents: Documents::default(),
                 target_id: "T1".to_string(),
                 top_frame_id: Some("F1".to_string()),
                 page_url: "https://example.com/".to_string(),
@@ -2831,6 +2757,7 @@ mod tests {
         state.sessions.insert(
             "S1".to_string(),
             SessionState {
+                documents: Documents::default(),
                 target_id: "T1".to_string(),
                 top_frame_id: Some("F1".to_string()),
                 page_url: "https://example.com/".to_string(),
@@ -2867,6 +2794,7 @@ mod tests {
         state.sessions.insert(
             "S1".to_string(),
             SessionState {
+                documents: Documents::default(),
                 target_id: "T1".to_string(),
                 top_frame_id: Some("F1".to_string()),
                 page_url: "https://example.com/".to_string(),
@@ -2903,6 +2831,7 @@ mod tests {
         state.sessions.insert(
             "S1".to_string(),
             SessionState {
+                documents: Documents::default(),
                 target_id: "T1".to_string(),
                 top_frame_id: Some("F1".to_string()),
                 page_url: "https://example.com/".to_string(),
@@ -2952,6 +2881,7 @@ mod tests {
             state.sessions.insert(
                 "S1".to_string(),
                 SessionState {
+                    documents: Documents::default(),
                     target_id: "T1".to_string(),
                     top_frame_id: Some("F1".to_string()),
                     page_url: format!("{origin}/"),
@@ -4030,6 +3960,7 @@ mod tests {
         state.sessions.insert(
             "S1".to_string(),
             SessionState {
+                documents: Documents::default(),
                 target_id: "T1".to_string(),
                 top_frame_id: Some("F1".to_string()),
                 page_url: "https://example.com/".to_string(),
@@ -4071,6 +4002,7 @@ mod tests {
         state.sessions.insert(
             "S1".to_string(),
             SessionState {
+                documents: Documents::default(),
                 target_id: "T1".to_string(),
                 top_frame_id: Some("F1".to_string()),
                 page_url: "https://example.com/".to_string(),
@@ -4110,6 +4042,7 @@ mod tests {
         state.sessions.insert(
             "S1".to_string(),
             SessionState {
+                documents: Documents::default(),
                 target_id: "T1".to_string(),
                 top_frame_id: Some("F1".to_string()),
                 page_url: "https://example.com/".to_string(),
@@ -4148,6 +4081,7 @@ mod tests {
         state.sessions.insert(
             "S1".to_string(),
             SessionState {
+                documents: Documents::default(),
                 target_id: "T1".to_string(),
                 top_frame_id: Some("F1".to_string()),
                 page_url: "https://example.com/".to_string(),
@@ -4207,6 +4141,7 @@ mod tests {
         state.sessions.insert(
             "S1".to_string(),
             SessionState {
+                documents: Documents::default(),
                 target_id: "T1".to_string(),
                 top_frame_id: Some("F1".to_string()),
                 page_url: "https://example.com/".to_string(),
@@ -4250,6 +4185,7 @@ mod tests {
         state.sessions.insert(
             "S1".to_string(),
             SessionState {
+                documents: Documents::default(),
                 target_id: "T1".to_string(),
                 top_frame_id: Some("F1".to_string()),
                 page_url: "https://example.com/".to_string(),
@@ -4449,6 +4385,7 @@ mod tests {
         state.sessions.insert(
             "S1".to_string(),
             SessionState {
+                documents: Documents::default(),
                 target_id: "T1".to_string(),
                 top_frame_id: Some("F1".to_string()),
                 page_url: "https://example.com/".to_string(),
@@ -4488,6 +4425,7 @@ mod tests {
         state.sessions.insert(
             "S1".to_string(),
             SessionState {
+                documents: Documents::default(),
                 target_id: "T1".to_string(),
                 top_frame_id: Some("F1".to_string()),
                 page_url: "https://example.com/".to_string(),
@@ -4530,6 +4468,7 @@ mod tests {
         state.sessions.insert(
             "S1".to_string(),
             SessionState {
+                documents: Documents::default(),
                 target_id: "T1".to_string(),
                 top_frame_id: Some("F1".to_string()),
                 page_url: "https://example.com/".to_string(),
@@ -4566,6 +4505,7 @@ mod tests {
         state.sessions.insert(
             "S1".to_string(),
             SessionState {
+                documents: Documents::default(),
                 target_id: "T1".to_string(),
                 top_frame_id: Some("F1".to_string()),
                 page_url: "https://example.com/".to_string(),
@@ -4609,6 +4549,7 @@ mod tests {
         state.sessions.insert(
             "S1".to_string(),
             SessionState {
+                documents: Documents::default(),
                 target_id: "T1".to_string(),
                 top_frame_id: Some("F1".to_string()),
                 page_url: "https://example.com/".to_string(),
@@ -4653,6 +4594,7 @@ mod tests {
         state.sessions.insert(
             "S1".to_string(),
             SessionState {
+                documents: Documents::default(),
                 target_id: "T1".to_string(),
                 top_frame_id: Some("F1".to_string()),
                 page_url: "https://example.com/".to_string(),
@@ -4694,6 +4636,7 @@ mod tests {
         state.sessions.insert(
             "S1".to_string(),
             SessionState {
+                documents: Documents::default(),
                 target_id: "T1".to_string(),
                 top_frame_id: Some("F1".to_string()),
                 page_url: "https://example.com/".to_string(),
@@ -4731,6 +4674,7 @@ mod tests {
         state.sessions.insert(
             "S1".to_string(),
             SessionState {
+                documents: Documents::default(),
                 target_id: "T1".to_string(),
                 top_frame_id: Some("F1".to_string()),
                 page_url: "https://example.com/".to_string(),
@@ -4867,11 +4811,14 @@ mod tests {
         json!({ "result": { "type": "string", "value": json!({ "status": status, "ct": ct, "body": body }).to_string() } })
     }
 
+    include!("discover_header_pages_test.rs");
+
     fn nlweb_state() -> WatcherState {
         let mut sessions = BTreeMap::new();
         sessions.insert(
             "S1".to_string(),
             SessionState {
+                documents: Documents::default(),
                 target_id: "T1".into(),
                 top_frame_id: Some("F1".into()),
                 page_url: "https://example.com/".into(),
@@ -5019,20 +4966,29 @@ mod tests {
         let link = json!({
             "method": "Network.responseReceived",
             "sessionId": "S1",
-            "params": { "response": { "headers": { "Link": "</.well-known/ard.json>; rel=\"ard\"" } } }
+            "params": { "type": "Document", "frameId": "F1", "loaderId": "L", "response": { "url": "https://example.com/catalog-page", "headers": { "Link": "</.well-known/ard.json>; rel=\"ard\"" } } }
         });
+        let mut child = link.clone();
+        child["params"]["frameId"] = json!("FCHILD");
+        child["params"]["response"] = json!({"url":"https://child.test/", "headers":{}});
         let replies = [
             json!({ "targetInfo": { "targetId": "F1", "type": "page", "url": "https://example.com/" } }),
             json!({ "executionContextId": 7 }),
             fetched(200, "application/json", &catalog),
         ];
-        let incoming = std::collections::VecDeque::from([link.to_string()]);
+        let incoming = std::collections::VecDeque::from([link.to_string(), child.to_string()]);
         let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let mut cdp = crate::document_client::client(Box::new(ScriptedTransport { incoming, replies: replies.into(), target_info: None, sent }), "S1");
         cdp.pump(Instant::now()).unwrap();
+        cdp.pump(Instant::now()).unwrap();
         let mut state = nlweb_state();
-        let output = follow_links(&mut cdp, &mut state, "S1");
-        assert!(output.lines().any(|l| l.contains(r#""standard":"nlweb""#) && l.contains(r#""via":"catalog""#)), "{output}");
+        for frame in [json!({"id":"F1"}), json!({"id":"F1", "loaderId":"older"})] {
+            assert!(follow_links(&mut cdp, &mut state, "S1", &frame).is_empty());
+        }
+        let output = follow_links(&mut cdp, &mut state, "S1", &json!({"id":"F1", "loaderId":"L"}));
+        let rows = events_of(&output);
+        assert!(rows.iter().any(|e| e["standard"] == "nlweb" && e["via"] == "catalog"), "{output}");
+        assert!(rows.iter().all(|e| e["page"] == "https://example.com/catalog-page"), "{output}");
     }
 
     #[test]
@@ -5254,7 +5210,7 @@ mod tests {
         assert!(handle_response(&mut cdp, &mut state, "S1", &payment_response("https://example.com/p1", "R1", headers.clone())).is_empty());
         state.sessions.insert(
             "S1b".to_string(),
-            SessionState { target_id: "T1".into(), top_frame_id: Some("F1".into()), page_url: "https://example.com/".into() },
+            SessionState { documents: Documents::default(), target_id: "T1".into(), top_frame_id: Some("F1".into()), page_url: "https://example.com/".into() },
         );
         assert!(handle_response(&mut cdp, &mut state, "S1b", &payment_response("https://example.com/p1", "R1", headers.clone())).is_empty());
         assert_eq!(state.payments.pending.len(), 1);
@@ -5294,12 +5250,12 @@ mod tests {
         assert!(sent.borrow().is_empty());
         state.payments.pending.insert(
             ("T1".into(), "R8".into()),
-            PendingBody { session_id: "S1".into(), url: "https://vault.sliccy.ai/late".into(), headers: vec![] },
+            PendingBody { page: String::new(), session_id: "S1".into(), url: "https://vault.sliccy.ai/late".into(), headers: vec![] },
         );
         assert!(handle_payment_body(&mut cdp, &mut state, "S1", &json!({ "requestId": "R8" }), None, true).is_empty());
         state.payments.pending.insert(
             ("T2".into(), "R7".into()),
-            PendingBody { session_id: "S2".into(), url: "https://example.com/other-tab".into(), headers: vec![] },
+            PendingBody { page: String::new(), session_id: "S2".into(), url: "https://example.com/other-tab".into(), headers: vec![] },
         );
         assert!(handle_payment_body(&mut cdp, &mut state, "S1", &json!({ "requestId": "R7" }), None, true).is_empty());
         assert!(state.payments.pending.contains_key(&("T2".to_string(), "R7".to_string())));
@@ -5316,8 +5272,8 @@ mod tests {
             total += events_of(&handle_response(&mut cdp, &mut state, "S1", &params)).len();
         }
         assert_eq!(total, PAYMENT_EVENTS_PER_TAB);
-        assert!(handle_payment(&mut state, "S9", "R", "https://example.com/x", vec![("x-payment".into(), "l".into())]).is_empty());
-        assert!(emit_payment(&mut state, "S9", "https://example.com/z", discovery::classify_payment(&[("x-payment".into(), "l".into())], "https://example.com/z").signals.remove(0)).is_empty());
-        assert!(emit_payment(&mut state, "S1", "not a url", discovery::classify_payment(&[("x-payment".into(), "l".into())], "u").signals.remove(0)).is_empty());
+        assert!(handle_payment(&mut state, "S9", "R", "https://example.com/x", "", vec![("x-payment".into(), "l".into())]).is_empty());
+        assert!(emit_payment(&mut state, "S9", "https://example.com/z", "", discovery::classify_payment(&[("x-payment".into(), "l".into())], "https://example.com/z").signals.remove(0)).is_empty());
+        assert!(emit_payment(&mut state, "S1", "not a url", "", discovery::classify_payment(&[("x-payment".into(), "l".into())], "u").signals.remove(0)).is_empty());
     }
 }

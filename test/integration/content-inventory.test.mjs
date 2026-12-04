@@ -63,6 +63,9 @@ const events = new Set([
   'Page.screencastFrame',
   'Page.windowOpen',
   'Performance.metrics',
+  'Profiler.consoleProfileFinished',
+  'Profiler.consoleProfileStarted',
+  'Profiler.preciseCoverageDeltaUpdate',
   'Runtime.bindingCalled',
   'Runtime.consoleAPICalled',
   'Runtime.exceptionThrown',
@@ -162,6 +165,18 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     assert.ok(!classified.has(event), event);
   }
   const scripted = {
+    '../../playwright-cli/src/discover_header_pages_test.rs': {
+      sent: [],
+      events: [
+        'Page.frameDetached',
+        'Page.frameNavigated',
+        'Network.requestWillBeSent',
+        'Network.responseReceived',
+        'Network.loadingFinished',
+        'Network.loadingFailed',
+        'Target.targetInfoChanged',
+      ],
+    },
     'zone_rows_test.rs': {
       sent: [
         'DOMStorage.getDOMStorageItems',
@@ -189,6 +204,38 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Target.targetInfoChanged',
       ],
     },
+    'coverage_test.rs': {
+      sent: [
+        'DOM.enable',
+        'CSS.enable',
+        'CSS.disable',
+        'Runtime.addBinding',
+        'Debugger.enable',
+        'Debugger.disable',
+        'Profiler.startPreciseCoverage',
+        'Profiler.takePreciseCoverage',
+        'Profiler.getBestEffortCoverage',
+        'Profiler.stopPreciseCoverage',
+        'Profiler.stop',
+        'Debugger.getScriptSource',
+        'Debugger.setSkipAllPauses',
+        'CSS.getStyleSheetText',
+        'CSS.startRuleUsageTracking',
+        'CSS.stopRuleUsageTracking',
+      ],
+      events: [
+        'CSS.styleSheetAdded',
+        'Debugger.scriptParsed',
+        'Debugger.scriptFailedToParse',
+        'Network.requestWillBeSent',
+        'Network.responseReceivedExtraInfo',
+        'Profiler.consoleProfileFinished',
+        'Profiler.consoleProfileStarted',
+        'Profiler.preciseCoverageDeltaUpdate',
+        'Page.frameNavigated',
+        'Runtime.executionContextsCleared',
+      ],
+    },
     'subscriptions_test.rs': {
       sent: [
         'Browser.getVersion',
@@ -201,6 +248,9 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Page.navigate',
         'Page.createIsolatedWorld',
         'Profiler.startPreciseCoverage',
+        'Profiler.takePreciseCoverage',
+        'CSS.startRuleUsageTracking',
+        'CSS.stopRuleUsageTracking',
         'Debugger.setSkipAllPauses',
         'Page.addScriptToEvaluateOnNewDocument',
       ],

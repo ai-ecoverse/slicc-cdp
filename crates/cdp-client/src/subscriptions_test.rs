@@ -137,29 +137,37 @@ fn ordinary_debugger_delivers_replay_pauses_and_cleanup() {
 #[test]
 fn script_metadata_controls_both_parse_and_later_pause_delivery() {
     let ordinary = "https://example.test/resource.js";
-    let mut observed = Vec::new();
-    for (embedder, symbols) in [(ordinary, ordinary), (POPUP_SEVEN, ordinary), (ordinary, POPUP_SEVEN)] {
+    for (alias, display, embedder, symbols, protect_later, parse, pause) in [
+        (false, ordinary, ordinary, ordinary, false, true, true),
+        (true, ordinary, POPUP_SEVEN, ordinary, false, false, false),
+        (true, ordinary, "not a URL", ordinary, false, false, false),
+        (true, ordinary, ordinary, POPUP_SEVEN, false, false, false),
+        (true, "bundle.js", "", ordinary, false, true, true),
+        (true, POPUP_SEVEN, ordinary, ordinary, false, true, true),
+        (false, ordinary, ordinary, ordinary, true, true, false),
+    ] {
         let (mut cdp, _, s, sent) = subscription_seed();
         cdp.call("Debugger.enable", json!({}), Some(&s)).unwrap();
-        let mut parsed = subscription_script(&s, "replay", "https://example.test/display.js");
-        parsed["params"]["hasSourceURL"] = json!(true);
+        let mut parsed = subscription_script(&s, "current", display);
+        parsed["params"]["hasSourceURL"] = json!(alias);
         parsed["params"]["embedderName"] = json!(embedder);
+        parsed["params"]["sourceMapURL"] = json!("./metadata.map");
         parsed["params"]["debugSymbols"] = json!([
             {"type":"EmbeddedDWARF"}, {"type":"ExternalDWARF","externalURL":symbols}
         ]);
-        let paused = subscription_pause(&s, "replay");
+        let mut paused = subscription_pause(&s, "current");
+        paused["params"]["callFrames"][0]["url"] = json!(display);
+        paused["params"]["asyncStackTrace"] = json!({"callFrames":[{"scriptId":"current","url":display}]});
         let mark = cdp.events.len();
         let wire = sent.borrow().len();
         cdp.absorb(parsed);
+        if protect_later { cdp.protect_resource(&s, embedder); }
         cdp.absorb(paused);
         let events = &cdp.events[mark..];
-        observed.push((
-            events.iter().any(|e| e["method"] == "Debugger.scriptParsed"),
-            events.iter().any(|e| e["method"] == "Debugger.paused"),
-            sent.borrow()[wire..].iter().filter(|c| c["sessionId"] == s && c["method"] == "Debugger.resume").count(),
-        ));
+        assert_eq!(events.iter().any(|e| e["method"] == "Debugger.scriptParsed"), parse, "{display} / {embedder}");
+        assert_eq!(events.iter().any(|e| e["method"] == "Debugger.paused"), pause, "{display} / {embedder}");
+        assert_eq!(sent.borrow()[wire..].iter().filter(|c| c["sessionId"] == s && c["method"] == "Debugger.resume").count(), usize::from(!pause));
     }
-    assert_eq!(observed, [(true, true, 0), (false, false, 1), (false, false, 1)]);
 }
 
 #[test]
@@ -307,9 +315,9 @@ fn subscription_setup_does_not_admit_extra_controls_or_take_the_private_lease() 
     for (method, params) in [
         ("Debugger.resume", json!({"terminateOnResume":true})),
         ("Debugger.pause", json!({})),
-        ("Debugger.setSkipAllPauses", json!({"skip":true})),
-        ("Debugger.getScriptSource", json!({"scriptId":"replay"})),
-        ("Profiler.startPreciseCoverage", json!({"detailed":true})),
+        ("Debugger.setSkipAllPauses", json!({"skip":"yes"})),
+        ("Debugger.getScriptSource", json!({"scriptId":"missing"})),
+        ("Profiler.startPreciseCoverage", json!({"allowTriggeredUpdates":true})),
         ("Page.addScriptToEvaluateOnNewDocument", json!({"source":"0"})),
         ("Runtime.addBinding", json!({"name":"x","executionContextId":8,"executionContextName":"both"})),
         ("Runtime.addBinding", json!({"name":"x","executionContextId":99})),
@@ -447,7 +455,7 @@ fn persistent_subscriptions_never_publish_restricted_documents_and_rescue_the_pa
             assert!(cdp.call("Debugger.disable", json!({}), Some("observer")).is_err());
             assert!(sent.borrow()[cleanup..].iter().all(|c| c["method"] != "Runtime.removeBinding" && c["method"] != "Debugger.disable"));
             cdp.notify("Debugger.disable", json!({}), Some(&s)).unwrap();
-            assert!(!cdp.subscriptions[&s].debugger);
+            assert!(!cdp.subscriptions.contains_key(&s));
             cdp.eval_early.arms.insert(s.clone(), Default::default());
             assert!(cdp.call("Debugger.disable", json!({}), Some(&s)).is_err());
             cdp.eval_early.arms.remove(&s);
@@ -461,8 +469,15 @@ fn persistent_subscriptions_never_publish_restricted_documents_and_rescue_the_pa
             assert_binding_never_sent(&mut cdp, &recipient, &sent, json!({"name":"late","executionContextId":8}));
         }
         if matches!(variant, "sealed" | "mixed" | "navigation" | "client-redirect" | "history" | "pending" | "popup") {
-            assert!(cdp.call("Debugger.enable", json!({}), Some(&recipient)).is_err(), "{variant}");
-            assert!(!sent.borrow()[wire..].iter().any(|c| c["method"] == "Debugger.enable"));
+            for (method, params) in [
+                ("Debugger.enable", json!({})),
+                ("Debugger.setSkipAllPauses", json!({"skip":true})), ("Debugger.getScriptSource", json!({"scriptId":"replay"})),
+                ("Profiler.startPreciseCoverage", json!({})), ("Profiler.takePreciseCoverage", json!({})),
+                ("CSS.startRuleUsageTracking", json!({})), ("CSS.stopRuleUsageTracking", json!({})),
+            ] {
+                assert!(cdp.call(method, params, Some(&recipient)).is_err(), "{variant} {method}");
+                assert!(!sent.borrow()[wire..].iter().any(|c| c["method"] == method));
+            }
         }
     }
 }

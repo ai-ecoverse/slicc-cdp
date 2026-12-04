@@ -23,20 +23,27 @@ struct ShownPause {
 #[derive(Default)]
 pub(super) struct Subscriptions {
     pub(super) debugger: bool,
+    pub(super) enabling: bool,
     scripts: BTreeMap<String, String>,
     paused: Option<ShownPause>,
-    generation: u64,
+}
+
+impl Subscriptions {
+    pub(super) fn has_script(&self, id: &str) -> bool {
+        self.scripts.contains_key(id)
+    }
 }
 
 pub(super) fn command(method: &str) -> bool {
-    matches!(
-        method,
-        "Debugger.enable" | "Debugger.disable" | "Debugger.resume" | "Runtime.removeBinding"
-    )
+    coverage::command(method)
+        || matches!(
+            method,
+            "Debugger.enable" | "Debugger.disable" | "Debugger.resume" | "Runtime.removeBinding"
+        )
 }
 
 pub(super) fn event(method: &str) -> bool {
-    method.starts_with("Debugger.")
+    method.starts_with("Debugger.") || matches!(method, "CSS.styleSheetAdded" | "Profiler.consoleProfileFinished")
 }
 
 impl Cdp {
@@ -53,7 +60,7 @@ impl Cdp {
             && !self.subscription_dialog_open(session)
     }
 
-    fn subscription_page(&self, session: &str) -> bool {
+    pub(super) fn subscription_page(&self, session: &str) -> bool {
         self.subscription_client(session)
             && !self.content_blocked(session)
             && !self.document_locked(session)
@@ -65,7 +72,7 @@ impl Cdp {
             })
     }
 
-    fn subscription_context(&self, session: &str, params: &Value) -> Option<String> {
+    pub(super) fn subscription_context(&self, session: &str, params: &Value) -> Option<String> {
         let id = params["executionContextId"].as_i64()?;
         let mut found = self.context_proofs.iter().filter(|((peer, _), proof)| peer == session && proof.id == id);
         let ((_, unique), _) = found.next()?;
@@ -73,16 +80,25 @@ impl Cdp {
     }
 
     pub(super) fn queued_subscription_world(&self, event: &Value) -> Option<(u64, Option<String>)> {
-        if !subscriptions::event(event["method"].as_str()?) {
-            return None;
-        }
         let s = event["sessionId"].as_str()?;
-        Some((self.subscriptions.get(s)?.generation, self.subscription_context(s, &event["params"])))
+        let sub = self.subscriptions.get(s);
+        let subscribed = match event["method"].as_str()? {
+            "CSS.styleSheetAdded" | "Profiler.consoleProfileFinished" => true,
+            "Debugger.scriptParsed" | "Debugger.scriptFailedToParse" | "Debugger.paused" | "Debugger.resumed" => {
+                sub.is_some_and(|sub| sub.debugger)
+            }
+            _ => false,
+        };
+        subscribed.then(|| {
+            let generation = self.coverage_sources.get(s).map_or(0, |sources| sources.generation);
+            (generation, self.subscription_context(s, &event["params"]))
+        })
     }
 
     pub(super) fn retire_subscription_worlds(&mut self, session: &str) {
+        if !self.client_sessions.contains(session) { return }
+        self.coverage_sources.entry(session.into()).or_default().generation += 1;
         if let Some(sub) = self.subscriptions.get_mut(session) {
-            sub.generation += 1;
             sub.scripts.retain(|_, u| self.context_proofs.contains_key(&(session.into(), u.clone())));
         }
     }
@@ -95,7 +111,24 @@ impl Cdp {
                 fields.is_empty()
                     || fields.len() == 1 && params["maxScriptsCacheSize"].as_f64().is_some_and(|n| n >= 0.0)
             }
-            "Debugger.disable" => fields.is_empty(),
+            "Debugger.disable"
+            | "Profiler.takePreciseCoverage"
+            | "Profiler.getBestEffortCoverage"
+            | "CSS.startRuleUsageTracking"
+            | "CSS.stopRuleUsageTracking" => fields.is_empty(),
+            "Debugger.getScriptSource" | "CSS.getStyleSheetText" => {
+                fields.len() == 1 && coverage::source(method, params).is_some()
+            }
+            "Debugger.setSkipAllPauses" => {
+                fields.len() == 1
+                    && params["skip"].is_boolean()
+                    && self.subscriptions.get(session).is_some_and(|sub| sub.debugger)
+            }
+            "Profiler.startPreciseCoverage" => fields.iter().all(|(key, value)| match key.as_str() {
+                "callCount" | "detailed" => value.is_boolean(),
+                "allowTriggeredUpdates" => value == false,
+                _ => false,
+            }),
             "Debugger.resume" => {
                 fields.is_empty()
                     && self.subscriptions.get(session).and_then(|sub| sub.paused.as_ref()).is_some_and(|pause| {
@@ -121,16 +154,24 @@ impl Cdp {
         method: &str,
         params: &Value,
         session: &str,
+        checks: &[(String, DocumentState)],
     ) -> Result<bool, String> {
         self.admit_subscription(method, params, session)?;
         if let Some(reason) = self.worlds.reason(session, method, params) {
             return Err(reason.into());
         }
-        let sub = self.subscriptions.entry(session.into()).or_default();
+        if coverage::command(method) {
+            self.coverage_admit(method, params, session, checks, self.coverage_sequence(session))?;
+            return Ok(false);
+        }
         let added = match method {
-            "Debugger.enable" => !std::mem::replace(&mut sub.debugger, true),
+            "Debugger.enable" => {
+                let sub = self.subscriptions.entry(session.into()).or_default();
+                sub.enabling = true;
+                !std::mem::replace(&mut sub.debugger, true)
+            }
             "Debugger.resume" => {
-                sub.paused.as_mut().unwrap().resume = Resume::Sent;
+                self.subscriptions.get_mut(session).unwrap().paused.as_mut().unwrap().resume = Resume::Sent;
                 false
             }
             _ => false,
@@ -146,6 +187,9 @@ impl Cdp {
         reply: Reply,
     ) {
         let Some(sub) = self.subscriptions.get_mut(session) else { return };
+        if method == "Debugger.enable" {
+            sub.enabling = false;
+        }
         if method == "Debugger.resume" {
             if let Some(pause) = sub.paused.as_mut().filter(|pause| pause.resume == Resume::Sent) {
                 pause.resume = match reply {
@@ -159,9 +203,7 @@ impl Cdp {
         }
         let ok = reply == Reply::Success;
         if method == "Debugger.disable" && ok || method == "Debugger.enable" && !ok && added {
-            sub.debugger = false;
-            sub.scripts.clear();
-            sub.paused = None;
+            self.subscriptions.remove(session);
         }
     }
 
@@ -194,7 +236,12 @@ impl Cdp {
         }
     }
 
-    fn subscription_world(&self, session: &str, unique: &str, state: &DocumentState) -> Option<&ContextProof> {
+    pub(super) fn subscription_world(
+        &self,
+        session: &str,
+        unique: &str,
+        state: &DocumentState,
+    ) -> Option<&ContextProof> {
         let proof = self.context_proofs.get(&(session.into(), unique.into()))?;
         let frame = state.frames.get(&proof.frame)?;
         if frame[0].is_empty() || proof.loader.as_ref() != Some(&frame[0]) {
@@ -203,42 +250,24 @@ impl Cdp {
         self.execution_origin_verified(session, &self.session_target(session)?, state, proof).then_some(proof)
     }
 
-    fn ordinary_script_urls(&self, session: &str, params: &Value, frame_url: &str) -> bool {
-        let Some(script) = params["url"].as_str() else { return false };
-        let ordinary = |url: &str| url.is_empty() || !self.resource_protected(session, url);
-        let optional_url = |field: Option<&Value>| field.is_none_or(|v| v.as_str().is_some_and(ordinary));
-        let symbols_ok = params.get("debugSymbols").is_none_or(|symbols| {
-            symbols.as_array().is_some_and(|entries| {
-                entries.iter().all(|entry| entry.is_object() && optional_url(entry.get("externalURL")))
-            })
-        });
-        if !ordinary(script) || !optional_url(params.get("embedderName")) || !symbols_ok {
-            return false;
+    fn subscription_payload(&self, session: &str, event: &mut Value, unique: Option<&str>, state: &DocumentState, through: u64) -> bool {
+        if event["method"] == "Profiler.consoleProfileFinished" {
+            return event.pointer_mut("/params/profile").is_some_and(|p| self.project_cpu_profile(session, state, through, p, true).is_ok());
         }
-        let Some(map) = params.get("sourceMapURL") else { return true };
-        let Some(map) = map.as_str() else { return false };
-        if map.is_empty() {
-            return true;
-        }
-        url::Url::parse(map)
-            .or_else(|_| url::Url::parse(if script.is_empty() { frame_url } else { script })?.join(map))
-            .is_ok_and(|url| !self.resource_protected(session, url.as_str()))
-    }
-
-    fn subscription_payload(&self, event: &Value, unique: Option<&str>, state: &DocumentState) -> bool {
-        let session = event["sessionId"].as_str().unwrap_or("");
-        let Some(sub) = self.subscriptions.get(session) else { return false };
         let p = &event["params"];
+        if event["method"] == "CSS.styleSheetAdded" {
+            return self.coverage_event_placed(session, "CSS.styleSheetAdded", p, state);
+        }
+        let Some(sub) = self.subscriptions.get(session) else { return false };
         let context = unique.and_then(|u| self.subscription_world(session, u, state));
-        let script =
-            |id: &str| sub.scripts.get(id).is_some_and(|u| self.subscription_world(session, u, state).is_some());
+        let script = |id: &str| self.coverage_readable(session, &(coverage::Kind::Script, id.into()), state, through);
         match event["method"].as_str() {
             Some("Debugger.scriptParsed" | "Debugger.scriptFailedToParse") => {
                 sub.debugger
                     && p["scriptId"].as_str().is_some_and(|s| !s.is_empty())
                     && context.is_some_and(|c| {
                         p.pointer("/executionContextAuxData/frameId").is_none_or(|id| id.as_str() == Some(&c.frame))
-                            && self.ordinary_script_urls(session, p, &state.frames[&c.frame][1])
+                            && self.coverage_event_placed(session, "Debugger.scriptParsed", p, state)
                     })
                     && p.get("stackTrace").is_none_or(|stack| known_scripts(stack, &script))
             }
@@ -266,13 +295,14 @@ impl Cdp {
                 sub.scripts.remove(id);
             }
         }
-        if self.subscription_page(&s) && self.subscriptions.contains_key(&s) && !self.hidden(&value) {
+        let world = self.queued_subscription_world(&value);
+        if world.is_some() && self.subscription_page(&s) && !self.hidden(&value) {
             if self.checking_page_events {
                 self.queue_event(value, None, None);
                 return;
             }
             let document = self.event_document(&s);
-            let world = self.queued_subscription_world(&value);
+            let through = self.coverage_sequence(&s);
             let unique = world.as_ref().and_then(|(_, u)| u.as_deref());
             self.checking_page_events = true;
             let proof = self.verify_page_scope_state(Some(&s));
@@ -280,14 +310,15 @@ impl Cdp {
             if self.subscription_page(&s)
                 && document == self.event_document(&s)
                 && world == self.queued_subscription_world(&value)
-                && proof.is_ok_and(|(_, state)| self.subscription_payload(&value, unique, &state))
+                && proof.is_ok_and(|(_, state)| self.subscription_payload(&s, &mut value, unique, &state, through))
             {
                 let id = value["params"]["scriptId"].as_str().map(str::to_string);
                 self.watch(&mut value);
                 let mut published = false;
                 self.publish_checked_event(value.clone(), Some(&mut published));
                 if published {
-                    let sub = self.subscriptions.get_mut(&s).unwrap();
+                    self.coverage_published(&s, &method, &value["params"]);
+                    let Some(sub) = self.subscriptions.get_mut(&s) else { return };
                     if parsed {
                         sub.scripts.insert(id.unwrap(), unique.unwrap().into());
                     }
