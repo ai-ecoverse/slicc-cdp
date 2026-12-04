@@ -4518,8 +4518,15 @@ impl Cdp {
         if let Some(session) = &private {
             let kept = self.notice_sessions.get(&target) == Some(session);
             self.guard_sessions.insert(session.clone());
-            let epoch = self.frame_epoch;
-            let tree = self.exchange_reply("Page.getFrameTree", json!({}), Some(session), step(), false);
+            let mut epoch = self.frame_epoch;
+            let mut tree = self.exchange_reply("Page.getFrameTree", json!({}), Some(session), step(), false);
+            if info["type"] == "iframe" && !step().is_zero() && self.origin_read_moved(&target, session, kept, lifetime, &root, &tree, epoch) {
+                let again = self.frame_epoch;
+                let retried = self.exchange_reply("Page.getFrameTree", json!({}), Some(session), step(), false);
+                if retried.as_ref().ok().and_then(|tree| tree.pointer("/frameTree/frame")).is_some_and(|frame| self.main_frame_current(frame, again) && self.reported_ordinary_error(&target, frame)) {
+                    (epoch, tree) = (again, retried);
+                }
+            }
             let detached = self.pending_events.iter().any(|p| p.session_event("Target.detachedFromTarget", session));
             if detached { self.finish_detach(session); }
             let released = detached || kept && self.notice_sessions.get(&target) != Some(session);
@@ -4548,6 +4555,20 @@ impl Cdp {
         self.origin_probing = false;
         self.flush_probe_events();
         observed
+    }
+
+    fn origin_read_moved(&self, target: &str, session: &str, kept: bool, lifetime: Option<u64>, root: &Option<(String, String)>, tree: &Result<Value, String>, epoch: u64) -> bool {
+        tree.as_ref().ok().and_then(|tree| tree.pointer("/frameTree/frame")).is_some_and(|frame| !self.main_frame_current(frame, epoch))
+            && !self.pending_events.iter().any(|p| p.session_event("Target.detachedFromTarget", session))
+            && !(kept && self.notice_sessions.get(target).map(String::as_str) != Some(session))
+            && self.probing.contains(target) && !self.blocked.contains(session)
+            && lifetime == self.targets.lifetime(target) && self.root_identity(target) == *root
+    }
+
+    fn reported_ordinary_error(&self, target: &str, frame: &Value) -> bool {
+        let unreachable = frame["unreachableUrl"].as_str().unwrap_or("");
+        self.guard.error_document(frame["url"].as_str().unwrap_or(""), frame["securityOrigin"].as_str().unwrap_or("")) && self.ordinary_unreachable(unreachable)
+            && self.targets.get(target).is_some_and(|info| info["url"].as_str() == Some(unreachable))
     }
 
     fn reported_probe_origin(origin: &str) -> bool {
@@ -7565,6 +7586,7 @@ mod tests {
     include!("blank_origin_judges_test.rs");
     include!("kept_origins_test.rs");
     include!("zone_rows_test.rs");
+    include!("iframe_error_swap_test.rs");
 
     #[test]
     fn queued_raw_replies_keep_pinned_execution_and_guard_denial_semantics() {

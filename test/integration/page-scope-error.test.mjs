@@ -84,7 +84,7 @@ for (const renderer of ['inline', 'remote', 'swapped', 'swap during read']) {
   const remote = renderer !== 'inline';
   const name =
     renderer === 'swap during read'
-      ? 'a child swap during the origin read invalidates the reply'
+      ? 'a child swap during the origin read is read again and keeps the parent readable'
       : `settled ordinary parent of a failed ${renderer} child`;
   test(`C8.iframe-error: ${name}`, async (t) => {
     const ordinary = 'https://ordinary.test';
@@ -204,10 +204,11 @@ for (const renderer of ['inline', 'remote', 'swapped', 'swap during read']) {
       );
       assert.ok((await attach()).sessionId);
       if (renderer === 'swap during read') {
-        await assert.rejects(send('DOM.getDocument', { depth: 1 }, sessionId), /slicc: refused:/);
         assert.equal(swap, undefined);
-        assert.ok(!fake.calls.some((call) => call.method === 'DOM.getDocument'));
-        return;
+        const reads = fake.calls.filter(
+          (call) => call.method === 'Page.getFrameTree' && call.target === 'CHILD'
+        );
+        assert.equal(reads.filter((call) => call.sessionId === reads[0].sessionId).length, 2);
       }
       const reply = await send('DOM.getDocument', { depth: 1 }, sessionId);
       assert.deepEqual(reply, { root });
