@@ -270,7 +270,8 @@ impl Cdp {
     }
 
     pub(super) fn guard_only(&self, paused: &Paused) -> bool {
-        self.issued.armed.contains(&paused.session_id) && !paused.is_response() && !self.client_matches(&paused.session_id, &paused.url, &paused.resource_type)
+        let session = &paused.session_id;
+        (self.issued.armed.contains(session) || self.issued.arming.contains(session)) && !paused.is_response() && !self.client_matches(session, &paused.url, &paused.resource_type)
     }
 
     pub(super) fn guard_auth(&mut self, value: &Value) -> bool {

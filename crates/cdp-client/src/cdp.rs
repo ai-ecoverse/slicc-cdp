@@ -790,7 +790,7 @@ impl Cdp {
             Some(decider) => {
                 self.deciders.insert(session_id.to_string(), decider);
                 while self.deciders.contains_key(session_id) {
-                    let Some(index) = self.paused.iter().position(|p| p.session_id == session_id) else { break };
+                    let Some(index) = self.paused.iter().position(|p| p.session_id == session_id && !self.answer_pending(&p.session_id, &p.request_id)) else { break };
                     let paused = self.paused.remove(index).unwrap();
                     self.decide_inline(paused);
                 }
@@ -1508,6 +1508,8 @@ impl Cdp {
         let coverage = coverage::filters_reply(method).then(|| self.coverage_sequence(session_id.unwrap_or("")));
         let answer = if method.ends_with(".enable") && forwarded == method {
             self.exchange_reply_code(method, sent, session_id, timeout, false, missing_method)
+        } else if let Some((key, receipt)) = handoff {
+            self.answer_exchange(&forwarded, sent, session_id, timeout, FetchReceipt::Answer(key, receipt))
         } else { self.raw_call_execution(&forwarded, sent, compile_session.as_deref().or(session_id), timeout, executed) };
         use subscriptions::Reply;
         let reply = match &answer {
@@ -1558,7 +1560,6 @@ impl Cdp {
                 self.verify_execution_document_unchanged_or_ordinary(&checks)?;
             }
         }
-        if let Some((key, receipt)) = handoff { self.settle_handoff(key, receipt); }
         if let Some(session) = session_id {
             if self.blocked.contains(session) && !harmless(method, &params) && !executed {
                 return Err(self.refusal());
@@ -2040,7 +2041,8 @@ impl Cdp {
             let id = shield::request_key(params).unwrap_or_default();
             let handed = session_id
                 .is_some_and(|session| self.handed.contains_key(&(session.to_string(), id.clone())));
-            if !handed || self.requests.get(&id) == Some(&true) || session_id.is_some_and(|s| self.blocked.contains(s)) {
+            let pending = shield::answers_interception(method) && session_id.is_some_and(|session| self.answer_pending(session, &id));
+            if !handed || pending || self.requests.get(&id) == Some(&true) || session_id.is_some_and(|s| self.blocked.contains(s)) {
                 return Err(UNSEEN.into());
             }
         }
@@ -5621,6 +5623,22 @@ impl Cdp {
         let key = (session?.to_string(), shield::request_key(params)?);
         let receipt = self.handed.get(&key)?.1;
         Some((key, receipt))
+    }
+
+    fn answer_pending(&self, session: &str, id: &str) -> bool {
+        let key = (session.to_string(), id.to_string());
+        self.handed.get(&key).is_some_and(|(_, current)| self.answering.values().any(|pending| matches!(pending, FetchReceipt::Answer(owner, receipt) if *owner == key && receipt == current)))
+    }
+
+    fn answer_exchange(&mut self, method: &str, params: Value, session: Option<&str>, timeout: Duration, receipt: FetchReceipt) -> Result<Value, String> {
+        if self.renderer_crashed(session, None) { return Err(RENDERER_CRASHED.to_string()) }
+        let id = self.send(method, params, session)?;
+        self.answering.insert(id, receipt);
+        self.waiting_calls.insert(id);
+        let result = self.raw_reply(method, id, session, timeout, false);
+        self.waiting_calls.remove(&id);
+        self.call_replies.remove(&id);
+        result
     }
 
     fn fetch_reply(&mut self, id: i64, value: &Value) {

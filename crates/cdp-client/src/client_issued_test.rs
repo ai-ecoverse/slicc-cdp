@@ -362,6 +362,50 @@ fn inline_routes_wait_for_a_successful_arm_before_issuing_a_redirect() {
     }
 }
 
+fn arming_pauses(ok: bool) -> Reply {
+    Box::new(move |message| {
+        if message["method"] != "Fetch.enable" || message["params"]["patterns"].as_array().is_none_or(|list| list.len() < 2) { return answer(message) }
+        let reply = if ok { json!({ "id": message["id"], "result": {} }) } else { json!({ "id": message["id"], "error": { "message": "no" } }) };
+        vec![pause("G1", "NG", "https://app.example/page", "Image"), pause("D2", "N2", "https://app.example/start/again", "Fetch"), reply]
+    })
+}
+
+#[test]
+fn a_pause_that_arrives_while_the_guard_arms_stays_guard_only() {
+    let patterns = json!([{ "urlPattern": "https://app.example/start*" }]);
+    let hop = || crate::fetch::Decision::Continue(crate::fetch::Overrides { url: Some("https://app.example/hop".into()), ..Default::default() });
+    for ok in [true, false] {
+        for inline in [false, true] {
+            let (mut cdp, log) = wire(arming_pauses(ok));
+            let decided = Rc::new(RefCell::new(Vec::new()));
+            if inline {
+                cdp.call("Fetch.enable", json!({ "patterns": patterns }), Some("S")).unwrap();
+                let seen = decided.clone();
+                cdp.set_decider("S", Some(Box::new(move |paused: &Paused| { seen.borrow_mut().push(paused.request_id.clone()); hop() })));
+                fetch_calls(&log);
+                cdp.absorb(pause("D1", "N1", "https://app.example/start", "Fetch"));
+                let wanted: &[&str] = if ok { &["D1", "D2"] } else { &["D1"] };
+                assert_eq!(*decided.borrow(), wanted, "{ok}");
+            } else {
+                start(&mut cdp, &log, patterns.clone());
+                let issued = cdp.call("Fetch.continueRequest", json!({ "requestId": "R1", "url": "https://app.example/hop" }), Some("S"));
+                assert_eq!(issued.is_ok(), ok, "{issued:?}");
+                while cdp.pump(Instant::now()).unwrap() {}
+                let published: Vec<_> = cdp.events().iter().filter(|e| e["method"] == "Fetch.requestPaused").map(|e| e["params"]["requestId"].clone()).collect();
+                assert_eq!(published, ["D2"], "{ok}");
+                while let Some(paused) = cdp.next_paused(Some("S"), Duration::ZERO).unwrap() { decided.borrow_mut().push(paused.request_id); }
+                assert_eq!(*decided.borrow(), ["D2"], "{ok}");
+            }
+            let calls = fetch_calls(&log);
+            assert_eq!(calls[0], armed(patterns.clone(), false), "{ok} {inline}");
+            assert_eq!(calls.iter().filter(|(_, params)| params["requestId"] == "G1").collect::<Vec<_>>(), [&plain("G1")], "{ok} {inline}");
+            assert!(!cdp.events().iter().any(|e| e["params"]["requestId"] == "G1"), "{ok} {inline}");
+            assert!(!cdp.handed.contains_key(&("S".to_string(), "G1".to_string())), "{ok} {inline}");
+            assert_eq!(cdp.call("Fetch.continueRequest", json!({ "requestId": "G1" }), Some("S")).unwrap_err(), crate::cdp::UNSEEN);
+        }
+    }
+}
+
 #[test]
 fn the_shared_classifier_keeps_its_curlwright_contract() {
     let (cdp, _log) = wire(Box::new(answer));
