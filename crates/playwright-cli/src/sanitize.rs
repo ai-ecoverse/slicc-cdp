@@ -38,6 +38,10 @@ pub fn terminal(s: &str) -> String {
     out
 }
 
+pub fn notice(text: &str) {
+    eprint!("{}", cdp_client::url_params::apply(text));
+}
+
 pub fn json_c1(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -54,6 +58,47 @@ pub fn json_c1(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NOTICE_CHILD: &str = "SLICC_NOTICE_CHILD";
+
+    #[test]
+    fn a_holder_notice_prints_listed_values_as_redacted() {
+        if std::env::var_os(NOTICE_CHILD).is_some() {
+            notice("har-start: https://h/cb?code=abc&state=s\n");
+            cdp_client::url_params::install(vec!["code".into()]);
+            notice("har-start: https://h/cb?code=abc&state=s#code=t\n");
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "sanitize::tests::a_holder_notice_prints_listed_values_as_redacted", "--nocapture", "--test-threads=1"])
+            .env(NOTICE_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(child.status.success(), "{stdout}{stderr}");
+        assert!(stdout.contains("test result: ok. 1 passed;"), "{stdout}");
+        assert_eq!(stderr, "har-start: https://h/cb?code=abc&state=s\nhar-start: https://h/cb?code=<redacted>&state=s#code=<redacted>\n");
+    }
+
+    #[test]
+    fn holders_write_stderr_only_through_the_list() {
+        let direct = |source: &'static str| -> Vec<&'static str> {
+            source
+                .lines()
+                .map(str::trim)
+                .filter(|line| ["eprint!(", "eprintln!(", "io::stderr()", "stderr.write"].iter().any(|write| line.contains(write)))
+                .collect()
+        };
+        assert_eq!(
+            direct(include_str!("har.rs")),
+            ["let _ = stderr.write_all(cdp_client::url_params::apply(notice).as_bytes()).and_then(|_| stderr.flush());", "&mut io::stderr(),"]
+        );
+        assert_eq!(direct(include_str!("agent_discover.rs")), ["eprint!(\"{}\", cdp_client::resolve::describe(&choice));"]);
+        for source in [include_str!("eval_attach.rs"), include_str!("recording.rs"), include_str!("dialog_holder.rs")] {
+            assert_eq!(direct(source), Vec::<&str>::new());
+        }
+    }
 
     #[test]
     fn preserves_plain_text() {
