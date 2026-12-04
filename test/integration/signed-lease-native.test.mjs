@@ -50,18 +50,18 @@ async function sandbox(t, budget = 120000) {
     );
   };
   t.signal.addEventListener('abort', () => reap(), { once: true });
-  let hits = 0;
+  let connections = 0;
   const trap = http.createServer((_req, res) => {
-    hits++;
     res.writeHead(403);
     res.end();
   });
+  trap.on('connection', () => connections++);
   await new Promise((resolve) => trap.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
     await reap();
     await new Promise((resolve) => trap.close(resolve));
     await rm(home, { recursive: true, force: true });
-    assert.equal(hits, 0, 'ordinary CDP endpoint must never be contacted');
+    assert.equal(connections, 0, 'ordinary CDP endpoint must never be contacted');
   });
   const endpoint = `http://127.0.0.1:${trap.address().port}`;
   const run = async (argv, respond, env = {}, fd = respond ? 'pipe' : 'ignore') => {
@@ -97,9 +97,11 @@ async function sandbox(t, budget = 120000) {
     child.stderr.on('data', (data) => {
       stderr += data;
     });
+    let adapterBytes = 0;
     let payload = '';
     child.stdio[3]?.on('error', fail);
     child.stdio[3]?.setEncoding('utf8').on('data', (data) => {
+      adapterBytes += Buffer.byteLength(data);
       payload += data;
       if (payload.endsWith('\n')) {
         const raw = payload;
@@ -121,7 +123,7 @@ async function sandbox(t, budget = 120000) {
       });
     });
     if (failure) throw failure;
-    return { status, stdout, stderr };
+    return { status, stdout, stderr, adapterBytes };
   };
   return { home, endpoint, run };
 }
@@ -144,6 +146,38 @@ test('native lease mode cannot discover a browser or treat a URL, port, or handl
   refused(await run(['--lease', 'a.b.c', 'snapshot']), 'E_ARGUMENT');
   refused(await run(['--lease', 'L1', 'discover']), 'E_UNSUPPORTED');
   refused(await run(['--cdp', endpoint, ...request]), 'E_UNSUPPORTED');
+});
+
+test('lease selectors and failed lease actions never send tab commands to either endpoint', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const { run } = await sandbox(t);
+  for (const reason of ['E_EXPIRED', 'E_UNAVAILABLE']) {
+    refused(
+      await run(['--lease', 'L1', 'snapshot'], () => ({ id: 1, error: { data: { reason } } })),
+      reason
+    );
+  }
+  refused(
+    await run(['--lease', 'L1', 'snapshot'], null, { SLICC_LEASE_FD: 'bad' }),
+    'E_UNAVAILABLE'
+  );
+  for (const argv of [
+    ['close', '--tab', 'T'],
+    ['tab-close', '1'],
+    ['tab-select', '1', '--foreground'],
+  ]) {
+    for (const [prefix, env] of [
+      [[], {}],
+      [['--lease', 'expired'], {}],
+      [[], { SLICC_LEASE_FD: 'bad' }],
+      [[], { SLICC_CDP_LEASE_URL: '' }],
+    ]) {
+      const result = await run([...prefix, ...argv], assert.fail, env);
+      refused(result, 'E_UNSUPPORTED');
+      assert.equal(result.adapterBytes, 0);
+    }
+  }
 });
 
 test('a connected TCP or named Unix socket on fd 3 is not a job channel', {

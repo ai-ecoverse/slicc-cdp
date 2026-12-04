@@ -2,7 +2,7 @@ use crate::route::{self, Route};
 use crate::snapshot::RefRec;
 use crate::trace::{self, ConsoleEntry, NetRequest};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 #[cfg(unix)]
 use std::io::Write;
@@ -12,6 +12,8 @@ pub use cdp_client::resolve::{known_provenance, loopback_url, usable_endpoint};
 #[cfg(not(target_arch = "wasm32"))]
 pub use cdp_client::resolve::reuse_saved;
 
+const OPENED_LIMIT: usize = 4096;
+
 #[derive(Debug, Clone, Default)]
 pub struct Session {
     pub current: Option<String>,
@@ -19,6 +21,8 @@ pub struct Session {
     pub provenance: Option<String>,
     pub session_name: Option<String>,
     pub owned: Vec<String>,
+    pub(crate) opened_on: VecDeque<(String, String)>,
+    pub browser_key: Option<String>,
     pub created_blanks: BTreeMap<String, Value>,
     pub snapshots: BTreeMap<String, BTreeMap<String, RefRec>>,
     pub console: BTreeMap<String, Vec<ConsoleEntry>>,
@@ -125,10 +129,12 @@ pub fn load_in(session_name: Option<&str>, cwd: Option<&Path>) -> Session {
     if let Some(name) = session_name {
         if sess.session_name.as_deref() != Some(name) {
             sess.current = None;
+            sess.opened_on.clear();
         }
         sess.session_name = Some(name.to_string());
     } else if sess.session_name.is_some() {
         sess.current = None;
+        sess.opened_on.clear();
         sess.session_name = None;
     }
     sess
@@ -215,6 +221,11 @@ fn decode(text: &str) -> Session {
         provenance,
         session_name,
         owned,
+        opened_on: value["openedOn"].as_array().into_iter().flatten().rev().take(OPENED_LIMIT).filter_map(|entry| {
+            let pair = entry.as_array().filter(|p| p.len() == 2)?;
+            Some((pair[0].as_str()?.into(), pair[1].as_str()?.into()))
+        }).collect::<Vec<_>>().into_iter().rev().collect(),
+        browser_key: None,
         created_blanks: value.get("createdBlanks").and_then(Value::as_object).map(|items| items.iter().map(|(target, proof)| (target.clone(), proof.clone())).collect()).unwrap_or_default(),
         snapshots,
         console: decode_console(&value),
@@ -285,6 +296,7 @@ fn encode(session: &Session) -> Value {
         "provenance": session.provenance,
         "sessionName": session.session_name,
         "owned": session.owned,
+        "openedOn": session.opened_on,
         "createdBlanks": session.created_blanks,
         "snapshots": snapshots,
         "console": encode_lists(&session.console, stored_console),
@@ -905,8 +917,24 @@ fn host_write(path: &Path, body: &str, private_dirs: bool) -> Result<(), String>
     }
 }
 
+impl Session {
+    pub fn opened_here(&self, id: &str) -> bool {
+        self.opened_on.iter().any(|(target,key)| target == id && Some(key) == self.browser_key.as_ref())
+    }
+
+    pub fn forget_opened(&mut self, id: &str) {
+        self.opened_on.retain(|(target,key)| target != id || Some(key) != self.browser_key.as_ref());
+    }
+}
+
 pub fn note_owned(session: &mut Session, id: &str) {
-    if id.is_empty() || session.owned.iter().any(|have| have == id) {
+    if id.is_empty() { return }
+    if let Some(key) = session.browser_key.clone() {
+        session.forget_opened(id);
+        if session.opened_on.len() == OPENED_LIMIT { session.opened_on.pop_front(); }
+        session.opened_on.push_back((id.into(),key));
+    }
+    if session.owned.iter().any(|have| have == id) {
         return;
     }
     session.owned.push(id.to_string());
@@ -959,6 +987,20 @@ mod tests {
         assert!(session.owned.is_empty());
         assert!(session.console.is_empty());
         assert!(session.requests.is_empty());
+    }
+
+    #[test]
+    fn implicit_close_records_keep_the_most_recent_openings_across_reloads() {
+        let mut state = Session { browser_key: Some("browser".into()), ..Session::default() };
+        for n in 0..=super::OPENED_LIMIT { super::note_owned(&mut state, &n.to_string()); }
+        assert_eq!(state.opened_on.len(), super::OPENED_LIMIT);
+        let mut wire = super::encode(&state);
+        wire["openedOn"].as_array_mut().unwrap().insert(0, json!(["earlier","browser"]));
+        let mut restored = super::decode(&wire.to_string());
+        restored.browser_key = state.browser_key;
+        assert_eq!(restored.opened_on.len(), super::OPENED_LIMIT);
+        assert!(!restored.opened_here("earlier") && !restored.opened_here("0"));
+        assert!(restored.opened_here(&super::OPENED_LIMIT.to_string()));
     }
 
     #[test]

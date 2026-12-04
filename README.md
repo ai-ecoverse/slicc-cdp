@@ -54,7 +54,7 @@ The Rust guard uses the slicc-browsers decision engine to classify URLs, targets
 
 Storage keys are classified using the engine’s Chromium StorageKey grammar. Malformed keys are protected (role `unparseable`). A host that spells an asterisk as `%2A` is judged by its real host. A literal `*`, a lowercase `%2a`, `%252A` or any other escape in a host is malformed. A `file:` origin or `^0` site with a host, such as `file://server/`, is malformed too. The engine checks a `^0` site’s serialized shape, not whether its host is a registrable domain; it protects the site if it contains a configured extra origin’s host on the same scheme, ignoring the extra origin’s port. An opaque top-level site’s precursor must be well formed but does not decide protection. The same verdict applies to storage commands (including the key in a cache ID), storage-key fields in events and the keys in `Storage.getStorageKeyForFrame` and `CacheStorage.requestCacheNames` replies; a key there that is not a string, or is missing where the protocol requires one, drops the event or refuses the reply, and a `CacheStorage.requestCacheNames` reply without a `caches` array is refused. A well-formed key using a catalog new-tab or start-page exception as its origin or `^0` site is not refused solely because that URL has an opaque origin.
 
-Seven's origins, the vault, protected browser pages, extensions and local files are always off limits. The protected zone covers hosts one label below `sliccy.ai`, except `get`, `mcpcat`, `echo` and `lease-pilot`. Deeper hosts and the apex page are ordinary. The guard filters cookies scoped to `sliccy.ai` from structured cookie reads, even for an ordinary child, refuses writes to that scope, and strips Cookie headers on requests that can carry those cookies. This does not change browser cookie sharing: an ordinary page's own script can still read a non-HttpOnly Domain cookie available to that document. Closing is the exception: `tab-close --tab <id>`, or `tab-close` and `close` on the current tab, can close a protected tab unless it shows a live Seven UI (a Seven origin under `/os/`, except `/os/callback.html`) or the vault. Kept-origin, lease, browser-UI opener and error-recovery rules still apply. `goto` and `navigate` can leave a blocked error tab for an ordinary HTTP(S) destination without exposing its old document. The guard does not advertise mixed-page serving (`protectedFrameDrivable`).
+Seven's origins, the vault, protected browser pages, extensions and local files are always off limits. The protected zone covers hosts one label below `sliccy.ai`, except `get`, `mcpcat`, `echo` and `lease-pilot`. Deeper hosts and the apex page are ordinary. The guard filters cookies scoped to `sliccy.ai` from structured cookie reads, even for an ordinary child, refuses writes to that scope, and strips Cookie headers on requests that can carry those cookies. This does not change browser cookie sharing: an ordinary page's own script can still read a non-HttpOnly Domain cookie available to that document. Without `--tab`, a `tab-close` index or a saved current tab, closing requires `--tab <targetId>` unless the only listed tab has an opening record for this CLI session on this endpoint. Each saved CLI session retains up to 4,096 such records; an unresolved saved current tab cannot select another tab. Closing is the exception: `tab-close --tab <id>`, or `tab-close` and `close` on the current tab, can close a protected tab unless it shows a live Seven UI (a Seven origin under `/os/`, except `/os/callback.html`) or the vault. Kept-origin, lease, browser-UI opener and error-recovery rules still apply. `goto` and `navigate` can leave a blocked error tab for an ordinary HTTP(S) destination without exposing its old document. The guard does not advertise mixed-page serving (`protectedFrameDrivable`).
 
 The Rust guard seals a confirmed error document when the engine classifies its failed URL as protected or unparseable. An ordinary failed URL alone does not seal an error page. A failed or timed-out origin read on a blank, srcdoc or empty document refuses content until a validated root read succeeds or a replacement document is established. These are document restrictions, not protected-tab latches. An unrecognisable extra guard origin is a configuration error: the guard refuses commands and identifies the invalid origin by index. Listing, attach, plain reload, navigation, back to an ordinary entry and close remain subject to their existing checks. On a sealed document `Page.navigate` refuses parsed `javascript:` URLs, `about:srcdoc` and `about:blank` with a query or fragment. Plain `about:blank`, `data:`, `blob:` and other destinations still go through the ordinary destination checks. A reload with `scriptToEvaluateOnLoad` is not a plain reload. The CLI sends its Runtime and Network trace subscriptions on sealed sessions.
 
@@ -495,7 +495,8 @@ What the clients need from a CDP backend, checked against the code by `crates/cd
 ### Browser-level methods
 
 - `Target.getTargets` (`crates/playwright-cli/src/browser.rs` `listed_pages`)
-- `Target.getTargetInfo` (`crates/cdp-client/src/cdp.rs` `judge_target`)
+- `Target.getTargetInfo` (`crates/cdp-client/src/cdp.rs` `judge_target`; with `targetId` for target checks, without it to identify the current route)
+- `Target.getBrowserContexts` (`crates/cdp-client/src/cdp.rs` `send`, before context disposal)
 - `Target.setDiscoverTargets` (`crates/playwright-cli/src/agent_discover.rs` `run`)
 - `Target.createTarget` (`crates/cdp-client/src/cdp.rs` `create_target`)
 - `Target.attachToTarget` (`crates/cdp-client/src/cdp.rs` `attach`)
@@ -519,14 +520,27 @@ What the clients need from a CDP backend, checked against the code by `crates/cd
 - `Target.exposeDevToolsProtocol`
 - `Target.sendMessageToTarget`
 - `Target.attachToBrowserTarget`
-- `Tracing.start`
-- `Extensions.loadUnpacked`
+- `Tracing.*`
+- `Extensions.*`
+- `Browser.close` (closing the client transport still disconnects)
+- `Browser.executeBrowserCommand`
+- `Browser.setDockTile`
+- `PWA.install`
+- `PWA.launch`
+- `PWA.uninstall`
+- `ServiceWorker.stopAllWorkers`
+- `ServiceWorker.stopWorker` (unless `versionId` is the only parameter and the current version update for the explicitly attached ordinary service worker in the same browser context reports `runningStatus: "running"`, `status: "activated"`, and the requesting page in `controlledClients`)
+- `Browser.cancelDownload` on page, child or worker routes; a browser route forwards the command.
+- `Target.disposeBrowserContext` (unless this connection created the named context and `Target.getBrowserContexts` still lists it)
+- `Page.close` (without a verified page route)
+- `Target.activateTarget` without control of the named page
+- `Target.closeTarget` for an unrelated page on a page route, on a worker route, or when the named tab is not eligible. A browser-route close of an eligible tab needs no creation or attachment by the caller. An ordinary page may still be loading or navigating; the guard rechecks eligibility without waiting for it to settle.
 - `Network.clearBrowserCookies`
 - `Network.clearBrowserCache` (all sessions and session-less calls: `slicc: refused: Network.clearBrowserCache would clear seven's cache`)
 - `Storage.clearCookies`
-- `Browser.resetPermissions`
-- `Browser.setPermission`
-- `Browser.grantPermissions`
+- `Browser.resetPermissions` (unless this connection created the named context)
+- `Browser.setPermission` (for a protected origin, or with neither an origin nor an owned context)
+- `Browser.grantPermissions` (same scope checks as `Browser.setPermission`)
 - `Network.setRequestInterception`
 - `Network.getResponseBodyForInterception`
 - `Network.takeResponseBodyForInterceptionAsStream`

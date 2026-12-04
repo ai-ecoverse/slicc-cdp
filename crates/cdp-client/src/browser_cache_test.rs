@@ -12,7 +12,8 @@ impl Transport for BrowserCacheRecorder {
     fn send_text(&mut self, text: &str) -> Result<(), String> {
         let command: Value = serde_json::from_str(text).unwrap();
         let mut record = self.0.borrow_mut();
-        record.inbox.push_back(json!({"id":command["id"],"result":{}}).to_string());
+        let result = if command["method"] == "Target.getBrowserContexts" { json!({"browserContextIds":["OWN"]}) } else { json!({}) };
+        record.inbox.push_back(json!({"id":command["id"],"result":result}).to_string());
         record.sent.push(command);
         Ok(())
     }
@@ -27,6 +28,7 @@ fn browser_cache_client() -> (Cdp, std::rc::Rc<std::cell::RefCell<BrowserCacheRe
     let mut cdp = Cdp::from_transport(Box::new(BrowserCacheRecorder(record.clone())));
     cdp.protect_origins(&["https://private.example.invalid"]);
     cdp.contexts.insert("OWN".into());
+    cdp.disposable_contexts.insert("OWN".into());
     for (session, target, kind, url) in [
         ("S", "T", "page", "https://ordinary.test/"),
         ("S-CHILD", "T-CHILD", "iframe", "https://child.ordinary.test/"),
