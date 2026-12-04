@@ -5,8 +5,17 @@ struct SwapRow {
     retry: &'static str,
 }
 
+#[derive(Default)]
+struct SwapScript {
+    first_frame: Option<Value>,
+    first_moves: Option<Vec<Value>>,
+    retry_events: Vec<Value>,
+    detach_events: Vec<Value>,
+}
+
 struct SwapBrowser {
     row: SwapRow,
+    script: SwapScript,
     swap_during: &'static str,
     attaches: usize,
     swapped: bool,
@@ -46,7 +55,7 @@ fn swap_detached(browser: &SwapBrowser) -> Vec<Value> {
 fn swap_events(browser: &mut SwapBrowser) -> Vec<Value> {
     browser.swapped = true;
     let mut events = vec![json!({ "method": "Target.targetInfoChanged", "params": { "targetInfo": swap_child_info(browser.row.reported, true) } })];
-    events.extend(swap_detached(browser));
+    events.extend(browser.script.first_moves.clone().unwrap_or_else(|| swap_detached(browser)));
     events
 }
 
@@ -78,16 +87,21 @@ impl Transport for SwapWire {
             "Target.getTargetInfo" => json!({ "targetInfo": swap_page_info() }),
             "Target.getTargets" => json!({ "targetInfos": [swap_page_info(), swap_child_info(reported, false)] }),
             "Page.getFrameTree" if child => {
-                if browser.notice.as_deref() == Some(session.as_str()) {
+                let notice = browser.notice.as_deref() == Some(session.as_str());
+                if notice {
                     browser.notice_reads += 1;
                     if browser.notice_reads == 1 && browser.swap_during == "read" { before = swap_events(&mut browser); }
                     if browser.notice_reads == 2 && browser.row.retry == "error" {
                         self.inbox.push_back(json!({ "id": call["id"], "sessionId": session, "error": { "code": -32000, "message": "No frame" } }).to_string());
                         return Ok(());
                     }
-                    if browser.notice_reads == 2 && browser.row.retry == "swap" { before = swap_detached(&browser); }
+                    if browser.notice_reads == 2 {
+                        before = browser.script.retry_events.clone();
+                        if browser.row.retry == "swap" { before.extend(swap_detached(&browser)); }
+                    }
                 }
-                json!({ "frameTree": { "frame": browser.row.frame.clone() } })
+                let first = browser.script.first_frame.as_ref().filter(|_| notice && browser.notice_reads == 1);
+                json!({ "frameTree": { "frame": first.unwrap_or(&browser.row.frame) } })
             }
             "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "T", "loaderId": "L0", "url": SWAP_PAGE, "securityOrigin": "https://ordinary.test" } } }),
             "Runtime.enable" if !child => {
@@ -99,6 +113,9 @@ impl Transport for SwapWire {
             "DOM.getDocument" => json!({ "root": { "nodeId": 1, "backendNodeId": 1, "nodeName": "#document" } }),
             "Target.detachFromTarget" => {
                 let gone = call["params"]["sessionId"].clone();
+                if gone.as_str() == browser.notice.as_deref() {
+                    self.inbox.extend(browser.script.detach_events.iter().map(Value::to_string));
+                }
                 let target = if browser.child_sessions.iter().any(|s| *s == gone) { "C" } else { "T" };
                 self.inbox.push_back(json!({ "id": call["id"], "result": {} }).to_string());
                 self.inbox.push_back(json!({ "method": "Target.detachedFromTarget", "params": { "sessionId": gone, "targetId": target } }).to_string());
@@ -117,15 +134,20 @@ impl Transport for SwapWire {
 }
 
 fn swapped_child(row: SwapRow, swap_during: &'static str) -> (Cdp, String, Rc<RefCell<SwapBrowser>>) {
+    scripted_child(row, swap_during, |_| SwapScript::default())
+}
+
+fn scripted_child(row: SwapRow, swap_during: &'static str, script: impl FnOnce(&str) -> SwapScript) -> (Cdp, String, Rc<RefCell<SwapBrowser>>) {
     let request = row.request;
     let browser = Rc::new(RefCell::new(SwapBrowser {
-        row, swap_during, attaches: 0, swapped: false, guard: None, client: None, notice: None, notice_reads: 0, child_sessions: Vec::new(), sent: Vec::new(),
+        row, swap_during, script: SwapScript::default(), attaches: 0, swapped: false, guard: None, client: None, notice: None, notice_reads: 0, child_sessions: Vec::new(), sent: Vec::new(),
     }));
     let mut cdp = Cdp::from_transport(Box::new(SwapWire { browser: browser.clone(), inbox: VecDeque::new() }));
     let session = super::attach(&mut cdp, "T").unwrap();
     let guard = cdp.guards.get("T").cloned().expect("guard session");
     {
         let mut browser = browser.borrow_mut();
+        browser.script = script(&guard);
         browser.guard = Some(guard.clone());
         browser.client = Some(session.clone());
     }
@@ -159,6 +181,79 @@ fn swap_forwarded(browser: &Rc<RefCell<SwapBrowser>>, session: &str) -> Vec<Stri
 
 fn ordinary_swap_row() -> SwapRow {
     SwapRow { reported: SWAP_FAILED, frame: swap_error_frame(SWAP_FAILED), request: Some(SWAP_FAILED), retry: "ok" }
+}
+
+fn failed_swap_read(mut cdp: Cdp, session: String, browser: Rc<RefCell<SwapBrowser>>, reads: usize, name: &str) {
+    assert_eq!(browser.borrow().notice_reads, reads, "{name}: private tree reads");
+    assert!(cdp.failed_origin_reads.contains("C"), "{name}: lost failed origin read");
+    let (read, snapshot) = swap_read(&mut cdp, &session);
+    let refusal = "slicc: refused: target is on seven's origin\n";
+    assert_eq!(read.unwrap_err(), refusal, "{name}");
+    assert_eq!(snapshot.unwrap_err(), refusal, "{name}");
+    assert!(swap_forwarded(&browser, &session).is_empty(), "{name}");
+}
+
+#[test]
+fn c8_iframe_error_detach_keeps_a_newer_child_seal() {
+    let (cdp, session, browser) = scripted_child(ordinary_swap_row(), "read", |guard| {
+        let mut frame = swap_error_frame("https://seven.sliccy.ai/missing");
+        frame["loaderId"] = json!("L2");
+        SwapScript { detach_events: vec![json!({ "method": "Page.frameNavigated", "sessionId": guard, "params": { "frame": frame } })], ..Default::default() }
+    });
+    assert_eq!(cdp.sealed_children.get("C").map(String::as_str), Some("https://seven.sliccy.ai"));
+    failed_swap_read(cdp, session, browser, 2, "new seal");
+}
+
+#[test]
+fn c8_iframe_error_only_a_swap_of_the_read_child_starts_a_retry() {
+    for name in ["attach", "remove", "navigation", "same document", "missing id", "non-string id", "other child", "swap then remove"] {
+        let (cdp, session, browser) = scripted_child(ordinary_swap_row(), "read", |guard| {
+            let mut frame = swap_error_frame(SWAP_FAILED);
+            let event = |method: &str, params: Value| json!({ "method": method, "sessionId": guard, "params": params });
+            let moves = match name {
+                "attach" => vec![event("Page.frameAttached", json!({ "frameId": "C", "parentFrameId": "T" }))],
+                "remove" => vec![event("Page.frameDetached", json!({ "frameId": "C", "reason": "remove" }))],
+                "navigation" => vec![event("Page.frameNavigated", json!({ "frame": frame }))],
+                "same document" => vec![event("Page.navigatedWithinDocument", json!({ "frameId": "C", "url": SWAP_FAILED }))],
+                "missing id" => { frame.as_object_mut().unwrap().remove("id"); vec![] },
+                "non-string id" => { frame["id"] = json!(1); vec![] },
+                "other child" => { frame["id"] = json!("SIBLING"); vec![event("Page.frameDetached", json!({ "frameId": "SIBLING", "reason": "swap" }))] },
+                _ => vec![event("Page.frameDetached", json!({ "frameId": "C", "reason": "swap" })), event("Page.frameDetached", json!({ "frameId": "C", "reason": "remove" }))],
+            };
+            SwapScript { first_moves: Some(moves), first_frame: Some(frame), ..Default::default() }
+        });
+        failed_swap_read(cdp, session, browser, 1, name);
+    }
+}
+
+#[test]
+fn c8_iframe_error_retry_requires_the_same_child() {
+    let mut row = ordinary_swap_row();
+    row.frame["id"] = json!("SIBLING");
+    let (cdp, session, browser) = scripted_child(row, "read", |_| SwapScript { first_frame: Some(swap_error_frame(SWAP_FAILED)), ..Default::default() });
+    failed_swap_read(cdp, session, browser, 2, "other retry frame");
+}
+
+#[test]
+fn c8_iframe_error_matching_inherited_destinations_keep_the_failed_read() {
+    for url in ["about:blank", "ABOUT:blank#doc", "about:srcdoc?x"] {
+        let row = SwapRow { reported: url, frame: swap_error_frame(url), request: None, retry: "ok" };
+        let (cdp, session, browser) = swapped_child(row, "read");
+        failed_swap_read(cdp, session, browser, 2, url);
+    }
+}
+
+#[test]
+fn c8_iframe_error_retry_pins_the_target_revision_until_detach_finishes() {
+    for when in ["retry", "detach", "new url during detach"] {
+        let (cdp, session, browser) = scripted_child(ordinary_swap_row(), "read", |_| {
+            let mut info = swap_child_info(if when == "new url during detach" { "https://other.test/" } else { SWAP_FAILED }, true);
+            info["title"] = json!("updated");
+            let events = vec![json!({ "method": "Target.targetInfoChanged", "params": { "targetInfo": info } })];
+            if when == "retry" { SwapScript { retry_events: events, ..Default::default() } } else { SwapScript { detach_events: events, ..Default::default() } }
+        });
+        failed_swap_read(cdp, session, browser, 2, when);
+    }
 }
 
 #[test]

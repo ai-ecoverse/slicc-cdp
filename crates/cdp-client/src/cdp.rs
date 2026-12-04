@@ -121,6 +121,12 @@ struct DocumentStamp {
     root: Option<(String, String)>,
 }
 
+#[derive(Default)]
+struct FrameVersion {
+    epoch: u64,
+    last_non_swap: u64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct PauseDocument {
     target: String,
@@ -336,7 +342,7 @@ pub struct Cdp {
     frame_sessions: BTreeMap<String, BTreeSet<String>>,
     peer_roots: BTreeMap<String, (String, String)>,
     frame_epoch: u64,
-    frame_versions: BTreeMap<String, u64>,
+    frame_versions: BTreeMap<String, FrameVersion>,
     frame_loaders: BTreeMap<String, String>,
     committed_failed_urls: BTreeMap<String, String>,
     documents: BTreeMap<String, MainDocument>,
@@ -4514,28 +4520,32 @@ impl Cdp {
             (!self.blocked.contains(&session) && !self.session_targets.contains_key(&session)
                 && !self.guards.values().chain(self.notice_sessions.values()).any(|guard| guard == &session)).then_some(session)
         });
+        let same_root = |cdp: &Self| lifetime == cdp.targets.lifetime(&target) && cdp.root_identity(&target) == root;
         let mut observed = None;
+        let mut retry = None;
         if let Some(session) = &private {
             let kept = self.notice_sessions.get(&target) == Some(session);
             self.guard_sessions.insert(session.clone());
-            let mut epoch = self.frame_epoch;
-            let mut tree = self.exchange_reply("Page.getFrameTree", json!({}), Some(session), step(), false);
-            if info["type"] == "iframe" && !step().is_zero() && self.origin_read_moved(&target, session, kept, lifetime, &root, &tree, epoch) {
-                let again = self.frame_epoch;
-                let retried = self.exchange_reply("Page.getFrameTree", json!({}), Some(session), step(), false);
-                if retried.as_ref().ok().and_then(|tree| tree.pointer("/frameTree/frame")).is_some_and(|frame| self.main_frame_current(frame, again) && self.reported_ordinary_error(&target, frame)) {
-                    (epoch, tree) = (again, retried);
-                }
+            let read = |cdp: &mut Self| cdp.exchange_reply("Page.getFrameTree", json!({}), Some(session), step(), false)
+                .ok()?.pointer_mut("/frameTree/frame").map(Value::take);
+            let detached = |cdp: &Self| cdp.pending_events.iter().any(|p| p.session_event("Target.detachedFromTarget", session));
+            let released = |cdp: &Self| detached(cdp) || kept && cdp.notice_sessions.get(&target) != Some(session);
+            let live = |cdp: &Self| !released(cdp) && cdp.probing.contains(&target) && !cdp.blocked.contains(session);
+            let epoch = self.frame_epoch;
+            let first = read(self);
+            if let Some(stale) = first.as_ref().filter(|frame| info["type"] == "iframe" && self.child_swapped_since(&target, frame, epoch)
+                && !step().is_zero() && live(self) && lifetime.is_some() && same_root(self)) {
+                let epoch = self.frame_epoch;
+                let revision = self.targets.revision(&target);
+                retry = read(self).filter(|frame| frame["id"] == stale["id"]).map(|frame| (frame, epoch, revision));
             }
-            let detached = self.pending_events.iter().any(|p| p.session_event("Target.detachedFromTarget", session));
-            if detached { self.finish_detach(session); }
-            let released = detached || kept && self.notice_sessions.get(&target) != Some(session);
-            let live = !released && self.probing.contains(&target) && !self.blocked.contains(session);
-            if let Ok(mut tree) = tree {
-                if let Some(frame) = tree.pointer_mut("/frameTree/frame").filter(|f| live && self.main_frame_current(f, epoch) && lifetime == self.targets.lifetime(&target) && self.root_identity(&target) == root) {
-                    self.observe_probed_root(&target, frame);
-                    observed = Some(frame.take());
-                }
+            let live = live(self);
+            let released = released(self);
+            if detached(self) { self.finish_detach(session); }
+            if !live { retry = None; }
+            if let Some(frame) = first.filter(|f| live && self.main_frame_current(f, epoch) && same_root(self)) {
+                self.observe_probed_root(&target, &frame);
+                observed = Some(frame);
             }
             if live && !self.guards.contains_key(&target) && (kept || notice && info["attached"].is_boolean())
                 && lifetime.is_some() && lifetime == self.targets.lifetime(&target)
@@ -4548,7 +4558,12 @@ impl Cdp {
             self.pending_events.retain(|p| !(p.session_event("Target.detachedFromTarget", session)
                 || p.target() == Some(&target) && p.session_event("Target.attachedToTarget", session)));
         }
-        if lifetime.is_some() && lifetime == self.targets.lifetime(&target) && self.root_identity(&target) == root {
+        if lifetime.is_some() && same_root(self) {
+            if let Some((frame, _, _)) = retry.filter(|(frame, epoch, revision)| self.probing.contains(&target) && self.main_frame_current(frame, *epoch)
+                && self.targets.revision(&target) == *revision && self.reported_ordinary_error(&target, frame)) {
+                self.observe_probed_root(&target, &frame);
+                observed = Some(frame);
+            }
             self.note_origin_read(&target, self.guard.inheriting(&url), observed.as_ref());
         }
         self.probing.remove(&target);
@@ -4557,18 +4572,16 @@ impl Cdp {
         observed
     }
 
-    fn origin_read_moved(&self, target: &str, session: &str, kept: bool, lifetime: Option<u64>, root: &Option<(String, String)>, tree: &Result<Value, String>, epoch: u64) -> bool {
-        tree.as_ref().ok().and_then(|tree| tree.pointer("/frameTree/frame")).is_some_and(|frame| !self.main_frame_current(frame, epoch))
-            && !self.pending_events.iter().any(|p| p.session_event("Target.detachedFromTarget", session))
-            && !(kept && self.notice_sessions.get(target).map(String::as_str) != Some(session))
-            && self.probing.contains(target) && !self.blocked.contains(session)
-            && lifetime == self.targets.lifetime(target) && self.root_identity(target) == *root
+    fn child_swapped_since(&self, target: &str, frame: &Value, epoch: u64) -> bool {
+        let Some(id) = frame["id"].as_str().filter(|id| frame_text_known(id)) else { return false };
+        self.own_frame_ids(target).any(|own| own == id) && self.frame_versions.get(id).is_some_and(|version| version.epoch > epoch && version.last_non_swap <= epoch)
     }
 
     fn reported_ordinary_error(&self, target: &str, frame: &Value) -> bool {
         let unreachable = frame["unreachableUrl"].as_str().unwrap_or("");
-        self.guard.error_document(frame["url"].as_str().unwrap_or(""), frame["securityOrigin"].as_str().unwrap_or("")) && self.ordinary_unreachable(unreachable)
-            && self.targets.get(target).is_some_and(|info| info["url"].as_str() == Some(unreachable))
+        self.guard.error_document(frame["url"].as_str().unwrap_or(""), frame["securityOrigin"].as_str().unwrap_or("")) && self.ordinary_http_document_url(unreachable)
+            && self.targets.get(target).is_some_and(|info| info["type"] == "iframe" && info["url"].as_str() == Some(unreachable))
+            && self.own_frame_ids(target).any(|id| frame["id"] == id)
     }
 
     fn reported_probe_origin(origin: &str) -> bool {
@@ -4858,8 +4871,14 @@ impl Cdp {
         epoch == self.frame_epoch || self.tree_matches_updates(tree, epoch)
     }
 
+    fn note_frame_version(&mut self, id: &str, swap: bool) {
+        let version = self.frame_versions.entry(id.to_string()).or_default();
+        version.epoch = self.frame_epoch;
+        if !swap { version.last_non_swap = self.frame_epoch; }
+    }
+
     fn main_frame_current(&self, frame: &Value, epoch: u64) -> bool {
-        frame.get("id").and_then(Value::as_str).is_some_and(|id| self.frame_versions.get(id).is_none_or(|version| *version <= epoch))
+        frame.get("id").and_then(Value::as_str).is_some_and(|id| self.frame_versions.get(id).is_none_or(|version| version.epoch <= epoch))
     }
 
     fn tree_identities_current(&self, tree: &Value, epoch: u64) -> bool {
@@ -4867,7 +4886,7 @@ impl Cdp {
         let mut nodes = vec![&tree["frameTree"]];
         while let Some(node) = nodes.pop() {
             let frame = &node["frame"];
-            if let Some(id) = frame["id"].as_str().filter(|id| self.frame_versions.get(*id).is_some_and(|v| *v > epoch)) {
+            if let Some(id) = frame["id"].as_str().filter(|id| self.frame_versions.get(*id).is_some_and(|v| v.epoch > epoch)) {
                 if self.frame_loaders.get(id).is_some_and(|loader| frame["loaderId"].as_str() != Some(loader))
                     || frame["unreachableUrl"].as_str().unwrap_or("") != self.committed_failed_urls.get(id).map_or("", String::as_str) { return false }
             }
@@ -4879,7 +4898,7 @@ impl Cdp {
     fn tree_matches_updates(&self, tree: &Value, epoch: u64) -> bool {
         let mut frames = BTreeMap::new();
         if let Some(node) = tree.get("frameTree") { Self::collect_frames(node, &mut frames); }
-        let updates = self.frame_versions.iter().filter(|(_, version)| **version > epoch).collect::<Vec<_>>();
+        let updates = self.frame_versions.iter().filter(|(_, version)| version.epoch > epoch).collect::<Vec<_>>();
         !updates.is_empty() && updates.iter().all(|(id, _)| self.frames.get(*id).is_some_and(|known| {
             frames.get(*id).is_some_and(|fresh| known.get(..2) == fresh.get(..2)
                 && known.iter().skip(2).all(|origin| Some(origin) == fresh.get(1)))
@@ -5285,7 +5304,7 @@ impl Cdp {
                     self.frame_loaders.remove(id);
                     self.note_parent(id, params["parentFrameId"].as_str().filter(|_| method == "Page.frameAttached").unwrap_or(""));
                     if method == "Page.frameDetached" && params["reason"] == "remove" { self.probed_roots.retain(|_, root| root.frame != id); }
-                    self.frame_versions.insert(id.to_string(), self.frame_epoch);
+                    self.note_frame_version(id, method == "Page.frameDetached" && params["reason"] == "swap");
                     for frames in self.frame_sessions.values_mut() {
                         frames.remove(id);
                     }
@@ -5293,7 +5312,7 @@ impl Cdp {
             }
             "Page.navigatedWithinDocument" => {
                 if let Some(id) = params.get("frameId").and_then(Value::as_str) {
-                    self.frame_versions.insert(id.to_string(), self.frame_epoch);
+                    self.note_frame_version(id, false);
                     if let Some(known) = self.frames.get_mut(id).and_then(|known| known.first_mut()) {
                         *known = params.get("url").and_then(Value::as_str).unwrap_or("").to_string();
                     }
@@ -5328,7 +5347,7 @@ impl Cdp {
                     {
                         self.frame_decisions.insert(id.to_string(), false);
                     }
-                    self.frame_versions.insert(id.to_string(), self.frame_epoch);
+                    self.note_frame_version(id, false);
                     self.frame_sessions.entry(session.clone()).or_default().insert(id.to_string());
                     if frame.get("parentId").is_some() && (self.guard.url(&url) || self.guard.url(&origin)) {
                         self.protect_bound_frame_owner(id);
@@ -6849,8 +6868,8 @@ impl Cdp {
     fn pause_document(&self, value: &Paused) -> Option<PauseDocument> {
         let target = self.session_target(&value.session_id)?;
         let root = self.root_identity(&target);
-        let root_epoch = root.as_ref().and_then(|(id, _)| self.frame_versions.get(id).copied());
-        let frame_epoch = self.frame_versions.get(&value.frame_id).copied();
+        let root_epoch = root.as_ref().and_then(|(id, _)| self.frame_versions.get(id).map(|version| version.epoch));
+        let frame_epoch = self.frame_versions.get(&value.frame_id).map(|version| version.epoch);
         Some(PauseDocument { lifetime:self.targets.lifetime(&target), target, root, root_epoch, frame_epoch })
     }
 
