@@ -147,6 +147,9 @@ fn child_committed_during_tree_read() -> Value {
 }
 
 fn seal(cdp: &mut Cdp) {
+    cdp.guards.insert("PAGE".into(), "PRIVATE".into());
+    cdp.guard_sessions.insert("PRIVATE".into());
+    cdp.session_targets.insert("PRIVATE".into(), "PAGE".into());
     cdp.session_targets.insert("S".into(), "PAGE".into());
     cdp.documents.insert("PAGE".into(), super::super::MainDocument {
         frame_id: "ROOT".into(),

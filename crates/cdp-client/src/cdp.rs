@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 #[path = "document_verification.rs"]
 mod document_verification;
-pub use document_verification::FramePlacement;
+pub use document_verification::{EvalAttachTree, FramePlacement};
 #[path = "eval_early.rs"]
 mod eval_early;
 #[path = "har_guard.rs"]
@@ -22,6 +22,8 @@ mod coverage;
 mod subscriptions;
 #[path = "sealed.rs"]
 mod sealed;
+#[path = "projected_trees.rs"]
+mod projected_trees;
 #[path = "document_order.rs"]
 mod document_order;
 #[path = "navigation_away.rs"]
@@ -1485,6 +1487,11 @@ impl Cdp {
         } else { None };
         if let Some(target) = interception { self.confirm_interception_target(target)?; }
         let frame_epoch = self.frame_epoch;
+        let tree_session = session_id.filter(|_| tree_read(method));
+        let tree_stamp = tree_session.and_then(|s| self.document_stamp(s));
+        if let Some(session) = tree_session.filter(|s| self.document_locked(s)) {
+            return self.projected_tree_call(method, &params, session, timeout);
+        }
         let error_document = self.reply_document(session_id);
         let handoff = self.answer_handoff(method, &params, session_id);
         let pause_ack = self.delivered_fetch_answer(method, &params, session_id);
@@ -1568,6 +1575,11 @@ impl Cdp {
         self.runtime_stage(method, "reply-admission");
         if pause_ack { return Ok(json!({})); }
         let setup_ack = method == "Debugger.disable" || locked_setup || self.locked_setup(method, session_id);
+        if tree_read(method) && self.needs_tree_projection(session_id.unwrap_or(""), &result) {
+            let session = tree_session.ok_or_else(|| self.refusal())?;
+            if self.frame_epoch != frame_epoch || self.document_stamp(session) != tree_stamp { return Err(self.refusal()) }
+            return self.projected_tree_call(method, &params, session, timeout);
+        }
         if let Some(at) = coverage { self.coverage_reply(method, &params, session_id.unwrap_or(""), &checks, at, &mut result)?; }
         let result = self.after(method, &params, session_id, if setup_ack { json!({}) } else { result })?;
         self.bind_streams(method, session_id, &result, &checks);
@@ -1749,7 +1761,9 @@ impl Cdp {
         session_id: Option<&str>,
     ) -> Result<(), String> {
         let session_id = session_id.filter(|id| !id.is_empty());
-        if subscriptions::command(method) { return self.call(method, params, session_id).map(drop) }
+        if subscriptions::command(method) || tree_read(method) {
+            return self.call(method, params, session_id).map(drop);
+        }
         self.admit(method, &params, session_id)?;
         if matches!(method, "Target.createTarget" | "Target.attachToTarget") {
             return Err(format!("{method} must be a call, not a notify\n"));
@@ -1813,6 +1827,7 @@ impl Cdp {
 
     fn admit_for(&mut self, method: &str, params: &Value, session_id: Option<&str>, holder_debugger: bool, refresh_left: Duration) -> Result<(), String> {
         if let Some(error) = self.guard.configuration_error() { return Err(format!("{error}\n")) }
+        if tree_read(method) && !params.as_object().is_some_and(|p| p.is_empty()) { return Err(self.refusal()) }
         if !holder_debugger && subscriptions::command(method) {
             self.release_stale_subscription_pauses();
             if session_id.is_some_and(|s| self.subscription_dialog_open(s)) { return Err(self.refusal()) }
@@ -2739,7 +2754,6 @@ impl Cdp {
         }
         if matches!(method, "Page.getFrameTree" | "Page.getResourceTree") {
             self.admit_frame_carrier_reply(session_id, &mut result)?;
-            self.project_sealed_tree(method, session_id, &mut result);
         }
         let history_flags = if method == "Page.getNavigationHistory" {
             let flags = self.history_protected_flags(&result);
@@ -6396,23 +6410,45 @@ impl Cdp {
     }
 
     fn exchange_reply_code(&mut self, method: &str, params: Value, session_id: Option<&str>, timeout: Duration, pinned: bool, missing_method: &mut Option<i64>) -> Result<Value, String> {
+        let document = self.reply_document(session_id);
+        let wire = self.exchange_envelope(method, params, session_id, timeout, pinned)?;
+        self.unpack_reply(method, wire, session_id, &document, missing_method)
+    }
+
+    fn exchange_envelope(&mut self, method: &str, params: Value, session_id: Option<&str>, timeout: Duration, pinned: bool) -> Result<Value, String> {
         if self.renderer_crashed(session_id, None) { return Err(RENDERER_CRASHED.to_string()) }
         self.eval_attach_early_admit_execution(method, session_id)?;
         let id = self.send(method, params, session_id)?;
         self.waiting_calls.insert(id);
-        let result = self.raw_reply_code(method, id, session_id, timeout, pinned, missing_method);
+        let result = self.raw_envelope(method, id, session_id, timeout, pinned);
         self.waiting_calls.remove(&id);
         self.call_replies.remove(&id);
         result
     }
 
     fn raw_reply(&mut self, method: &str, id: i64, session_id: Option<&str>, timeout: Duration, pinned: bool) -> Result<Value, String> {
-        self.raw_reply_code(method, id, session_id, timeout, pinned, &mut None)
+        let document = self.reply_document(session_id);
+        let wire = self.raw_envelope(method, id, session_id, timeout, pinned)?;
+        self.unpack_reply(method, wire, session_id, &document, &mut None)
     }
 
-    fn raw_reply_code(&mut self, method: &str, id: i64, session_id: Option<&str>, timeout: Duration, pinned: bool, missing_method: &mut Option<i64>) -> Result<Value, String> {
+    fn unpack_reply(&mut self, method: &str, wire: Value, session_id: Option<&str>, document: &ReplySource, missing_method: &mut Option<i64>) -> Result<Value, String> {
+        if let Some(error) = wire.get("error") {
+            *missing_method = error["code"].as_i64().filter(|&code| code == -32601);
+            return Err(self.backend_error(method, error, session_id, document));
+        }
+        if method == "Target.attachToTarget" {
+            if let Some(session) = wire.pointer("/result/sessionId").and_then(Value::as_str) {
+                self.blocked.remove(session);
+                self.detached_ordinary.remove(session);
+                self.away_sessions.remove(session);
+            }
+        }
+        Ok(wire.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    fn raw_envelope(&mut self, method: &str, id: i64, session_id: Option<&str>, timeout: Duration, pinned: bool) -> Result<Value, String> {
         let deadline = Instant::now() + timeout;
-        let document = self.reply_document(session_id);
         let was_blocked = session_id.is_some_and(|session| self.blocked.contains(session));
         loop {
             if self.renderer_crashed(session_id, None) { return Err(RENDERER_CRASHED.to_string()) }
@@ -6431,18 +6467,7 @@ impl Cdp {
                 if session_id.zip(value["sessionId"].as_str()).is_some_and(|(expected, actual)| expected != actual) { return Err(self.unverified()) }
                 self.detach_reply(id, &value);
                 self.fetch_reply(id, &value);
-                if let Some(error) = value.get("error") {
-                    *missing_method = error["code"].as_i64().filter(|&code| code == -32601);
-                    return Err(self.backend_error(method, error, session_id, &document));
-                }
-                if method == "Target.attachToTarget" {
-                    if let Some(session) = value.pointer("/result/sessionId").and_then(Value::as_str) {
-                        self.blocked.remove(session);
-                        self.detached_ordinary.remove(session);
-                        self.away_sessions.remove(session);
-                    }
-                }
-                return Ok(value.get("result").cloned().unwrap_or(Value::Null));
+                return Ok(value);
             }
             let detached = value.get("method").and_then(|v| v.as_str())
                 == Some("Target.detachedFromTarget")
@@ -7006,6 +7031,10 @@ impl Cdp {
 pub fn transport_error(message: &str) -> bool {
     ["websocket ", "unexpected binary websocket frame", "unsupported websocket opcode ", "CDP response was not JSON"].iter().any(|prefix| message.starts_with(prefix))
         || [NOTICE_OVERFLOW, IDS_EXHAUSTED].contains(&message)
+}
+
+fn tree_read(method: &str) -> bool {
+    matches!(method, "Page.getFrameTree" | "Page.getResourceTree")
 }
 
 fn target_record(info: &Value) -> bool {

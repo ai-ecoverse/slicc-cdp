@@ -140,6 +140,7 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     'Target.getTargets',
     'Target.getTargetInfo',
     'Page.getFrameTree',
+    'Page.getResourceTree',
     'Page.navigateToHistoryEntry',
     'Runtime.enable',
     'Fetch.disable',
@@ -187,6 +188,18 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Page.frameNavigated',
         'Page.frameStartedNavigating',
         'Target.detachedFromTarget',
+      ],
+    },
+    '../../playwright-cli/src/discover_header_pages_test.rs': {
+      sent: [],
+      events: [
+        'Page.frameDetached',
+        'Page.frameNavigated',
+        'Network.requestWillBeSent',
+        'Network.responseReceived',
+        'Network.loadingFinished',
+        'Network.loadingFailed',
+        'Target.targetInfoChanged',
       ],
     },
     'zone_rows_test.rs': {
@@ -433,6 +446,7 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Emulation.setDeviceMetricsOverride',
         'Debugger.enable',
         'Page.getFrameTree',
+        'Page.getResourceTree',
         'Emulation.setFocusEmulationEnabled',
         'Emulation.setEmulatedMedia',
         'Fetch.enable',
@@ -476,6 +490,10 @@ test('every Rust CLI and client method has an explicit content policy', async ()
       events: ['Page.frameAttached', 'Page.frameNavigated', 'Runtime.executionContextCreated'],
     },
   };
+  const treeReads = ['Page.getFrameTree', 'Page.getResourceTree'];
+  const dispatch = client.split('fn tree_read(', 2)[1]?.split('\n}', 1)[0];
+  assert.deepEqual(literals(dispatch ?? '').sort(), treeReads);
+  for (const method of treeReads) assert.ok(scripted['sealed_test.rs'].sent.includes(method));
   for (const [file, { sent, events: scriptedEvents }] of Object.entries(scripted)) {
     const text = await readFile(path.join(root, 'crates/cdp-client/src', file), 'utf8');
     const found = new Set(literals(text));
