@@ -142,6 +142,35 @@ struct PauseDocument {
 struct QueuedPause {
     value: Paused,
     document: Option<PauseDocument>,
+    published: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DeliveredPause { Request, Response, Auth }
+
+impl DeliveredPause {
+    fn accepts(self, method: &str, params: &Value) -> bool {
+        let fields: &[&str] = match method {
+            "Fetch.continueRequest" if self != Self::Auth => &["url", "method", "postData", "headers", "interceptResponse"],
+            "Fetch.continueResponse" if self == Self::Response => &["responseCode", "responsePhrase", "responseHeaders", "binaryResponseHeaders"],
+            "Fetch.fulfillRequest" if self != Self::Auth => &["responseCode", "responsePhrase", "responseHeaders", "binaryResponseHeaders", "body"],
+            "Fetch.failRequest" if self != Self::Auth => &["errorReason"],
+            "Fetch.continueWithAuth" if self == Self::Auth => &["authChallengeResponse"],
+            _ => return false,
+        };
+        params.as_object().is_some_and(|p| p.keys().all(|key| key == "requestId" || fields.contains(&key.as_str())))
+    }
+}
+
+enum FetchReceipt {
+    Answer((String, String), u64),
+    Disable(String),
+}
+
+impl FetchReceipt {
+    fn session(&self) -> &str {
+        match self { Self::Answer((session, _), _) | Self::Disable(session) => session }
+    }
 }
 
 type EventDocument = (Option<DocumentStamp>, u64);
@@ -257,7 +286,7 @@ pub struct Cdp {
     guard: Protected,
     paused: VecDeque<QueuedPause>,
     deciders: BTreeMap<String, Decider>,
-    decided: BTreeMap<i64, (String, String, ReplySource)>,
+    decided: BTreeMap<i64, (String, Option<String>, ReplySource)>,
     fetch_errors: Vec<String>,
     blocked: BTreeSet<String>,
     crashed_sessions: BTreeSet<String>,
@@ -316,8 +345,9 @@ pub struct Cdp {
     protected_resources: BTreeSet<(String, String)>,
     protected_target_resources: BTreeSet<(String, String)>,
     source_resources: BTreeMap<(String, String), String>,
-    handed: BTreeSet<(String, String)>,
-    answering: BTreeMap<i64, (String, String)>,
+    handoff: u64,
+    handed: BTreeMap<(String, String), (DeliveredPause, u64)>,
+    answering: BTreeMap<i64, FetchReceipt>,
     held: BTreeMap<String, Vec<(Value, EventDocument)>>,
     streams: BTreeMap<String, (Option<String>, Option<DocumentState>)>,
     document_epochs: BTreeMap<String, u64>,
@@ -453,7 +483,7 @@ impl Cdp {
             else { let _ = self.raw_call("Target.detachFromTarget", json!({"sessionId":session}), None, left.min(DOCUMENT_CHECK)); }
         }
         if self.receive_budget.is_some() {
-            while !self.detaching.is_empty() && matches!(self.pump(deadline), Ok(true)) {}
+            while !self.detaching.is_empty() && matches!(self.pump_message(deadline), Ok(true)) {}
         }
     }
 
@@ -572,7 +602,8 @@ impl Cdp {
             protected_resources: BTreeSet::new(),
             protected_target_resources: BTreeSet::new(),
             source_resources: BTreeMap::new(),
-            handed: BTreeSet::new(),
+            handoff: 0,
+            handed: BTreeMap::new(),
             answering: BTreeMap::new(),
             held: BTreeMap::new(),
             streams: BTreeMap::new(),
@@ -758,13 +789,10 @@ impl Cdp {
         match decider {
             Some(decider) => {
                 self.deciders.insert(session_id.to_string(), decider);
-                let queued: Vec<_> = self.paused.drain(..).collect();
-                for paused in queued {
-                    if paused.session_id == session_id {
-                        self.decide_inline(paused);
-                    } else {
-                        self.paused.push_back(paused);
-                    }
+                while self.deciders.contains_key(session_id) {
+                    let Some(index) = self.paused.iter().position(|p| p.session_id == session_id) else { break };
+                    let paused = self.paused.remove(index).unwrap();
+                    self.decide_inline(paused);
                 }
             }
             None => {
@@ -1407,7 +1435,7 @@ impl Cdp {
             if let Some(session) = params.get("sessionId").and_then(Value::as_str) {
                 let settle = Instant::now() + OPTIONAL_STEP;
                 while self.detaching.values().any(|have| have == session) {
-                    if Instant::now() >= settle || !self.pump(settle)? {
+                    if Instant::now() >= settle || !self.pump_message(settle)? {
                         break;
                     }
                 }
@@ -1469,6 +1497,8 @@ impl Cdp {
             return self.projected_tree_call(method, &params, session, timeout);
         }
         let error_document = self.reply_document(session_id);
+        let handoff = self.answer_handoff(method, &params, session_id);
+        let pause_ack = self.delivered_fetch_answer(method, &params, session_id);
         if self.lock_refuses_content(method, &params, session_id) { return Err(self.refusal()) }
         let locked_setup = self.locked_setup(method, session_id);
         #[cfg(test)]
@@ -1528,13 +1558,7 @@ impl Cdp {
                 self.verify_execution_document_unchanged_or_ordinary(&checks)?;
             }
         }
-        if let (true, Some(session), Some(id)) = (
-            shield::answers_interception(method),
-            session_id,
-            shield::request_key(&params),
-        ) {
-            self.settle(session, &id);
-        }
+        if let Some((key, receipt)) = handoff { self.settle_handoff(key, receipt); }
         if let Some(session) = session_id {
             if self.blocked.contains(session) && !harmless(method, &params) && !executed {
                 return Err(self.refusal());
@@ -1553,6 +1577,7 @@ impl Cdp {
         }
         #[cfg(test)]
         self.runtime_stage(method, "reply-admission");
+        if pause_ack { return Ok(json!({})); }
         let setup_ack = method == "Debugger.disable" || locked_setup || self.locked_setup(method, session_id);
         if tree_read(method) && self.needs_tree_projection(session_id.unwrap_or(""), &result) {
             let session = tree_session.ok_or_else(|| self.refusal())?;
@@ -1753,15 +1778,10 @@ impl Cdp {
         }
         self.prepare(method, &params, session_id, Instant::now() + DOCUMENT_CHECK)?;
         if self.lock_refuses_content(method, &params, session_id) { return Err(self.refusal()) }
-        let answered = shield::answers_interception(method)
-            .then(|| shield::request_key(&params))
-            .flatten()
-            .zip(session_id.map(str::to_string));
+        let answered = self.answer_handoff(method, &params, session_id);
         let (forwarded, params) = self.fetch_command(method, params, session_id);
         let sent = self.send(&forwarded, params, session_id)?;
-        if let Some((id, session)) = answered {
-            self.answering.insert(sent, (session, id));
-        }
+        if let Some((key, receipt)) = answered { self.answering.insert(sent, FetchReceipt::Answer(key, receipt)); }
         Ok(())
     }
 
@@ -1845,6 +1865,8 @@ impl Cdp {
             if self.guard_sessions.contains(session) {
                 return Err(self.refusal());
             }
+        }
+        if let Some(session) = session_id.filter(|s| !self.delivered_fetch_answer(method, params, Some(s))) {
             if let Some(target) = self.session_target(session) {
                 if self.failed_origin_reads.contains(&target) && !self.guard.sealed_allowed(method) { self.retry_origin_read(&target, refresh_left); }
                 if !self.refresh(&target, refresh_left)? && !(self.sealed_session(session) && self.sealed_method_allowed(method, params)) { return Err(self.refusal()) }
@@ -2017,12 +2039,12 @@ impl Cdp {
         if shield::interception_method(method) {
             let id = shield::request_key(params).unwrap_or_default();
             let handed = session_id
-                .is_some_and(|session| self.handed.contains(&(session.to_string(), id.clone())));
-            if !handed || self.requests.get(&id) == Some(&true) {
+                .is_some_and(|session| self.handed.contains_key(&(session.to_string(), id.clone())));
+            if !handed || self.requests.get(&id) == Some(&true) || session_id.is_some_and(|s| self.blocked.contains(s)) {
                 return Err(UNSEEN.into());
             }
         }
-        if let Some(session) = session_id.filter(|_| issued) { self.issue(params, session)?; }
+        if let Some(session) = session_id.filter(|_| issued) { self.issue(method, params, session)?; }
         if shield::body_method(method) {
             let id = shield::request_key(params);
             match id.as_deref().and_then(|id| self.request_state(id)) {
@@ -2032,7 +2054,7 @@ impl Cdp {
                     let deadline = Instant::now() + Duration::from_secs(2);
                     let mut known = None;
                     while known.is_none() && Instant::now() < deadline {
-                        if !self.pump(deadline)? {
+                        if !self.pump_message(deadline)? {
                             break;
                         }
                         known = id.as_deref().and_then(|id| self.request_state(id));
@@ -3625,7 +3647,7 @@ impl Cdp {
                 return Ok(());
             }
             let left = deadline.saturating_duration_since(Instant::now());
-            self.pump(Instant::now() + left.min(Duration::from_millis(100)))?;
+            self.pump_message(Instant::now() + left.min(Duration::from_millis(100)))?;
         }
     }
 
@@ -5587,9 +5609,52 @@ impl Cdp {
         }
     }
 
+    fn delivered_fetch_answer(&self, method: &str, params: &Value, session: Option<&str>) -> bool {
+        if !method.starts_with("Fetch.") { return false }
+        let Some((session, id)) = session.zip(params["requestId"].as_str()) else { return false };
+        self.handed.get(&(session.into(), id.into())).is_some_and(|(stage, _)| stage.accepts(method, params))
+            && self.request_state(id) != Some(true) && !self.blocked.contains(session)
+    }
+
+    fn answer_handoff(&self, method: &str, params: &Value, session: Option<&str>) -> Option<((String, String), u64)> {
+        if !shield::answers_interception(method) { return None }
+        let key = (session?.to_string(), shield::request_key(params)?);
+        let receipt = self.handed.get(&key)?.1;
+        Some((key, receipt))
+    }
+
+    fn fetch_reply(&mut self, id: i64, value: &Value) {
+        let Some(receipt) = self.answering.remove(&id) else { return };
+        if value.get("error").is_some() || value["sessionId"].as_str().is_some_and(|s| s != receipt.session()) { return }
+        match receipt {
+            FetchReceipt::Answer(key, receipt) => self.settle_handoff(key, receipt),
+            FetchReceipt::Disable(session) => self.release_pauses(&session, false),
+        }
+    }
+
+    fn settle_handoff(&mut self, key: (String, String), receipt: u64) {
+        if self.handed.get(&key).is_some_and(|(_, current)| *current == receipt) {
+            self.paused.retain(|p| p.published != Some(receipt));
+            self.settle(&key.0, &key.1);
+        }
+    }
+
+    fn hand_stage(&mut self, session: &str, id: &str, stage: DeliveredPause) -> u64 {
+        self.handoff += 1;
+        self.handed.insert((session.into(), id.into()), (stage, self.handoff));
+        self.handoff
+    }
+
+    fn hand_pause(&mut self, paused: &QueuedPause) -> u64 {
+        paused.published.unwrap_or_else(|| {
+            let stage = if paused.is_response() { DeliveredPause::Response } else { DeliveredPause::Request };
+            self.hand_stage(&paused.session_id, &paused.request_id, stage)
+        })
+    }
+
+    #[cfg(test)]
     fn hand(&mut self, session_id: &str, request_id: &str) {
-        self.handed
-            .insert((session_id.to_string(), request_id.to_string()));
+        self.hand_stage(session_id, request_id, DeliveredPause::Request);
     }
 
     fn settle(&mut self, session_id: &str, request_id: &str) {
@@ -6184,14 +6249,6 @@ impl Cdp {
             .pointer("/params/requestId")
             .and_then(|v| v.as_str())
             .map(str::to_string);
-        let session = value.get("sessionId").and_then(|v| v.as_str());
-        if let (true, Some(session), Some(id)) = (method.starts_with("Fetch."), session, &id) {
-            let session = session.to_string();
-            if value.pointer("/params/resourceType").and_then(Value::as_str) == Some("Document") {
-                self.paused_documents.insert((session.clone(), id.clone()));
-            }
-            self.hand(&session, id);
-        }
         let extra = method.ends_with("ExtraInfo");
         if extra && id.is_some() {
             if let Some(cookies) = value.pointer("/params/associatedCookies").and_then(Value::as_array) {
@@ -6223,6 +6280,12 @@ impl Cdp {
         }
         if !terminal { self.visible_network(&value); }
         if let Some(published) = subscription { *published = true; }
+        if value["method"] == "Fetch.authRequired" {
+            if let (Some(session), Some(id)) = (value["sessionId"].as_str(), &id) {
+                if value["params"]["resourceType"] == "Document" { self.paused_documents.insert((session.into(), id.clone())); }
+                self.hand_stage(session, id, DeliveredPause::Auth);
+            }
+        }
         self.events.push(value);
         if let Some(id) = id {
             if self.requests.get(&id) == Some(&false) {
@@ -6450,6 +6513,7 @@ impl Cdp {
             if value.get("id").and_then(|item| item.as_i64()) == Some(id) {
                 if session_id.zip(value["sessionId"].as_str()).is_some_and(|(expected, actual)| expected != actual) { return Err(self.unverified()) }
                 self.detach_reply(id, &value);
+                self.fetch_reply(id, &value);
                 return Ok(value);
             }
             let detached = value.get("method").and_then(|v| v.as_str())
@@ -6487,6 +6551,9 @@ impl Cdp {
         }
         if method == "Runtime.evaluate" { self.last_evaluation = id; }
         self.ws.send_text(&message.to_string()).map_err(|error| self.closing(error))?;
+        if method == "Fetch.disable" {
+            if let Some(session) = session_id { self.answering.insert(id, FetchReceipt::Disable(session.into())); }
+        }
         if method == "Target.detachFromTarget" {
             if let Some(session) = message.pointer("/params/sessionId").and_then(Value::as_str) {
                 self.detaching.insert(id, session.to_string());
@@ -6522,7 +6589,32 @@ impl Cdp {
         }
     }
 
+    fn publish_pauses(&mut self) -> bool {
+        let mut published = false;
+        let Some(from) = self.paused.iter().position(|p| p.published.is_none()) else { return false };
+        for mut paused in self.paused.split_off(from) {
+            if paused.published.is_some() { self.paused.push_back(paused); continue }
+            if !self.pause_current(&paused) {
+                self.continue_plain(&paused.session_id, &paused.request_id);
+                continue;
+            }
+            self.events.push(paused.event());
+            paused.published = Some(self.hand_pause(&paused));
+            self.paused.push_back(paused);
+            published = true;
+        }
+        published
+    }
+
     pub fn pump(&mut self, deadline: Instant) -> Result<bool, String> {
+        self.check_recording()?;
+        if self.publish_pauses() { return Ok(true) }
+        let received = self.pump_message(deadline)?;
+        self.publish_pauses();
+        Ok(received)
+    }
+
+    fn pump_message(&mut self, deadline: Instant) -> Result<bool, String> {
         self.eval_attach_early_sweep();
         let result = match self.recv(deadline)? {
             Some(text) => {
@@ -6550,13 +6642,16 @@ impl Cdp {
             if let Some(index) = found {
                 let placed = self.pause_current(&self.paused[index]);
                 if let Some(paused) = self.paused.remove(index) {
-                    if placed { return Ok(Some(paused.value)) }
-                    self.continue_plain(&paused.session_id, &paused.request_id);
+                    if placed {
+                        self.hand_pause(&paused);
+                        return Ok(Some(paused.value));
+                    }
+                    if paused.published.is_none() { self.continue_plain(&paused.session_id, &paused.request_id); }
                 }
                 continue;
             }
             if session_id.is_some_and(|session| self.content_blocked(session)) { return Err(self.refusal()) }
-            if Instant::now() >= deadline || !self.pump(deadline)? {
+            if Instant::now() >= deadline || !self.pump_message(deadline)? {
                 return Ok(None);
             }
         }
@@ -6664,8 +6759,8 @@ impl Cdp {
         self.dialog_documents.remove(session);
         self.forget_paused(session);
         self.paused_documents.retain(|(owner, _)| owner != session);
-        self.handed.retain(|(owner, _)| owner != session);
-        self.answering.retain(|_, (owner, _)| owner != session);
+        self.handed.retain(|(owner, _), _| owner != session);
+        self.answering.retain(|_, pending| pending.session() != session);
         self.decided.retain(|_, (owner, _, _)| owner != session);
         self.held.remove(session);
         self.navigated_blanks.retain(|_, (owner, _, _)| owner != session);
@@ -6709,11 +6804,7 @@ impl Cdp {
                 navigation.reply = Some(value);
                 return;
             }
-            if let Some((session, request)) = self.answering.remove(&id) {
-                if value.get("error").is_none() {
-                    self.settle(&session, &request);
-                }
-            }
+            self.fetch_reply(id, &value);
             if let Some((session, request, document)) = self.decided.remove(&id) {
                 if let Some(error) = value.get("error") {
                     let text = error
@@ -6723,7 +6814,7 @@ impl Cdp {
                     let (text, _) = shield::redact_text(&self.guard, text);
                     let message = if matches!(document, ReplySource::Document(_) | ReplySource::Unobserved(_)) && document == self.reply_document(Some(&session)) { format!("Fetch: {text}\n") } else { "Fetch: CDP error\n".into() };
                     self.fetch_errors.push(message);
-                    self.continue_plain(&session, &request);
+                    if let Some(request) = request { self.continue_plain(&session, &request); }
                 }
             }
             return;
@@ -6744,6 +6835,11 @@ impl Cdp {
             let session = value.pointer("/params/sessionId").and_then(Value::as_str);
             for navigation in self.navigations.values_mut() {
                 if navigation.session.as_deref() == session { navigation.detached = true; }
+            }
+        }
+        if matches!(value["method"].as_str(), Some("Fetch.requestPaused" | "Fetch.authRequired")) {
+            if let Some((session, id)) = value["sessionId"].as_str().zip(value["params"]["requestId"].as_str()) {
+                self.replace_pause_stage(session, id);
             }
         }
         if self.har_event(&value) {
@@ -6876,7 +6972,6 @@ impl Cdp {
             if paused.resource_type == "Document" {
                 self.paused_documents.insert((paused.session_id.clone(), paused.request_id.clone()));
             }
-            self.hand(&paused.session_id, &paused.request_id);
             let paused = self.stamp_pause(paused);
             if self.deciders.contains_key(&paused.session_id) {
                 self.decide_inline(paused);
@@ -6899,7 +6994,7 @@ impl Cdp {
     }
 
     fn stamp_pause(&self, value: Paused) -> QueuedPause {
-        QueuedPause { document:self.pause_document(&value), value }
+        QueuedPause { document:self.pause_document(&value), value, published:None }
     }
 
     fn sealed_pause(&self, paused: &Paused) -> bool {
@@ -6907,7 +7002,8 @@ impl Cdp {
     }
 
     fn pause_current(&self, paused: &QueuedPause) -> bool {
-        !self.sealed_pause(paused) && !self.content_blocked(&paused.session_id) && !self.sealed_event_session(&paused.session_id) && paused.document == self.pause_document(paused)
+        paused.published.is_none_or(|receipt| self.handed.get(&(paused.session_id.clone(), paused.request_id.clone())).is_some_and(|(_, current)| *current == receipt))
+            && !self.sealed_pause(paused) && !self.content_blocked(&paused.session_id) && !self.sealed_event_session(&paused.session_id) && paused.document == self.pause_document(paused)
     }
 
     fn decide_inline(&mut self, paused: QueuedPause) {
@@ -6915,13 +7011,18 @@ impl Cdp {
             self.answer_protected(&paused);
             return;
         }
-        if !self.pause_current(&paused) { self.continue_plain(&paused.session_id, &paused.request_id); return }
+        if !self.pause_current(&paused) {
+            if paused.published.is_none() { self.continue_plain(&paused.session_id, &paused.request_id); }
+            return;
+        }
         if self.defer_issued(&paused) { return }
-        let Some(decider) = self.deciders.get_mut(&paused.session_id) else {
+        if !self.deciders.contains_key(&paused.session_id) {
             self.paused.push_back(paused);
             return;
-        };
-        let decision = decider(&paused);
+        }
+        let key = (paused.session_id.clone(), paused.request_id.clone());
+        let receipt = self.hand_pause(&paused);
+        let decision = self.deciders.get_mut(&paused.session_id).unwrap()(&paused);
         let (method, params, issued) = match fetch::command(&self.guard, &paused, &decision)
             .and_then(|(method, params)| self.client_issued(method, &params, Some(&paused.session_id)).map(|issued| (method, params, issued))) {
             Ok(command) => command,
@@ -6933,16 +7034,18 @@ impl Cdp {
             }
         };
         if issued {
-            if let Err(message) = self.issue(&params, &paused.session_id) {
+            if let Err(message) = self.issue(method, &params, &paused.session_id) {
                 self.fetch_errors.push(message);
-                self.continue_plain(&paused.session_id, &paused.request_id);
+                if self.handed.get(&key).is_some_and(|(_, current)| *current == receipt) {
+                    self.continue_plain(&paused.session_id, &paused.request_id);
+                }
                 return;
             }
         }
         self.settle(&paused.session_id, &paused.request_id);
         if let Ok(id) = self.send(method, params, Some(&paused.session_id)) {
             self.decided
-                .insert(id, (paused.session_id.clone(), paused.request_id.clone(), self.reply_document(Some(&paused.session_id))));
+                .insert(id, (paused.session_id.clone(), Some(paused.request_id.clone()), self.reply_document(Some(&paused.session_id))));
         }
     }
 
@@ -6979,7 +7082,7 @@ impl Cdp {
             if Instant::now() >= deadline {
                 return Ok(());
             }
-            if !self.pump(deadline)? {
+            if !self.pump_message(deadline)? {
                 return Ok(());
             }
         }
@@ -6997,7 +7100,7 @@ impl Cdp {
             if Instant::now() >= deadline {
                 return Ok(());
             }
-            if !self.pump(deadline)? {
+            if !self.pump_message(deadline)? {
                 return Ok(());
             }
         }
@@ -7634,6 +7737,7 @@ mod tests {
     include!("blank_origin_judges_test.rs");
     include!("kept_origins_test.rs");
     include!("zone_rows_test.rs");
+    include!("pause_ownership_test.rs");
     include!("iframe_error_swap_test.rs");
 
     #[test]

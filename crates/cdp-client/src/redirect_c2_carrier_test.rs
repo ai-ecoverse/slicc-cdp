@@ -65,6 +65,7 @@ fn c2_override_to_a_known_redirector_is_refused_without_blocking_plain_reads() {
     cdp.absorb(json!({"method":"Network.requestWillBeSent","sessionId":"G","params":{"requestId":"GUARD-REDIRECT","request":{"url":redirector}}}));
     cdp.absorb(json!({"method":"Network.responseReceivedExtraInfo","sessionId":"G","params":{"requestId":"GUARD-REDIRECT","statusCode":302,"headers":{"Location":"https://seven.sliccy.ai/private?code=C2_OVERRIDE_FAKE_SECRET"}}}));
     cdp.absorb(json!({"method":"Fetch.requestPaused","sessionId":"S","params":{"requestId":"HOLD","networkId":"PLAIN-NET","frameId":"FRAME","resourceType":"XHR","request":{"url":"https://ordinary.invalid/plain","method":"GET","headers":{}}}}));
+    assert_eq!(cdp.next_paused(Some("S"), Duration::ZERO).unwrap().unwrap().request_id, "HOLD");
     let overridden = cdp.call("Fetch.continueRequest", json!({"requestId":"HOLD","url":format!("{redirector}#another-fragment")}), Some("S"));
     assert!(overridden.unwrap_err().starts_with("slicc: refused:"));
     let body = cdp.call("Network.getResponseBody", json!({"requestId":"PLAIN-NET"}), Some("S")).unwrap();

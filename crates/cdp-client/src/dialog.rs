@@ -83,7 +83,7 @@ impl Cdp {
                 if dialog.frame != target || !self.dialog_url(&dialog.url) { return Err(self.refusal()) }
                 return Ok(());
             }
-            if Instant::now() >= deadline || !self.pump(deadline)? {
+            if Instant::now() >= deadline || !self.pump_message(deadline)? {
                 return Err(self.dialog_absence());
             }
         }

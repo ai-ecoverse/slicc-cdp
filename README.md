@@ -603,6 +603,12 @@ cdp-client = { package = "slicc-cdp-client", version = "1" }
 
 The Fetch helper checks named hosts before enabling interception. In a CDP URL pattern, `?` matches one character; `\?` is a literal query delimiter. The helper refuses a named authority containing an ambiguous `?`. A wildcard in the path is not a host wildcard. Broad unnamed patterns such as `*` are allowed; the guard still checks the actual paused request.
 
+A delivered Fetch pause belongs to its request on the session that received it. A pause queued during another call does not yet belong to the client. `pump()` publishes current pauses to `events()` for event consumers, including `wait_event()`. Returning a pause from `next_paused()` or passing it to a decider also delivers it. Reading the same pause through both the event and typed APIs does not grant a second answer. An auth challenge is delivered when its event is published. A successful answer consumes only the delivered stage, even if its acknowledgement arrives after the next stage is delivered.
+
+On a live, unblocked session, a pending protected navigation, a protected child commit, a document seal or lock, or a failed origin read does not revoke an earlier delivery. The client can continue with URL, method, header or body overrides, fulfil or fail the request, continue a response, or answer an auth challenge as appropriate for that stage. Settlement returns an empty acknowledgement, not access to a protected response or the new document.
+
+The guard checks destination overrides and redirect hops against the request, not the frame’s new document. Protected or unparseable URL overrides are refused. Request `Host` and `:authority` overrides and response `Refresh` overrides that name a protected target are refused on ordinary pages too. A protected root commit blocks the session and starts Fetch disable and detach. A blocked or detached session cannot settle an old pause.
+
 ```rust
 use cdp_client::fetch::{Decision, Fulfill, Interception, Pattern};
 let mut seen = Interception::attach(&mut cdp, &target_id, &[Pattern::response("https://idp.example/authorize*")])?;

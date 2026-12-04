@@ -365,7 +365,7 @@ fn recovered_pauses_check_sealed_ids_at_receipt_and_delivery() {
         }
         cdp.absorb(pause("retained", "R"));
         assert!(cdp.sealed_requests.contains("retained"));
-        assert!(!cdp.handed.contains(&("S".into(), "retained".into())));
+        assert!(!cdp.handed.contains_key(&("S".into(), "retained".into())));
         cdp.absorb(pause("fresh", "new-network"));
         if !inline {
             let p = cdp.next_paused(Some("S"), Duration::ZERO).unwrap().unwrap();
