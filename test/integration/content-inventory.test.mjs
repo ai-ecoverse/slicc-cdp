@@ -165,6 +165,30 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     assert.ok(!classified.has(event), event);
   }
   const scripted = {
+    'pause_ownership_test.rs': {
+      sent: [
+        'Fetch.continueRequest',
+        'Fetch.continueResponse',
+        'Fetch.continueWithAuth',
+        'Fetch.fulfillRequest',
+        'Fetch.failRequest',
+        'Fetch.disable',
+        'Fetch.getResponseBody',
+        'Fetch.takeResponseBodyAsStream',
+        'Network.continueInterceptedRequest',
+        'Network.getResponseBody',
+        'Runtime.evaluate',
+        'Target.detachFromTarget',
+      ],
+      events: [
+        'Fetch.requestPaused',
+        'Fetch.authRequired',
+        'Network.responseReceived',
+        'Page.frameNavigated',
+        'Page.frameStartedNavigating',
+        'Target.detachedFromTarget',
+      ],
+    },
     'zone_rows_test.rs': {
       sent: [
         'DOMStorage.getDOMStorageItems',

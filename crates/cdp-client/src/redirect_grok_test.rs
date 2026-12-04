@@ -33,6 +33,7 @@ fn redirector_override_aliases_are_refused_in_both_interception_apis() {
         cdp.absorb(json!({"method":"Network.requestWillBeSent","sessionId":"G","params":{"requestId":"TAINT","request":{"url":"https://ordinary.invalid/redirector?seed=private#seed"}}}));
         cdp.absorb(json!({"method":"Network.responseReceivedExtraInfo","sessionId":"G","params":{"requestId":"TAINT","statusCode":302,"headers":{"Location":"https://seven.sliccy.ai/private"}}}));
         cdp.absorb(json!({"method":"Fetch.requestPaused","sessionId":"S","params":{"requestId":"HOLD","networkId":"PLAIN","resourceType":"XHR","request":{"url":"https://ordinary.invalid/plain","method":"GET","headers":{}}}}));
+        assert_eq!(cdp.next_paused(Some("S"), Duration::ZERO).unwrap().unwrap().request_id, "HOLD");
         for url in ["https://ordinary.invalid/redirector?changed=1", "https://ordinary.invalid/redirector/", "https://user:pass@ordinary.invalid/redirector", "https://ORDINARY.INVALID:443/a/../redirector/?q=1#x", "blob:https://ordinary.invalid/redirector?blob=1", "://"] {
             let mut params = json!({"url":url});
             params[if method == "Fetch.continueRequest" { "requestId" } else { "interceptionId" }] = json!("HOLD");

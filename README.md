@@ -579,6 +579,8 @@ cdp-client = { package = "slicc-cdp-client", version = "1" }
 
 The Fetch helper checks named hosts before enabling interception. In a CDP URL pattern, `?` matches one character; `\?` is a literal query delimiter. The helper refuses a named authority containing an ambiguous `?`. A wildcard in the path is not a host wildcard. Broad unnamed patterns such as `*` are allowed; the guard still checks the actual paused request.
 
+A delivered Fetch pause belongs to its request on the session that received it. While that session is live, a protected navigation, a protected child commit, a sealed document, a document lock or a failed origin read does not revoke the client’s right to settle the pause. The client can continue with validated URL, method, header or body overrides, fulfil or fail the request, continue a response, or answer a delivered auth challenge. The guard checks destinations and redirect hops against the request, not the frame’s new document. A protected or unparseable destination override is refused. Continuing a request grants no access to a protected response or to the new document. A queued pause is not delivered; a later stage needs its own delivery. A successful answer consumes only that stage. A protected root commit still blocks the session and starts Fetch disable and detach; the guard does not keep it attached to settle old pauses. A blocked or detached session cannot settle them.
+
 ```rust
 use cdp_client::fetch::{Decision, Fulfill, Interception, Pattern};
 let mut seen = Interception::attach(&mut cdp, &target_id, &[Pattern::response("https://idp.example/authorize*")])?;

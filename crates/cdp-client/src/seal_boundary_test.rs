@@ -191,7 +191,7 @@ fn boundary_interception_keeps_receipt_and_delivery_in_one_document() {
     assert!(cdp.paused.is_empty());
     cdp.set_decider("S", Some(Box::new(|_| panic!("sealed pause reached an installed decider"))));
     boundary_pause(&mut cdp);
-    assert!(!cdp.handed.contains(&("S".into(), "r".into())));
+    assert!(!cdp.handed.contains_key(&("S".into(), "r".into())));
     let mut cdp = error_page_client();
     boundary_pause(&mut cdp);
     assert_eq!(cdp.paused.len(), 1);

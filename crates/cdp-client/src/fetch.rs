@@ -360,7 +360,7 @@ fn header_list(headers: &[(String, String)]) -> Value {
     )
 }
 
-fn refresh_target(value: &str) -> &str {
+pub(crate) fn refresh_target(value: &str) -> &str {
     let rest = value.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
     let rest = rest.trim_start_matches(|ch: char| ch.is_ascii_digit() || ch == '.');
     let rest = rest.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
@@ -526,7 +526,7 @@ pub fn enable(cdp: &mut Cdp, session_id: &str, patterns: &[Pattern]) -> Result<(
 }
 
 pub fn disable(cdp: &mut Cdp, session_id: &str) {
-    cdp.forget_paused(session_id);
+    cdp.set_decider(session_id, None);
     if session_id.is_empty() {
         return;
     }

@@ -108,19 +108,19 @@ pub(crate) fn target_refusal(guard: &Protected, source: &str, target: &str) -> R
     Ok(url.to_string())
 }
 
-fn header_locations(fields: Option<&Value>, binary: Option<&Value>) -> Vec<String> {
+fn header_values(header: &str, fields: Option<&Value>, binary: Option<&Value>) -> Vec<String> {
     let mut found: Vec<String> = fields.and_then(Value::as_array).into_iter().flatten()
-        .filter(|field| field.get("name").and_then(Value::as_str).is_some_and(|name| name.trim().eq_ignore_ascii_case("location")))
+        .filter(|field| field.get("name").and_then(Value::as_str).is_some_and(|name| name.trim().eq_ignore_ascii_case(header)))
         .map(|field| field.get("value").and_then(Value::as_str).unwrap_or("").to_string()).collect();
     if let Some(text) = binary.and_then(Value::as_str) {
         let bytes = base64_decode(text).unwrap_or_else(|_| b"location:".to_vec());
-        found.extend(raw_locations(&String::from_utf8_lossy(&bytes), &['\0', '\n']));
+        found.extend(raw_values(header, &String::from_utf8_lossy(&bytes), &['\0', '\n']));
     }
     found
 }
 
-fn raw_locations(text: &str, separators: &[char]) -> Vec<String> {
-    text.split(separators).filter_map(|line| line.split_once(':')).filter(|(name, _)| name.trim().eq_ignore_ascii_case("location")).map(|(_, value)| value.trim().to_string()).collect()
+fn raw_values(header: &str, text: &str, separators: &[char]) -> Vec<String> {
+    text.split(separators).filter_map(|line| line.split_once(':')).filter(|(name, _)| name.trim().eq_ignore_ascii_case(header)).map(|(_, value)| value.trim().to_string()).collect()
 }
 
 fn redirect_answer(method: &str, params: &Value) -> (u64, Vec<String>) {
@@ -129,10 +129,10 @@ fn redirect_answer(method: &str, params: &Value) -> (u64, Vec<String>) {
         let text = String::from_utf8_lossy(&base64_decode(raw).unwrap_or_default()).to_string();
         let head = text.split("\r\n\r\n").next().unwrap_or("").split("\n\n").next().unwrap_or("");
         let status = head.split_whitespace().nth(1).and_then(|code| code.parse().ok()).unwrap_or(300);
-        return (status, raw_locations(head, &['\n']));
+        return (status, raw_values("location", head, &['\n']));
     }
     let status = params.get("responseCode").and_then(Value::as_u64).unwrap_or(0);
-    (status, header_locations(params.get("responseHeaders"), params.get("binaryResponseHeaders")))
+    (status, header_values("location", params.get("responseHeaders"), params.get("binaryResponseHeaders")))
 }
 
 impl Cdp {
@@ -147,6 +147,23 @@ impl Cdp {
         let id = crate::shield::request_key(params).unwrap_or_default();
         let key = session.map(|session| (session.to_string(), id));
         let source = key.as_ref().and_then(|key| self.issued.urls.get(key)).cloned();
+        if method == "Fetch.continueRequest" {
+            for field in params["headers"].as_array().into_iter().flatten() {
+                if field["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("host") || n == ":authority") {
+                    let host = field["value"].as_str().ok_or_else(|| self.refusal())?.trim();
+                    let base = params["url"].as_str().or(source.as_deref()).and_then(|s| url::Url::parse(s).ok()).ok_or_else(|| self.refusal())?;
+                    let url = format!("{}://{host}/", base.scheme());
+                    if self.guard.url(&url) { return Err(format!("{}\n", self.guard.refusal_for_url(&url))); }
+                }
+            }
+        }
+        if matches!(method, "Fetch.fulfillRequest" | "Fetch.continueResponse") {
+            for value in header_values("refresh", params.get("responseHeaders"), params.get("binaryResponseHeaders")) {
+                let target = crate::fetch::refresh_target(&value);
+                if target.is_empty() { continue }
+                if let Some(reason) = self.hop_refusal(source.as_deref().unwrap_or(""), target) { return Err(reason) }
+            }
+        }
         match method {
             "Fetch.continueRequest" | "Network.continueInterceptedRequest" if params.get("url").is_some_and(|url| !url.is_null()) => {
                 let url = params["url"].as_str().ok_or_else(|| self.refusal())?;
@@ -214,9 +231,15 @@ impl Cdp {
         for id in ids { self.issued.chains.insert((session.to_string(), id)); }
     }
 
-    pub(super) fn issue(&mut self, params: &Value, session: &str) -> Result<(), String> {
-        self.arm_fetch(session)?;
-        self.track_issued(session, &crate::shield::request_key(params).unwrap_or_default());
+    pub(super) fn issue(&mut self, method: &str, params: &Value, session: &str) -> Result<(), String> {
+        let id = crate::shield::request_key(params).unwrap_or_default();
+        if !self.issued.armed.contains(session) {
+            let handoff = self.answer_handoff(method, params, Some(session));
+            self.arm_fetch(session)?;
+            if self.blocked.contains(session) || self.requests.get(&id) == Some(&true) || self.answer_handoff(method, params, Some(session)) != handoff { return Err(super::UNSEEN.into()); }
+            self.client_issued(method, params, Some(session))?;
+        }
+        self.track_issued(session, &id);
         Ok(())
     }
 
@@ -233,6 +256,16 @@ impl Cdp {
         }
     }
 
+    pub(super) fn replace_pause_stage(&mut self, session: &str, id: &str) {
+        let key = (session.to_string(), id.to_string());
+        if !self.issued.urls.contains_key(&key) { return }
+        self.settle(session, id);
+        self.paused.retain(|p| p.session_id != session || p.request_id != id);
+        if let Some(deferred) = self.issued.deferred.get_mut(session) { deferred.retain(|p| p.request_id != id); }
+        self.issued.responses.remove(&key);
+        self.issued.auth.remove(&key);
+    }
+
     pub(super) fn guard_only(&self, paused: &Paused) -> bool {
         self.issued.armed.contains(&paused.session_id) && !paused.is_response() && !self.client_matches(&paused.session_id, &paused.url, &paused.resource_type)
     }
@@ -242,7 +275,7 @@ impl Cdp {
         let params = &value["params"];
         let id = params.get("requestId").and_then(Value::as_str).unwrap_or("").to_string();
         if let Some(url) = params.pointer("/request/url").and_then(Value::as_str) {
-            self.issued.urls.entry((session.clone(), id.clone())).or_insert_with(|| url.to_string());
+            self.issued.urls.insert((session.clone(), id.clone()), url.to_string());
         }
         self.issued.auth.insert((session.clone(), id.clone()));
         let wanted = self.issued.client.get(&session).and_then(|params| params.get("handleAuthRequests")).and_then(Value::as_bool) == Some(true)
@@ -293,7 +326,7 @@ impl Cdp {
             "Fetch.disable" => {
                 self.issued.client.remove(session);
                 if armed && !self.blocked.contains(session) {
-                    self.release_handed(session);
+                    self.release_pauses(session, true);
                     return ("Fetch.enable".to_string(), self.armed_params(session));
                 }
                 self.issued.armed.remove(session);
@@ -303,11 +336,16 @@ impl Cdp {
         (method.to_string(), params)
     }
 
-    fn release_handed(&mut self, session: &str) {
-        self.paused.retain(|paused| paused.session_id != session);
-        let held: Vec<String> = self.handed.iter().filter(|(peer, _)| peer == session).map(|(_, id)| id.clone()).collect();
+    pub(super) fn release_pauses(&mut self, session: &str, keep_armed: bool) {
+        let mut held: BTreeSet<String> = self.handed.keys().filter(|(peer, _)| peer == session).map(|(_, id)| id.clone()).collect();
+        self.paused.retain(|paused| {
+            if paused.session_id != session { return true }
+            held.insert(paused.request_id.clone());
+            false
+        });
         for id in held {
-            if self.issued.auth.contains(&(session.to_string(), id.clone())) {
+            if !keep_armed { self.settle(session, &id); }
+            else if self.issued.auth.contains(&(session.to_string(), id.clone())) {
                 self.settle(session, &id);
                 let _ = self.send("Fetch.continueWithAuth", json!({ "requestId": id, "authChallengeResponse": { "response": "Default" } }), Some(session));
             } else {
