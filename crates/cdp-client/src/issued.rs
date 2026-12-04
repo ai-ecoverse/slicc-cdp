@@ -149,7 +149,7 @@ impl Cdp {
         let source = key.as_ref().and_then(|key| self.issued.urls.get(key)).cloned();
         if method == "Fetch.continueRequest" {
             for field in params["headers"].as_array().into_iter().flatten() {
-                if field["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("host") || n == ":authority") {
+                if field["name"].as_str().map(str::trim).is_some_and(|n| n.eq_ignore_ascii_case("host") || n == ":authority") {
                     let host = field["value"].as_str().ok_or_else(|| self.refusal())?.trim();
                     let base = params["url"].as_str().or(source.as_deref()).and_then(|s| url::Url::parse(s).ok()).ok_or_else(|| self.refusal())?;
                     let url = format!("{}://{host}/", base.scheme());

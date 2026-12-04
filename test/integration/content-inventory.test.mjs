@@ -168,6 +168,7 @@ test('every Rust CLI and client method has an explicit content policy', async ()
   const scripted = {
     'pause_ownership_test.rs': {
       sent: [
+        'Page.getFrameTree',
         'Fetch.continueRequest',
         'Fetch.continueResponse',
         'Fetch.continueWithAuth',

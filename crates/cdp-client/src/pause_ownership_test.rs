@@ -60,6 +60,10 @@ fn move_pause_frame(cdp: &mut Cdp, state: &str) {
         _ => unreachable!(),
     };
     for session in ["G", "S"] { cdp.absorb(json!({"method":method,"sessionId":session,"params":params})); }
+    if state == "protected-child" {
+        assert!(cdp.frame_protected("C"));
+        assert!(!cdp.frame_protected("F"));
+    }
     if state == "failed-read" { cdp.note_origin_read("T", true, None); }
     assert!(cdp.document_locked("S"), "{state}");
     assert!(!cdp.session_blocked("S"), "{state}");
@@ -72,37 +76,45 @@ fn pause_refused(cdp: &mut Cdp, wire: &PauseWire, method: &str, params: Value, s
     assert!(!wire.borrow().iter().any(|c| c["method"] == method && c["sessionId"] == session), "{method}");
 }
 
+fn check_pause_settlements(state: &str) {
+    for (stage, method, mut params) in [
+        ("request", "Fetch.continueRequest", json!({})),
+        ("request", "Fetch.continueRequest", json!({"url":"https://elsewhere.test/rewrite"})),
+        ("request", "Fetch.continueRequest", json!({"method":"PUT"})),
+        ("request", "Fetch.continueRequest", json!({"headers":[{"name":"X-Test","value":"new"}]})),
+        ("request", "Fetch.continueRequest", json!({"postData":"YQ=="})),
+        ("request", "Fetch.fulfillRequest", json!({"responseCode":201,"body":"Yg=="})),
+        ("request", "Fetch.failRequest", json!({"errorReason":"Aborted"})),
+        ("response", "Fetch.continueResponse", json!({"responseCode":202,"responseHeaders":[]})),
+        ("response", "Fetch.fulfillRequest", json!({"responseCode":204})),
+        ("response", "Fetch.failRequest", json!({"errorReason":"Aborted"})),
+        ("auth", "Fetch.continueWithAuth", json!({"authChallengeResponse":{"response":"CancelAuth"}})),
+    ] {
+        let (mut cdp, wire) = pause_page();
+        let frame = if state == "protected-child" { "C" } else { "F" };
+        if frame == "C" {
+            cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"C","parentId":"F","loaderId":"LC","url":"https://example.test/child","securityOrigin":"https://example.test"}}}));
+        }
+        deliver_pause(&mut cdp, stage, frame);
+        move_pause_frame(&mut cdp, state);
+        params["requestId"] = json!("R");
+        wire.borrow_mut().clear();
+        let ack = cdp.call(method, params.clone(), Some("S"));
+        assert_eq!(ack, Ok(json!({})), "{state} {stage} {method} {params}");
+        assert!(!wire.borrow().iter().any(|c| c["method"] == "Page.getFrameTree"), "{state} {method}");
+        assert_eq!(wire.borrow().iter().filter(|c| c["method"] == method && c["sessionId"] == "S" && c["params"] == params).count(), 1);
+        pause_refused(&mut cdp, &wire, method, params, "S");
+    }
+}
+
 #[test]
 fn pause_ownership_settles_only_the_delivered_stage() {
-    for state in ["ordinary", "pending", "sealed", "failed-read", "protected-child"] {
-        for (stage, method, mut params) in [
-            ("request", "Fetch.continueRequest", json!({})),
-            ("request", "Fetch.continueRequest", json!({"url":"https://elsewhere.test/rewrite"})),
-            ("request", "Fetch.continueRequest", json!({"method":"PUT"})),
-            ("request", "Fetch.continueRequest", json!({"headers":[{"name":"X-Test","value":"new"}]})),
-            ("request", "Fetch.continueRequest", json!({"postData":"YQ=="})),
-            ("request", "Fetch.fulfillRequest", json!({"responseCode":201,"body":"Yg=="})),
-            ("request", "Fetch.failRequest", json!({"errorReason":"Aborted"})),
-            ("response", "Fetch.continueResponse", json!({"responseCode":202,"responseHeaders":[]})),
-            ("response", "Fetch.fulfillRequest", json!({"responseCode":204})),
-            ("response", "Fetch.failRequest", json!({"errorReason":"Aborted"})),
-            ("auth", "Fetch.continueWithAuth", json!({"authChallengeResponse":{"response":"CancelAuth"}})),
-        ] {
-            let (mut cdp, wire) = pause_page();
-            let frame = if state == "protected-child" { "C" } else { "F" };
-            if frame == "C" {
-                cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"C","parentId":"F","loaderId":"LC","url":"https://example.test/child","securityOrigin":"https://example.test"}}}));
-            }
-            deliver_pause(&mut cdp, stage, frame);
-            move_pause_frame(&mut cdp, state);
-            params["requestId"] = json!("R");
-            wire.borrow_mut().clear();
-            let ack = cdp.call(method, params.clone(), Some("S"));
-            assert_eq!(ack, Ok(json!({})), "{state} {stage} {method} {params}");
-            assert_eq!(wire.borrow().iter().filter(|c| c["method"] == method && c["sessionId"] == "S" && c["params"] == params).count(), 1);
-            pause_refused(&mut cdp, &wire, method, params, "S");
-        }
-    }
+    for state in ["ordinary", "pending", "sealed", "failed-read"] { check_pause_settlements(state); }
+}
+
+#[test]
+fn pause_ownership_preserves_settlement_after_a_protected_child_commit() {
+    check_pause_settlements("protected-child");
 }
 
 #[test]
@@ -167,6 +179,27 @@ fn pause_ownership_does_not_admit_destinations_or_reads() {
 }
 
 #[test]
+fn pause_ownership_checks_destination_headers_on_an_ordinary_page() {
+    let (mut cdp, _) = pause_page();
+    cdp.protect_origins(&["https://reserved.test"]);
+    deliver_pause(&mut cdp, "request", "F");
+    assert!(!cdp.document_locked("S"));
+    for name in ["Host", "Host ", ":authority", " :authority"] {
+        for (value, refused) in [("reserved.test", true), ("example.test", false)] {
+            let params = json!({"requestId":"R","headers":[{"name":name,"value":value}]});
+            assert_eq!(cdp.client_issued("Fetch.continueRequest", &params, Some("S")).is_err(), refused, "{name:?} {value}");
+        }
+    }
+    deliver_pause(&mut cdp, "response", "F");
+    for (value, refused) in [("0;url=https://reserved.test/", true), ("0;url=/next", false)] {
+        let params = json!({"requestId":"R","responseCode":200,"responseHeaders":[{"name":"Refresh","value":value}]});
+        for method in ["Fetch.continueResponse", "Fetch.fulfillRequest"] {
+            assert_eq!(cdp.client_issued(method, &params, Some("S")).is_err(), refused, "{method} {value}");
+        }
+    }
+}
+
+#[test]
 fn pause_ownership_seal_between_send_and_reply_returns_only_an_ack() {
     let (mut cdp, _) = pause_page();
     deliver_pause(&mut cdp, "request", "F");
@@ -197,13 +230,21 @@ fn pause_ownership_rejected_disable_or_answer_does_not_settle() {
 
 #[test]
 fn pause_ownership_late_notify_ack_cannot_consume_the_response_pause() {
-    let (mut cdp, _) = pause_page();
-    deliver_pause(&mut cdp, "request", "F");
-    cdp.notify("Fetch.continueRequest", json!({"requestId":"R"}), Some("S")).unwrap();
-    deliver_pause(&mut cdp, "response", "F");
-    cdp.pump(Instant::now()).unwrap();
-    move_pause_frame(&mut cdp, "sealed");
-    assert_eq!(cdp.call("Fetch.continueResponse", json!({"requestId":"R"}), Some("S")), Ok(json!({})));
+    for state in ["ordinary", "sealed"] {
+        let (mut cdp, _) = pause_page();
+        deliver_pause(&mut cdp, "request", "F");
+        cdp.notify("Fetch.continueRequest", json!({"requestId":"R"}), Some("S")).unwrap();
+        let answer = cdp.next_id;
+        deliver_pause(&mut cdp, "response", "F");
+        move_pause_frame(&mut cdp, state);
+        assert_eq!(cdp.document_locked("S"), state == "sealed");
+        assert!(cdp.answering.contains_key(&answer));
+        assert_eq!(cdp.handed.len(), 1);
+        assert!(cdp.pump(Instant::now()).unwrap());
+        assert!(!cdp.answering.contains_key(&answer));
+        assert_eq!(cdp.handed.len(), 1, "{state}: the request acknowledgement consumed the response delivery");
+        assert_eq!(cdp.call("Fetch.continueResponse", json!({"requestId":"R"}), Some("S")), Ok(json!({})));
+    }
 }
 
 #[test]
