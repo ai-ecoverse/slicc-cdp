@@ -6,6 +6,11 @@ use serde_json::{json, Value};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FramePlacement { WithheldOwnOrigin, Unverified }
 
+pub enum EvalAttachTree {
+    Open(Value),
+    Locked { tree: Value, infos: Vec<Value>, scope_url: String },
+}
+
 const MAX_TREE_DEPTH: usize = 64;
 const MAX_TREE_NODES: usize = 4096;
 
@@ -18,6 +23,19 @@ fn tree_bounded(root: &Value) -> bool {
         for child in node.get("childFrames").and_then(Value::as_array).into_iter().flatten() { stack.push((child, depth + 1)); }
     }
     true
+}
+
+fn retain_placed_children(node: &mut Value, raw: &Value, depth: usize) {
+    let Some(children) = node.get_mut("childFrames").and_then(Value::as_array_mut) else { return };
+    if depth == MAX_TREE_DEPTH { children.clear(); return }
+    let placed: std::collections::BTreeMap<_, _> = raw["childFrames"].as_array().into_iter().flatten()
+        .filter_map(|n| Some((n["frame"]["id"].as_str()?, n))).collect();
+    children.retain_mut(|child| {
+        let Some(peer) = child["frame"]["id"].as_str().and_then(|id| placed.get(id)) else { return false };
+        if ["parentId", "loaderId"].iter().any(|key| child["frame"][key] != peer["frame"][key]) { return false }
+        retain_placed_children(child, peer, depth + 1);
+        true
+    });
 }
 
 impl Cdp {
@@ -82,10 +100,37 @@ impl Cdp {
         Ok(Some(from))
     }
 
+    pub fn eval_attach_tree(&mut self, session: &str, frames: bool) -> Result<EvalAttachTree, String> {
+        let tree = self.call("Page.getFrameTree", json!({}), Some(session));
+        if !self.document_locked(session) && !self.content_blocked(session) { return tree.map(EvalAttachTree::Open) }
+        let stamp = self.document_stamp(session).ok_or_else(|| self.refusal())?;
+        let target = &stamp.target;
+        let loader = self.documents.get(target).map(|doc| doc.loader_id.clone()).ok_or_else(|| self.refusal())?;
+        if self.eval_attach_committed_root(session, &loader).is_none() || !self.targets.get(target).is_some_and(|info| info["type"] == "page") { return Err(self.refusal()) }
+        let epoch = self.frame_epoch;
+        self.admit("Page.getFrameTree", &json!({}), Some(session))?;
+        let current = self.raw_exchange("Page.getFrameTree", json!({}), Some(session), super::DOCUMENT_CHECK, false)?;
+        self.eval_attach_recovered_root(session, &loader);
+        let mut tree = tree?;
+        let root = &current["frameTree"]["frame"];
+        if !frames || !self.document_locked(session) || self.content_blocked(session) || self.protected_root_navigation(session)
+            || self.frame_node_protected(root) || self.sealed_frame(root, false).is_some()
+            || root.get("parentId").is_some() || root["loaderId"] != loader
+            || ["id", "loaderId"].iter().any(|key| root[key] != tree["frameTree"]["frame"][key]) { return Err(self.refusal()) }
+        let mut listing = self.call("Target.getTargets", json!({}), None)?;
+        if self.frame_epoch != epoch || self.document_stamp(session).as_ref() != Some(&stamp) || !self.document_locked(session) || self.content_blocked(session) { return Err(self.refusal()) }
+        let Some(Value::Array(infos)) = listing.get_mut("targetInfos").map(Value::take) else { return Err(self.refusal()) };
+        let scope_url = infos.iter().find(|info| info["targetId"] == *target && info["url"] == root["url"]).map(|info| &info["url"])
+            .or_else(|| (tree["frameTree"]["frame"]["url"] == root["url"]).then_some(&tree["frameTree"]["frame"]["url"]))
+            .and_then(Value::as_str).unwrap_or_default().to_owned();
+        retain_placed_children(&mut tree["frameTree"], &current["frameTree"], 1);
+        Ok(EvalAttachTree::Locked { tree, infos, scope_url })
+    }
+
     pub fn eval_attach_document(&mut self, session: &str, frame: &str) -> Result<Value, String> {
         let epoch = self.frame_epoch;
         let tree = self.call("Page.getFrameTree", json!({}), Some(session))?;
-        if epoch != self.frame_epoch || !self.document_tree_verified(&tree, Some(frame)) || self.content_blocked(session) {
+        if epoch != self.frame_epoch || self.document_locked(session) || !self.document_tree_verified(&tree, Some(frame)) || self.content_blocked(session) {
             return Err(self.refusal());
         }
         Self::document_frame(&tree["frameTree"], frame).cloned().ok_or_else(|| self.refusal())
