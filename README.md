@@ -522,6 +522,7 @@ What the clients need from a CDP backend, checked against the code by `crates/cd
 - `Tracing.start`
 - `Extensions.loadUnpacked`
 - `Network.clearBrowserCookies`
+- `Network.clearBrowserCache` (all sessions and session-less calls: `slicc: refused: Network.clearBrowserCache would clear seven's cache`)
 - `Storage.clearCookies`
 - `Browser.resetPermissions`
 - `Browser.setPermission`

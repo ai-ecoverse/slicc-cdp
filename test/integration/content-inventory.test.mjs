@@ -166,6 +166,16 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     assert.ok(!classified.has(event), event);
   }
   const scripted = {
+    'browser_cache_test.rs': {
+      sent: [
+        'Network.clearBrowserCache',
+        'Network.clearBrowserCookies',
+        'Network.deleteCookies',
+        'Network.setCacheDisabled',
+        'Storage.clearCookies',
+      ],
+      events: ['Page.frameNavigated', 'Target.targetInfoChanged'],
+    },
     'client_issued_test.rs': {
       sent: [
         'Fetch.enable',
@@ -540,6 +550,7 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     },
   };
   const exactPeers = [
+    'browser_cache_test.rs',
     'iframe_error_swap_test.rs',
     'client_issued_test.rs',
     'pause_ownership_test.rs',

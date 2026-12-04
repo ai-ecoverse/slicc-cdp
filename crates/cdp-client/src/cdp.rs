@@ -7778,6 +7778,7 @@ mod tests {
     include!("pause_ownership_test.rs");
     include!("pause_disable_test.rs");
     include!("iframe_error_swap_test.rs");
+    include!("browser_cache_test.rs");
 
     #[test]
     fn queued_raw_replies_keep_pinned_execution_and_guard_denial_semantics() {

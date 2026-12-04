@@ -100,6 +100,7 @@ pub fn browser_wide(
         "Tracing.start" => "Tracing.start records every target, seven's included",
         "Extensions.loadUnpacked" => "Extensions.loadUnpacked can reach seven's origin",
         "Network.clearBrowserCookies" => "Network.clearBrowserCookies would clear seven's cookies",
+        "Network.clearBrowserCache" => "Network.clearBrowserCache would clear seven's cache",
         "Storage.clearCookies" if !own => "Storage.clearCookies would clear seven's cookies",
         "Browser.resetPermissions" if !own => {
             "Browser.resetPermissions would reset seven's permissions"
@@ -1527,6 +1528,8 @@ mod tests {
             ("Browser.resetPermissions", json!({}), None),
             ("Storage.clearCookies", json!({}), None),
             ("Network.clearBrowserCookies", json!({}), Some("S")),
+            ("Network.clearBrowserCache", json!({}), Some("S")),
+            ("Network.clearBrowserCache", json!({}), None),
             ("Fetch.enable", json!({}), None),
         ] {
             let refused = browser_wide(method, &params, session, &none).unwrap();
@@ -1562,6 +1565,32 @@ mod tests {
             &own
         )
         .is_some());
+    }
+
+    #[test]
+    fn browser_cache_clearing_has_its_own_refusal_in_every_context() {
+        let own: BTreeSet<String> = ["C1".to_string()].into();
+        for (params, session) in [
+            (json!({}), None),
+            (json!({}), Some("S")),
+            (json!({ "browserContextId": "C1" }), None),
+            (json!({ "browserContextId": "C1" }), Some("S")),
+        ] {
+            assert_eq!(
+                browser_wide("Network.clearBrowserCache", &params, session, &own).as_deref(),
+                Some("slicc: refused: Network.clearBrowserCache would clear seven's cache\n"),
+                "{params} {session:?}"
+            );
+        }
+        for session in [None, Some("S")] {
+            assert!(browser_wide(
+                "Network.setCacheDisabled",
+                &json!({ "cacheDisabled": true }),
+                session,
+                &own
+            )
+            .is_none());
+        }
     }
 
     #[test]
