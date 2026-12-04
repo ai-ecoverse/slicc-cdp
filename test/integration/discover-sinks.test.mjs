@@ -26,6 +26,15 @@ function startDiscoverServer() {
       return;
     }
 
+    if (pathname === '/listed') {
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        link: '</api?code=abc&state=s>; rel="api-catalog"',
+      });
+      res.end('<!doctype html><title>Listed</title><p>hello</p>');
+      return;
+    }
+
     if (pathname === '/.well-known/ard.json') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ name: 'Test ARD', description: 'A test' }));
@@ -62,7 +71,7 @@ async function settle(p) {
   }
 }
 
-test('playwright-cli discover sinks', { timeout: 120_000 }, async (t) => {
+test('playwright-cli discover sinks', { timeout: 240_000 }, async (t) => {
   const site = await startDiscoverServer();
   let browser;
   let tempHome;
@@ -164,6 +173,72 @@ test('playwright-cli discover sinks', { timeout: 120_000 }, async (t) => {
         hostileServer.close();
       }
     });
+
+    await t.test(
+      'PLAYWRIGHT_MCP_REDACT_URL_PARAMS reaches what --exec and --lick receive',
+      async () => {
+        const page = `${site.origin}/listed?code=abc&state=s`;
+        const shown = (value) => ({
+          page: `${site.origin}/listed?code=${value}&state=s`,
+          url: `${site.origin}/api?code=${value}&state=s`,
+        });
+        const exec = async (name, env) => {
+          const tmp = await mkdtemp(path.join(cwd, `listed-exec-${name}-`));
+          const record = path.join(tmp, 'stdin.json');
+          const envFile = path.join(tmp, 'env.txt');
+          const cmd = `cat >> ${record} && echo >> ${record} && echo "$SLICC_DISCOVER_STANDARD|$SLICC_DISCOVER_URL" >> ${envFile}`;
+          const result = await runner.playwright(
+            ['discover', '--once', page, '--no-probe', '--exec', cmd],
+            cwd,
+            { env }
+          );
+          assert.equal(result.code, 0, `stderr: ${result.stderr}`);
+          const stdin = await readFile(record, 'utf8');
+          const event = stdin
+            .trim()
+            .split('\n')
+            .filter(Boolean)
+            .map((line) => JSON.parse(line))
+            .find((item) => item.standard === 'api-catalog');
+          assert.ok(event, `no api-catalog event: ${stdin}`);
+          const lines = (await readFile(envFile, 'utf8')).trim().split('\n');
+          return { stdin, event, env: lines.find((line) => line.startsWith('api-catalog|')) };
+        };
+        const full = await exec('full', {});
+        assert.deepEqual({ page: full.event.page, url: full.event.url }, shown('abc'));
+        assert.equal(full.env, `api-catalog|${shown('abc').url}`);
+        const listed = await exec('listed', { PLAYWRIGHT_MCP_REDACT_URL_PARAMS: 'code' });
+        assert.deepEqual({ page: listed.event.page, url: listed.event.url }, shown('<redacted>'));
+        assert.equal(listed.env, `api-catalog|${shown('<redacted>').url}`);
+        assert.doesNotMatch(listed.stdin, /code=abc/);
+
+        const lick = async (name, env) => {
+          const home = await mkdtemp(path.join(cwd, `listed-home-${name}-`));
+          const result = await runner.playwright(
+            ['discover', '--once', page, '--no-probe', '--lick'],
+            cwd,
+            { env: { ...env, HOME: home } }
+          );
+          assert.equal(result.code, 0, `stderr: ${result.stderr}`);
+          const dir = path.join(home, '.slicc', 'discoveries');
+          const files = (await readdir(dir)).filter((file) => file.endsWith('.json')).sort();
+          const texts = await Promise.all(
+            files.map((file) => readFile(path.join(dir, file), 'utf8'))
+          );
+          const event = texts
+            .map((text) => JSON.parse(text))
+            .find((item) => item.standard === 'api-catalog');
+          assert.ok(event, `no api-catalog lick file: ${texts.join('\n')}`);
+          return { files, text: texts.join('\n'), event };
+        };
+        const kept = await lick('full', {});
+        assert.deepEqual({ page: kept.event.page, url: kept.event.url }, shown('abc'));
+        const hidden = await lick('listed', { PLAYWRIGHT_MCP_REDACT_URL_PARAMS: 'code' });
+        assert.deepEqual({ page: hidden.event.page, url: hidden.event.url }, shown('<redacted>'));
+        assert.doesNotMatch(hidden.text, /code=abc/);
+        assert.deepEqual(hidden.files, kept.files);
+      }
+    );
 
     await t.test('--lick writes discovery file and watches/discover.json', async () => {
       tempHome = await mkdtemp(path.join(cwd, 'home-'));
