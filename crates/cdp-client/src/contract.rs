@@ -442,6 +442,7 @@ mod tests {
             .collect();
         let shield = refused_by_shield();
         assert!(shield.contains("Network.clearBrowserCookies"));
+        assert!(shield.contains("Network.clearBrowserCache"));
         assert_eq!(
             listed
                 .intersection(&shield)
