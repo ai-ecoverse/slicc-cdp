@@ -163,6 +163,12 @@ impl DeliveredPause {
     }
 }
 
+struct HandedPause {
+    stage: DeliveredPause,
+    receipt: u64,
+    received_after: i64,
+}
+
 struct PendingAnswer {
     key: (String, String),
     receipt: u64,
@@ -347,7 +353,7 @@ pub struct Cdp {
     protected_target_resources: BTreeSet<(String, String)>,
     source_resources: BTreeMap<(String, String), String>,
     handoff: u64,
-    handed: BTreeMap<(String, String), (DeliveredPause, u64)>,
+    handed: BTreeMap<(String, String), HandedPause>,
     answering: BTreeMap<i64, PendingAnswer>,
     held: BTreeMap<String, Vec<(Value, EventDocument)>>,
     streams: BTreeMap<String, (Option<String>, Option<DocumentState>)>,
@@ -5614,14 +5620,14 @@ impl Cdp {
     fn delivered_fetch_answer(&self, method: &str, params: &Value, session: Option<&str>) -> bool {
         if !method.starts_with("Fetch.") { return false }
         let Some((session, id)) = session.zip(params["requestId"].as_str()) else { return false };
-        self.handed.get(&(session.into(), id.into())).is_some_and(|(stage, _)| stage.accepts(method, params))
+        self.handed.get(&(session.into(), id.into())).is_some_and(|pause| pause.stage.accepts(method, params))
             && self.request_state(id) != Some(true) && !self.blocked.contains(session)
     }
 
     fn answer_handoff(&self, method: &str, params: &Value, session: Option<&str>) -> Option<((String, String), u64)> {
         if !shield::answers_interception(method) { return None }
         let key = (session?.to_string(), shield::request_key(params)?);
-        let receipt = self.handed.get(&key)?.1;
+        let receipt = self.handed.get(&key)?.receipt;
         Some((key, receipt))
     }
 
@@ -5630,7 +5636,7 @@ impl Cdp {
     }
 
     fn pending_answer(&self, key: &(String, String)) -> Option<i64> {
-        let current = self.handed.get(key)?.1;
+        let current = self.handed.get(key)?.receipt;
         self.answering.iter().find_map(|(&id, p)| (&p.key == key && p.receipt == current).then_some(id))
     }
 
@@ -5653,7 +5659,7 @@ impl Cdp {
             }
             FetchReceipt::Answer(answer) => answer,
         };
-        if !self.handed.get(&key).is_some_and(|(_, current)| *current == receipt) { return }
+        if !self.handed.get(&key).is_some_and(|p| p.receipt == receipt) { return }
         if success {
             self.paused.retain(|p| p.published != Some(receipt));
             self.settle(&key.0, &key.1);
@@ -5667,22 +5673,22 @@ impl Cdp {
         }
     }
 
-    fn hand_stage(&mut self, session: &str, id: &str, stage: DeliveredPause) -> u64 {
+    fn hand_stage(&mut self, session: &str, id: &str, stage: DeliveredPause, received_after: i64) -> u64 {
         self.handoff += 1;
-        self.handed.insert((session.into(), id.into()), (stage, self.handoff));
+        self.handed.insert((session.into(), id.into()), HandedPause { stage, receipt: self.handoff, received_after });
         self.handoff
     }
 
     fn hand_pause(&mut self, paused: &QueuedPause) -> u64 {
         paused.published.unwrap_or_else(|| {
             let stage = if paused.is_response() { DeliveredPause::Response } else { DeliveredPause::Request };
-            self.hand_stage(&paused.session_id, &paused.request_id, stage)
+            self.hand_stage(&paused.session_id, &paused.request_id, stage, paused.received_after)
         })
     }
 
     #[cfg(test)]
     fn hand(&mut self, session_id: &str, request_id: &str) {
-        self.hand_stage(session_id, request_id, DeliveredPause::Request);
+        self.hand_stage(session_id, request_id, DeliveredPause::Request, self.next_id);
     }
 
     fn settle(&mut self, session_id: &str, request_id: &str) {
@@ -6311,7 +6317,7 @@ impl Cdp {
         if value["method"] == "Fetch.authRequired" {
             if let (Some(session), Some(id)) = (value["sessionId"].as_str(), &id) {
                 if value["params"]["resourceType"] == "Document" { self.paused_documents.insert((session.into(), id.clone())); }
-                self.hand_stage(session, id, DeliveredPause::Auth);
+                self.hand_stage(session, id, DeliveredPause::Auth, self.next_id);
             }
         }
         self.events.push(value);
@@ -6584,7 +6590,7 @@ impl Cdp {
         if method == "Runtime.evaluate" { self.last_evaluation = id; }
         self.ws.send_text(&message.to_string()).map_err(|error| self.closing(error))?;
         if method == "Fetch.disable" {
-            if let Some(session) = session_id { self.track_fetch(id, FetchReceipt::Config(session.into(), issued::FetchConfig::Disable { cutoff: self.handoff, keep_armed: false })); }
+            if let Some(session) = session_id { self.track_fetch(id, FetchReceipt::Config(session.into(), issued::FetchConfig::Disable { keep_armed: false })); }
         }
         if method == "Target.detachFromTarget" {
             if let Some(session) = message.pointer("/params/sessionId").and_then(Value::as_str) {
@@ -7034,7 +7040,7 @@ impl Cdp {
     }
 
     fn pause_current(&self, paused: &QueuedPause) -> bool {
-        paused.published.is_none_or(|receipt| self.handed.get(&(paused.session_id.clone(), paused.request_id.clone())).is_some_and(|(_, current)| *current == receipt))
+        paused.published.is_none_or(|receipt| self.handed.get(&(paused.session_id.clone(), paused.request_id.clone())).is_some_and(|p| p.receipt == receipt))
             && !self.sealed_pause(paused) && !self.content_blocked(&paused.session_id) && !self.sealed_event_session(&paused.session_id) && paused.document == self.pause_document(paused)
     }
 
@@ -7068,7 +7074,7 @@ impl Cdp {
         if issued {
             if let Err(message) = self.issue(method, &params, &paused.session_id) {
                 self.fetch_errors.push(message);
-                if self.handed.get(&key).is_some_and(|(_, current)| *current == receipt) && self.pending_answer(&key).is_none() {
+                if self.handed.get(&key).is_some_and(|p| p.receipt == receipt) && self.pending_answer(&key).is_none() {
                     self.continue_plain(&paused.session_id, &paused.request_id);
                 }
                 return;
@@ -7770,6 +7776,7 @@ mod tests {
     include!("kept_origins_test.rs");
     include!("zone_rows_test.rs");
     include!("pause_ownership_test.rs");
+    include!("pause_disable_test.rs");
     include!("iframe_error_swap_test.rs");
 
     #[test]

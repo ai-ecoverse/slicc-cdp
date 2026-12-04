@@ -13,7 +13,7 @@ const NAMED: [&str; 12] = ["Document", "Stylesheet", "Image", "Media", "Font", "
 pub(super) enum FetchConfig {
     Arm,
     Enable { filter: Value, keep_armed: bool },
-    Disable { cutoff: u64, keep_armed: bool },
+    Disable { keep_armed: bool },
 }
 
 impl FetchConfig {
@@ -236,7 +236,7 @@ impl Cdp {
         for paused in self.issued.deferred.remove(session).unwrap_or_default() {
             if let Some(receipt) = paused.published {
                 let key = (session.to_string(), paused.request_id.clone());
-                if !self.handed.get(&key).is_some_and(|(_, current)| *current == receipt) { continue }
+                if !self.handed.get(&key).is_some_and(|p| p.receipt == receipt) { continue }
                 if self.pending_answer(&key).is_some() { self.paused.push_back(paused); continue }
             }
             if result.is_ok() { self.decide_inline(paused); }
@@ -372,7 +372,7 @@ impl Cdp {
                 return Ok((method, sent, Some(FetchReceipt::Config(session.into(), config))))
             }
             "Fetch.disable" if self.guarding_fetch(session) && !self.blocked.contains(session) => {
-                let config = FetchConfig::Disable { cutoff: self.handoff, keep_armed: true };
+                let config = FetchConfig::Disable { keep_armed: true };
                 return Ok(("Fetch.enable", Self::armed_params(None), Some(FetchReceipt::Config(session.into(), config))))
             }
             _ if crate::shield::answers_interception(method) => {
@@ -408,21 +408,23 @@ impl Cdp {
         }
         match config {
             FetchConfig::Enable { filter, .. } if current => { self.issued.client.insert(session, filter); }
-            FetchConfig::Disable { cutoff, keep_armed } => {
+            FetchConfig::Disable { keep_armed } => {
                 if current { self.issued.client.remove(&session); }
-                self.release_pauses(&session, id, cutoff, keep_armed);
+                self.release_pauses(&session, id, keep_armed);
             }
             _ => (),
         }
     }
 
-    fn release_pauses(&mut self, session: &str, command: i64, cutoff: u64, keep_armed: bool) {
-        let mut held: BTreeSet<String> = self.handed.iter().filter(|((peer, _), (_, receipt))| peer == session && *receipt <= cutoff).map(|((_, id), _)| id.clone()).collect();
-        self.paused.retain(|paused| {
-            if paused.session_id != session || paused.received_after >= command || paused.published.is_some_and(|r| r > cutoff) { return true }
-            held.insert(paused.request_id.clone());
+    fn release_pauses(&mut self, session: &str, command: i64, keep_armed: bool) {
+        let mut held: BTreeSet<String> = self.handed.iter().filter(|((peer, _), p)| peer == session && p.received_after < command).map(|((_, id), _)| id.clone()).collect();
+        let mut keep = |p: &QueuedPause| {
+            if p.session_id != session || p.received_after >= command { return true }
+            if p.published.is_none() { held.insert(p.request_id.clone()); }
             false
-        });
+        };
+        self.paused.retain(&mut keep);
+        if let Some(deferred) = self.issued.deferred.get_mut(session) { deferred.retain(keep); }
         for id in held {
             if !keep_armed { self.settle(session, &id); }
             else if let Some(pending) = self.pending_answer(&(session.into(), id.clone())) {

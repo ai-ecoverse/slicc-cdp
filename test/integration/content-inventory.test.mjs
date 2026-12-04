@@ -185,6 +185,10 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Network.responseReceivedExtraInfo',
       ],
     },
+    'pause_disable_test.rs': {
+      sent: ['Fetch.enable', 'Fetch.disable', 'Fetch.continueRequest', 'Fetch.continueResponse'],
+      events: ['Fetch.requestPaused'],
+    },
     'pause_ownership_test.rs': {
       sent: [
         'Page.getFrameTree',
@@ -539,6 +543,7 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     'iframe_error_swap_test.rs',
     'client_issued_test.rs',
     'pause_ownership_test.rs',
+    'pause_disable_test.rs',
   ];
   for (const file of exactPeers) assert.ok(scripted[file], `${file} needs a per-file inventory`);
   const treeReads = ['Page.getFrameTree', 'Page.getResourceTree'];
