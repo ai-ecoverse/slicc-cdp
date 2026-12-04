@@ -36,7 +36,7 @@ pub(crate) fn hold(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation) 
     let early = invocation.flags.contains_key("early");
     let (same_origin, origins) = crate::eval_frames::origins(invocation).unwrap();
     let cross_origin = (same_origin || !origins.is_empty()) && cdp.eval_attach_cross_origin_available();
-    let mut holder = Holder { lease: &lease, scope, source, world, early, same_origin, origins, cross_origin, active: BTreeMap::new(), observed: BTreeSet::new(), tabs: BTreeMap::new(), refused: BTreeMap::new(), key: format!("__slicc_{}", lease.id.replace('-', "_")), invocation, state, id: &lease.id };
+    let mut holder = Holder { lease: &lease, scope, source, world, early, same_origin, origins, cross_origin, active: BTreeMap::new(), observed: BTreeSet::new(), tabs: BTreeMap::new(), refused: Refusals::default(), key: format!("__slicc_{}", lease.id.replace('-', "_")), invocation, state, id: &lease.id };
     let result = holder.run(cdp, &lease);
     for tab in holder.tabs.values() {
         if early { cdp.eval_attach_early_stop(&tab.session); }
@@ -118,11 +118,43 @@ struct Holder<'a> {
     active: BTreeMap<String, Value>,
     observed: BTreeSet<String>,
     tabs: BTreeMap<String, Tab>,
-    refused: BTreeMap<String, String>,
+    refused: Refusals,
     key: String,
     invocation: &'a Invocation,
     state: &'a Session,
     id: &'a str,
+}
+
+enum LastRefusal {
+    RootGuard(Option<String>),
+    Document(String),
+}
+
+#[derive(Default)]
+struct Refusals {
+    by_key: BTreeMap<String, LastRefusal>,
+}
+
+impl Refusals {
+    fn guard(&mut self, target: &str, loader: Option<&str>) -> bool {
+        if let Some(loader) = loader { self.observe_root(target, loader, true); }
+        if matches!(self.by_key.get(target), Some(LastRefusal::RootGuard(_))) { return false }
+        self.by_key.insert(target.into(), LastRefusal::RootGuard(loader.map(str::to_owned)));
+        true
+    }
+
+    fn document(&mut self, key: &str, marker: &str) -> bool {
+        if matches!(self.by_key.get(key), Some(LastRefusal::Document(known)) if known == marker) { return false }
+        self.by_key.insert(key.into(), LastRefusal::Document(marker.into()));
+        true
+    }
+
+    fn observe_root(&mut self, target: &str, loader: &str, locked: bool) {
+        let Some(LastRefusal::RootGuard(known)) = self.by_key.get_mut(target) else { return };
+        if known.as_deref() == Some(loader) { return }
+        if known.is_none() && locked { *known = Some(loader.into()); }
+        else { self.by_key.remove(target); }
+    }
 }
 
 #[derive(Default)]
@@ -133,10 +165,9 @@ struct Visit<'a> {
 }
 
 impl Holder<'_> {
-    fn refuse(&mut self, target: &str, document: &str, reason: &str) -> Result<(), String> {
-        if self.refused.get(target).is_some_and(|known| known == document) { return Ok(()) }
-        self.refused.insert(target.to_string(), document.to_string());
-        emit(json!({"event":"refused","attachmentId":self.id,"tab":target,"frameId":target,"reason":reason}))
+    fn refuse_guard(&mut self, target: &str, loader: Option<&str>) -> Result<(), String> {
+        if !self.refused.guard(target, loader) { return Ok(()) }
+        emit(json!({"event":"refused","attachmentId":self.id,"tab":target,"frameId":target,"reason":"guard"}))
     }
 
     fn run(&mut self, cdp: &mut Cdp, lease: &AttachmentLease) -> Result<String, String> {
@@ -177,7 +208,7 @@ impl Holder<'_> {
         let removed: Vec<_> = self.tabs.keys().filter(|target| live.as_ref().is_some_and(|live| !live.contains(*target)) || cdp.is_protected_target(target)).cloned().collect();
         for target in removed {
             let tab = self.tabs.remove(&target).unwrap();
-            if cdp.is_protected_target(&target) { self.refuse(&target, "blocked", "guard")?; }
+            if cdp.is_protected_target(&target) { self.refuse_guard(&target, None)?; }
             if self.early { cdp.eval_attach_early_stop(&tab.session); }
             stop_children(cdp, &tab);
             cdp::detach(cdp, &tab.session);
@@ -188,7 +219,7 @@ impl Holder<'_> {
             if self.tabs.contains_key(&target) { continue }
             let info = cdp.call("Target.getTargetInfo", json!({"targetId":target}), None);
             if !info.is_ok_and(|info| info["targetInfo"]["type"] == "page" && info["targetInfo"].get("parentFrameId").is_none()) {
-                self.refuse(&target, "blocked", "guard")?;
+                self.refuse_guard(&target, None)?;
                 continue;
             }
             let seen = cdp.events().len();
@@ -206,7 +237,7 @@ impl Holder<'_> {
             });
             match attached {
                 Ok(session) => { self.tabs.insert(target.clone(), Tab { target: target.clone(), children: BTreeMap::new(), session, seen, root_loader: String::new(), recovery: Recovery::default(), finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), reattempts: BTreeMap::new(), snapshot: seen, moved: false, ended: BTreeSet::new(), installed: None }); }
-                Err(_) => self.refuse(&target, "blocked", "guard")?,
+                Err(_) => self.refuse_guard(&target, None)?,
             }
         }
         Ok(())
@@ -218,13 +249,17 @@ impl Holder<'_> {
             Ok(cdp::EvalAttachTree::Open(tree)) => tree,
             Ok(cdp::EvalAttachTree::Locked { tree, infos, scope_url }) => {
                 tab.installed = None;
-                if !self.scope.matches(target, &scope_url) { return Ok(()) }
-                let mut visit = Visit { infos: &infos, locked: true, named: false };
-                self.visit(cdp, target, tab, &tree["frameTree"], &[], &mut visit)?;
-                return if visit.named { Ok(()) } else { self.refuse(target, "blocked", "guard") };
+                let loader = tree["frameTree"]["frame"]["loaderId"].as_str().filter(|id| !id.is_empty());
+                if self.scope.matches(target, &scope_url) {
+                    let mut visit = Visit { infos: &infos, locked: true, named: false };
+                    self.visit(cdp, target, tab, &tree["frameTree"], &[], &mut visit)?;
+                    if !visit.named { return self.refuse_guard(target, loader) }
+                }
+                if let Some(loader) = loader { self.refused.observe_root(target, loader, true); }
+                return Ok(());
             }
             Err(message) if cdp::transport_error(&message) => return Err(message),
-            Err(_) => { tab.installed = None; return self.refuse(target, "blocked", "guard") }
+            Err(_) => { tab.installed = None; return self.refuse_guard(target, None) }
         };
         snapshot(cdp, tab);
         let frame = &tree["frameTree"]["frame"];
@@ -234,9 +269,11 @@ impl Holder<'_> {
         if cdp.guard().url(url) || cdp.guard().url(text(frame, "unreachableUrl")) {
             tab.installed = None;
             tab.finish_early = true;
-            return self.refuse(target, loader, "guard");
+            return self.refuse_guard(target, (!loader.is_empty()).then_some(loader));
         }
-        if frame_id.is_empty() || loader.is_empty() || frame.get("parentId").is_some() || !self.scope.matches(target, url) {
+        let root = !frame_id.is_empty() && !loader.is_empty() && frame.get("parentId").is_none();
+        if root { self.refused.observe_root(target, loader, false); }
+        if !root || !self.scope.matches(target, url) {
             tab.installed = None;
             tab.finish_early = true;
             return Ok(());
@@ -365,8 +402,7 @@ impl Holder<'_> {
     fn refuse_site(&mut self, target: &str, frame: &Value, chain: &[crate::eval_frames::Document], document: &str, reason: &str, site: Option<&str>, cause: Option<&str>, relation: Option<&str>) -> Result<(), String> {
         let frame_id = text(frame, "id");
         let key = if chain.len() == 1 && frame.get("parentId").is_none() { target.to_string() } else { format!("{target}:{frame_id}") };
-        if self.refused.get(&key).is_some_and(|known| known == document) { return Ok(()) }
-        self.refused.insert(key, document.to_string());
+        if !self.refused.document(&key, document) { return Ok(()) }
         let mut event = json!({"event":"refused","attachmentId":self.id,"tab":target,"frameId":frame_id,"reason":reason});
         if let Some(site) = site { event["site"] = json!(site); }
         if let Some(cause) = cause { event["cause"] = json!(cause); }
@@ -495,7 +531,7 @@ impl Holder<'_> {
             tab.installed = Some(Installed { record, context: context.to_string(), default: unique.to_string(), frame: frame_id.to_string(), loader: loader.to_string() });
             tab.attempted.insert(unique.to_string(), tab.installed.clone());
             let refusal_key = if chain.len() == 1 { target.to_string() } else { format!("{target}:{frame_id}") };
-            self.refused.remove(&refusal_key);
+            self.refused.by_key.remove(&refusal_key);
             self.observed.insert(format!("{target}:{frame_id}"));
             self.active.insert(format!("{target}:{frame_id}"), tab.installed.as_ref().unwrap().record.clone());
             self.lease.publish(self.active.values().cloned().collect())?;
@@ -678,4 +714,48 @@ fn frame_relation(cdp: &Cdp, target: &str, session: &str, frame_id: &str, mark: 
         }
     }
     if gone { "absent" } else if ours { "changed" } else if sibling { "sibling" } else { "equal" }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::Refusals;
+
+    #[test]
+    fn loader_then_blocked_keeps_the_loader() {
+        let mut refused = Refusals::default();
+        assert!(refused.guard("tab", Some("first")));
+        assert!(!refused.guard("tab", None));
+        assert!(!refused.guard("tab", Some("first")));
+        assert!(refused.guard("tab", Some("second")));
+    }
+
+    #[test]
+    fn blocked_then_loader_learns_the_loader() {
+        let mut refused = Refusals::default();
+        assert!(refused.guard("tab", None));
+        assert!(!refused.guard("tab", Some("first")));
+        assert!(!refused.guard("tab", None));
+        assert!(refused.guard("tab", Some("blocked")));
+    }
+
+    #[test]
+    fn an_intervening_open_document_separates_opaque_blocks_without_an_install() {
+        let mut refused = Refusals::default();
+        assert!(refused.guard("tab", None));
+        refused.observe_root("tab", "ordinary", false);
+        assert!(refused.guard("tab", None));
+        assert!(!refused.guard("tab", Some("first")));
+        refused.observe_root("tab", "first", false);
+        assert!(!refused.guard("tab", Some("first")));
+        refused.observe_root("tab", "other", true);
+        assert!(refused.guard("tab", None));
+    }
+
+    #[test]
+    fn guard_after_late_is_not_a_repeat_even_if_the_markers_match() {
+        let mut refused = Refusals::default();
+        assert!(refused.document("tab", "blocked"));
+        assert!(refused.guard("tab", None));
+        assert!(!refused.guard("tab", None));
+    }
 }
