@@ -5,6 +5,28 @@ use slicc_browsers::engine::{
 };
 
 impl Cdp {
+    pub(super) fn observe_failed_root(&mut self, event: &Value) {
+        use slicc_browsers::engine::FailedNavigation;
+        let Some(s) = event["sessionId"].as_str().filter(|s| self.guard_sessions.contains(*s)) else { return };
+        let p = &event["params"];
+        match event["method"].as_str() {
+            Some("Page.frameNavigated") if p["frame"].get("parentId").is_none() => {
+                self.failed_roots.remove(s);
+                let f = &p["frame"];
+                let Some(target_id) = self.session_target(s).filter(|t| self.guards.get(t).is_some_and(|g| g == s)) else { return };
+                let (Some(frame), Some(loader), Some(failed)) = (f["id"].as_str(), f["loaderId"].as_str(), f["unreachableUrl"].as_str()) else { return };
+                let record = FailedNavigation { target_id, frame_id:frame.into(), loader_id:loader.into(), failed_url:failed.into() };
+                if self.guard.engine().is_some_and(|e| e.verify_error_root(&record.target_id, f, &record)) { self.failed_roots.insert(s.into(), record); }
+            }
+            Some("Page.documentOpened") if p["frame"].get("parentId").is_none() => {
+                if self.failed_roots.get(s).is_some_and(|r| !self.guard.engine().is_some_and(|e| e.verify_error_root(&r.target_id, &p["frame"], r))) { self.failed_roots.remove(s); }
+            }
+            Some("Page.frameDetached") if self.failed_roots.get(s).is_some_and(|r| p["frameId"] == r.frame_id) => { self.failed_roots.remove(s); }
+            Some("Inspector.targetCrashed") => { self.failed_roots.remove(s); }
+            _ => {}
+        }
+    }
+
     pub(super) fn needs_tree_projection(&self, session: &str, result: &Value) -> bool {
         self.document_locked(session) || self.sealed_frame(&result["frameTree"]["frame"], false).is_some()
     }
@@ -93,7 +115,7 @@ impl Cdp {
             return Err(self.refusal());
         }
         let epoch = self.frame_epoch;
-        let tree = self
+        let mut tree = self
             .raw_exchange("Page.getFrameTree", json!({}), Some(&private), DOCUMENT_CHECK, false)
             .map_err(|err| if transport_error(&err) { err } else { self.refusal() })?;
         let root = &tree["frameTree"]["frame"];
@@ -109,6 +131,12 @@ impl Cdp {
             || self.frame_node_protected(root)
             || stamp.root.as_ref().is_some_and(|r| r != &identity)
         {
+            return Err(self.refusal());
+        }
+        if let Some(commit) = self.failed_roots.get(&private) {
+            if !self.guard.engine().is_some_and(|e| e.verify_error_root(target, root, commit)) { return Err(self.refusal()) }
+            tree["frameTree"]["frame"]["unreachableUrl"] = json!(commit.failed_url);
+        } else if self.guard.error_page_url(root["url"].as_str().unwrap_or("")) {
             return Err(self.refusal());
         }
         let (mut page, mixed) = self.measured_tree(&tree, target).ok_or_else(|| self.refusal())?;

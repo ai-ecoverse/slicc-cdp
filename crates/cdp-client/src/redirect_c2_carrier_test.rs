@@ -70,8 +70,7 @@ fn c2_override_to_a_known_redirector_is_refused_without_blocking_plain_reads() {
     assert!(overridden.unwrap_err().starts_with("slicc: refused:"));
     let body = cdp.call("Network.getResponseBody", json!({"requestId":"PLAIN-NET"}), Some("S")).unwrap();
     assert_eq!(body["body"], "C2_ORDINARY_FAKE_CONTROL");
-    let resource = cdp.call("Page.getResourceContent", json!({"url":"https://ordinary.invalid/plain"}), Some("S")).unwrap();
-    assert_eq!(resource["content"], "C2_ORDINARY_FAKE_CONTROL");
+    assert_eq!(cdp.call("Page.getResourceContent", json!({"url":"https://ordinary.invalid/plain"}), Some("S")).unwrap_err(), super::RESOURCE_URL_READ);
     assert!(cdp.call("Page.captureSnapshot", json!({"format":"mhtml"}), Some("S")).unwrap_err().starts_with("slicc: refused:"));
     cdp.call("Fetch.continueRequest", json!({"requestId":"HOLD","url":"https://ordinary.invalid/plain"}), Some("S")).unwrap();
 }

@@ -1,4 +1,5 @@
 use super::*;
+use slicc_browsers::engine::{Command, DispatchFacts, Event, MeasuredPage, MeasuredReply, Observation, OriginRead, PageFrame, Projection, Reply};
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Kind {
@@ -13,6 +14,9 @@ struct Owner {
     world: Option<String>,
     display_url: String,
     resource_url: String,
+    response: Option<coverage_responses::Receipt>,
+    inline: Option<coverage_inline::Inline>,
+    metadata: Value,
     map: Option<String>,
     symbol_urls: Vec<String>,
 }
@@ -73,11 +77,7 @@ impl Cdp {
                 let unique = self.subscription_context(session, params)?;
                 let proof = self.context_proofs.get(&(session.into(), unique.clone()))?;
                 let display = params["url"].as_str()?;
-                let resource = match params.get("embedderName") {
-                    Some(name) => name.as_str()?,
-                    None if !flag(params, "hasSourceURL")? => display,
-                    None => return None,
-                };
+                let resource = params["embedderName"].as_str()?;
                 if let Some(symbols) = params.get("debugSymbols") {
                     for entry in symbols.as_array()? {
                         if let Some(url) = entry.as_object()?.get("externalURL") {
@@ -90,7 +90,8 @@ impl Cdp {
             Kind::Sheet => {
                 let h = &params["header"];
                 let display = h["sourceURL"].as_str()?;
-                let resource = match (flag(h, "isInline")?, flag(h, "hasSourceURL")?) {
+                if matches!(h["origin"].as_str(), Some("inspector" | "injected")) { return None }
+                let resource = match (h["isInline"].as_bool()?, flag(h, "hasSourceURL")?) {
                     (true, _) => "",
                     (false, false) => display,
                     (false, true) => return None,
@@ -103,7 +104,30 @@ impl Cdp {
         if loader.is_empty() {
             return None;
         }
+        let parsed = url::Url::parse(resource_url).ok();
+        if kind == Kind::Sheet && parsed.as_ref().is_some_and(|url| url.scheme() == "data") && !metadata["ownerNode"].as_u64().is_some_and(|id| id > 0) { return None }
+        let response = self.coverage_response(session, frame, &loader, kind, resource_url);
+        let mut inline = None;
+        if response.is_none() && !resource_url.is_empty() {
+            if !self.realm_resource_current(session, frame, &loader, kind, resource_url) { return None }
+            let url = parsed?;
+            match url.scheme() {
+                "data" => {},
+                "blob" if url.origin().is_tuple() && !self.guard.url(&url.origin().ascii_serialization()) => {},
+                "blob" => return None,
+                _ if kind == Kind::Script => inline = Some(self.coverage_inline(session, frame, &loader, resource_url)?),
+                _ => return None,
+            }
+        }
+        let fields: &[&str] = match kind {
+            Kind::Script => &["url", "embedderName", "executionContextId", "debugSymbols"],
+            Kind::Sheet => &["sourceURL", "isInline", "hasSourceURL", "origin", "ownerNode"],
+        };
+        let facts = fields.iter().filter_map(|&k| metadata.get(k).map(|v| (k.to_string(), v.clone()))).collect();
         Some(Owner {
+            response,
+            inline,
+            metadata: Value::Object(facts),
             frame: frame.into(),
             loader,
             world,
@@ -185,6 +209,14 @@ impl Cdp {
         };
         let Some(frame) = state.frames.get(&owner.frame) else { return false };
         owner.loader == frame[0]
+            && owner.inline.as_ref().is_none_or(|p| self.coverage_commit_url(session, &owner.frame, &owner.loader, &owner.resource_url, p).is_some())
+            && (owner.response.is_some() || owner.resource_url.is_empty() || self.realm_resource_current(session, &owner.frame, &owner.loader, key.0, &owner.resource_url))
+            && owner.response.as_ref().is_none_or(|receipt| {
+                let url = &receipt.final_url;
+                self.coverage_response_current(session, receipt)
+                    && !self.guard.url(url) && !self.guard.url(&shield::web_socket_as_http(url))
+                    && !self.guard.resource_key(url).is_some_and(|key| self.resource_marked(session, key))
+            })
             && !self.frame_protected(&owner.frame)
             && !self.guard.extension_frame(&frame[1])
             && owner.world.as_ref().is_none_or(|u| self.subscription_world(session, u, state).is_some())
@@ -199,8 +231,14 @@ impl Cdp {
         state: &DocumentState,
     ) -> bool {
         let Some(key) = source(method, params) else { return false };
-        self.coverage_placed(session, &key, state)
-            && self.coverage_sources[session].ids[&key].owner == self.coverage_owner(key.0, session, params)
+        if !self.coverage_placed(session, &key, state) { return false }
+        let record = &self.coverage_sources[session].ids[&key];
+        let Some(owner) = record.owner.as_ref() else { return false };
+        if record.ambiguous && owner.response.is_some() || record.owner != self.coverage_owner(key.0, session, params) { return false }
+        let Some(mut facts) = self.coverage_facts(session, state, method, params) else { return false };
+        self.add_owner(&mut facts, &key, owner);
+        facts.context = facts.addressed.take();
+        matches!(self.guard.engine().and_then(|e| e.event(&facts).ok()), Some(Event::Pass))
     }
 
     pub(super) fn coverage_published(&mut self, session: &str, method: &str, params: &Value) {
@@ -234,9 +272,56 @@ impl Cdp {
             && self.coverage_placed(s, key, state))
     }
 
+    fn readable_owner(&self, s: &str, key: &(Kind, String), state: &DocumentState, through: u64) -> Option<&Owner> {
+        if key.0 == Kind::Script && !self.subscriptions.get(s).is_some_and(|sub| sub.debugger && sub.has_script(&key.1)) { return None }
+        self.published_owner(s, key, state, through)
+    }
+
     pub(super) fn coverage_readable(&self, s: &str, key: &(Kind, String), state: &DocumentState, through: u64) -> bool {
-        (key.0 != Kind::Script || self.subscriptions.get(s).is_some_and(|sub| sub.debugger && sub.has_script(&key.1)))
-            && self.published_owner(s, key, state, through).is_some()
+        self.readable_owner(s, key, state, through).is_some()
+    }
+
+    fn coverage_facts(&self, session: &str, state: &DocumentState, method: &str, params: &Value) -> Option<DispatchFacts> {
+        let scope = state.page_scope.as_ref()?;
+        let revision = serde_json::to_string(&(scope, state.epoch)).ok()?;
+        let mut page = MeasuredPage { revision: Some(revision.clone()), ..Default::default() };
+        let mut root = None;
+        for (id, evidence) in &state.frames {
+            let mut f = PageFrame::new(id, &evidence[1]);
+            f.loader_id = Some(evidence[0].clone());
+            f.security_origin = Some(evidence[2].clone());
+            f.unreachable_url = (!evidence[3].is_empty()).then(|| evidence[3].clone());
+            if evidence[4].is_empty() {
+                if root.replace((id, &evidence[0])).is_some() { return None }
+            } else { f.parent_id = Some(evidence[4].clone()); }
+            let target = if f.parent_id.is_none() { &scope.0 } else { self.iframe_own_frames.get(id).unwrap_or(id) };
+            let mut measured = slicc_browsers::engine::MeasuredFrame::from(f);
+            if self.failed_origin_reads.contains(target) { measured.origin_read = OriginRead::Failed; }
+            page.frames.push(measured);
+        }
+        let (frame, loader) = root?;
+        let addressed = json!({"sessionId":session,"revision":revision,"visibility":"public","level":"page",
+            "documentLocked":self.document_locked(session),"boundFrames":state.frames.keys().collect::<Vec<_>>(),
+            "frame":{"sessionId":session,"revision":revision,"frameId":frame,"loaderId":loader}});
+        Some(DispatchFacts {method:method.into(), params:params.clone(), page, addressed, context:Value::Null})
+    }
+
+    fn add_owner(&self, facts: &mut DispatchFacts, key: &(Kind, String), owner: &Owner) {
+        let mut r = owner.metadata.clone();
+        r["sessionId"] = facts.addressed["sessionId"].clone();
+        r["revision"] = facts.addressed["revision"].clone();
+        r["frameId"] = json!(owner.frame);
+        r["loaderId"] = json!(owner.loader);
+        r["visibility"] = json!("public");
+        if let Some(receipt) = &owner.response { r["finalURL"] = json!(receipt.final_url); }
+        if let Some(url) = owner.inline.as_ref().and_then(|p| self.coverage_commit_url(
+            facts.addressed["sessionId"].as_str()?, &owner.frame, &owner.loader, &owner.resource_url, p)) {
+            facts.addressed["documentCommits"][&owner.frame] = json!({"sessionId":r["sessionId"],"loaderId":owner.loader,"url":url});
+            r["inlineProof"] = json!({"sessionId":r["sessionId"],"revision":r["revision"],"frameId":owner.frame,"loaderId":owner.loader,
+                "documentURL":owner.resource_url,"networkFromBeforeCommit":true,"scriptRequestObserved":false});
+        }
+        let group = match key.0 { Kind::Script => "scripts", Kind::Sheet => "styleSheets" };
+        facts.addressed[group][&key.1] = r;
     }
 
     pub(super) fn coverage_admit(
@@ -249,11 +334,28 @@ impl Cdp {
     ) -> Result<(), String> {
         let state = self.coverage_state(s, checks)?;
         if let Some(key) = source(method, params) {
-            if !self.coverage_readable(s, &key, state, through) {
-                return Err(self.refusal());
-            }
+            if !self.coverage_readable(s, &key, state, through) { return Err(self.refusal()) }
         }
         Ok(())
+    }
+
+    pub(super) fn coverage_observation(&self, method: &str, params: &Value, s: &str, checks: &[(String, DocumentState)]) -> Result<Option<Observation>, String> {
+        let filter = match method {
+            "Debugger.getScriptSource" => "publicScriptSource",
+            "Profiler.takePreciseCoverage" => "scripts",
+            "CSS.stopRuleUsageTracking" => "styleSheets",
+            _ => return Ok(None),
+        };
+        let state = self.coverage_state(s, checks)?;
+        let mut facts = self.coverage_facts(s, state, method, params).ok_or_else(|| self.refusal())?;
+        if let Some(key) = source(method, params) {
+            let owner = self.readable_owner(s, &key, state, self.coverage_sequence(s)).ok_or_else(|| self.refusal())?;
+            self.add_owner(&mut facts, &key, owner);
+        }
+        let engine = self.guard.engine().ok_or_else(|| self.refusal())?;
+        if !matches!(engine.command(&facts), Ok(Command::Allow { reply_filter:Some(f) }) if f == filter) { return Err(self.refusal()) }
+        let mixed = engine.measured_page(&facts.page).map_err(|_| self.refusal())?.mixed;
+        Ok(Some(Observation { revision:facts.page.revision.ok_or_else(|| self.refusal())?, mixed }))
     }
 
     fn coverage_state<'a>(&self, s: &str, checks: &'a [(String, DocumentState)]) -> Result<&'a DocumentState, String> {
@@ -292,31 +394,42 @@ impl Cdp {
         s: &str,
         checks: &[(String, DocumentState)],
         through: u64,
+        observed: Option<Observation>,
         result: &mut Value,
     ) -> Result<(), String> {
         if method == "Profiler.stop" {
             let profile = result.get_mut("profile").ok_or_else(|| self.refusal())?;
             return self.project_cpu_profile(s, self.coverage_state(s, checks)?, through, profile, false);
         }
-        self.coverage_admit(method, params, s, checks, through)?;
-        let (kind, field, id) = match method {
-            "Profiler.takePreciseCoverage" | "Profiler.getBestEffortCoverage" => (Kind::Script, "result", "scriptId"),
-            "CSS.stopRuleUsageTracking" => (Kind::Sheet, "ruleUsage", "styleSheetId"),
-            _ => return Ok(()),
-        };
         let state = self.coverage_state(s, checks)?;
-        let rows = result.get_mut(field).and_then(Value::as_array_mut).ok_or_else(|| self.refusal())?;
-        rows.retain(|row| {
-            row[id].as_str().is_some_and(|id| {
-                let key = (kind, id.to_string());
-                self.coverage_readable(s, &key, state, through)
-                    && (kind == Kind::Sheet
-                        || self.coverage_sources[s].ids[&key]
-                            .owner
-                            .as_ref()
-                            .is_some_and(|owner| row["url"].as_str() == Some(&owner.display_url)))
-            })
-        });
+        let mut facts = if observed.is_some() { Some(self.coverage_facts(s, state, method, params).ok_or_else(|| self.refusal())?) } else { None };
+        if let Some(key) = source(method, params) {
+            let owner = self.readable_owner(s, &key, state, through).ok_or_else(|| self.refusal())?;
+            if let Some(f) = &mut facts { self.add_owner(f, &key, owner); }
+        } else {
+            let (kind, field, id) = match method {
+                "Profiler.takePreciseCoverage" | "Profiler.getBestEffortCoverage" => (Kind::Script, "result", "scriptId"),
+                "CSS.stopRuleUsageTracking" => (Kind::Sheet, "ruleUsage", "styleSheetId"),
+                _ => return Ok(()),
+            };
+            let rows = result.get_mut(field).and_then(Value::as_array_mut).ok_or_else(|| self.refusal())?;
+            rows.retain(|row| {
+                let Some(id) = row[id].as_str() else { return false };
+                let key = (kind, id.into());
+                let Some(owner) = self.readable_owner(s, &key, state, through) else { return false };
+                if kind == Kind::Script && row["url"].as_str() != Some(&owner.display_url) { return false }
+                if let Some(f) = &mut facts { self.add_owner(f, &key, owner); }
+                true
+            });
+        }
+        if let Some(f) = facts {
+            let reply = MeasuredReply { method:f.method, params:f.params, page:f.page, addressed:f.addressed,
+                result:result.take(), observed, ..Default::default() };
+            match self.guard.engine().and_then(|engine| engine.project_reply(reply).ok()) {
+                Some(Projection::Reply(Reply::Result { result: projected })) => *result = projected,
+                _ => return Err(self.refusal()),
+            }
+        }
         Ok(())
     }
 }

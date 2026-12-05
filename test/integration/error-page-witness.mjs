@@ -1,10 +1,39 @@
 import { createHash } from 'node:crypto';
+import { registerHooks } from 'node:module';
 import { getCallSites } from 'node:util';
 
 const engine = import.meta.resolve('@ai-ecoverse/slicc-browsers/package.json');
 const documentProbe = new URL('protected-error-page.mjs', engine).href;
 const historyProbe = new URL('history-lock.mjs', engine).href;
 const { sealedContentEvent } = await import(new URL('sealed-events.mjs', engine));
+
+const selection = await import(new URL('document-events.mjs', engine));
+const witnesses = new WeakMap();
+export const { priorContextReceipts } = selection;
+
+export function documentEvents(events, session, frame, start, sample, prior) {
+  const selected = selection.documentEvents(events, session, frame, start, sample, prior);
+  witnesses.get(events)?.({ events, session, frame, start, sample, prior, selected });
+  return selected;
+}
+
+export async function observeDocumentSelections(load) {
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      return next(
+        context.parentURL === documentProbe && specifier === './document-events.mjs'
+          ? import.meta.url
+          : specifier,
+        context
+      );
+    },
+  });
+  try {
+    return await load();
+  } finally {
+    hook.deregister();
+  }
+}
 
 export const errorPageRow = ({ id }) => id.startsWith('C8.protected-error-page');
 
@@ -96,47 +125,44 @@ export function errorPageWitness(client) {
     if (method === 'Page.reload' && sessionId === session) reloadStart = events.length;
     return send(method, params, sessionId);
   };
+  const seen = new WeakMap();
+  witnesses.set(events, ({ session, frame, start, sample, prior, selected }) => {
+    let window = prior && seen.get(prior);
+    if (!window) {
+      const commit = events.findIndex(
+        (e, i) =>
+          i >= start &&
+          i < sample &&
+          e.sessionId === session &&
+          e.method === 'Page.frameNavigated' &&
+          e.params.frame.id === frame.id &&
+          e.params.frame.loaderId === frame.loaderId
+      );
+      const from = commit < 0 ? sample : commit + 1;
+      window = {
+        session,
+        start: from,
+        phase: prior ? (documents.length ? 'sticky' : 'initial') : 'reload',
+      };
+      windows.push(window);
+      if (prior) {
+        seen.set(prior, window);
+        documents.push({ commit, observedAt: sample, start: from });
+      }
+    }
+    window.end = events.length;
+    window.selected = new Set(selected);
+    const first = selected.length ? events.indexOf(selected[0], start) : -1;
+    if (first >= 0) window.start = Math.min(window.start, first);
+  });
   Object.defineProperties(events, {
-    findIndex: {
-      value(...args) {
-        const commit = Array.prototype.findIndex.apply(this, args);
-        const [, caller] = getCallSites(2);
-        if (caller?.scriptName === documentProbe && caller.functionName === 'preEnabledEvents')
-          documents.push({
-            commit,
-            observedAt: this.length,
-            start: commit < 0 ? this.length : commit + 1,
-          });
-        return commit;
-      },
-    },
     slice: {
       value(...args) {
         const result = Array.prototype.slice.apply(this, args);
         const [start] = args;
-        if (
-          session &&
-          args.length === 1 &&
-          (start <= seedStart || start === documents.at(-1)?.start || start <= reloadStart)
-        ) {
-          const [, caller, parent] = getCallSites(3);
-          if (caller?.scriptName === documentProbe && caller.functionName === 'contentWithheld')
-            windows.push({
-              phase:
-                parent?.functionName === 'reloadChecks'
-                  ? 'reload'
-                  : documents.length > 1
-                    ? 'sticky'
-                    : 'initial',
-              session,
-              start,
-              end: start + result.length,
-            });
-          if (
-            caller?.scriptName === historyProbe &&
-            caller.functionName === 'events' &&
-            parent?.functionName === 'measure'
-          )
+        if (session && args.length === 1 && start <= seedStart) {
+          const [, caller] = getCallSites(2);
+          if (caller?.scriptName === historyProbe && caller.functionName === 'measure')
             windows.push({ phase: 'seed', session, start, end: start + result.length });
         }
         return result;
@@ -190,7 +216,7 @@ export function errorPageWitness(client) {
           clientEventCount: at,
           ...commits(event),
         })),
-        windows: windows.map(({ phase, session, start, end }) => ({
+        windows: windows.map(({ phase, session, start, end, selected }) => ({
           phase,
           start,
           end,
@@ -199,7 +225,9 @@ export function errorPageWitness(client) {
           events: events
             .slice(start, end)
             .flatMap((e, i) =>
-              e.sessionId === session && sealedContentEvent(e.method)
+              e.sessionId === session &&
+              (!selected || selected.has(e)) &&
+              sealedContentEvent(e.method)
                 ? [describe(events, start + i, failedURL, observerWorlds)]
                 : []
             ),
@@ -208,6 +236,7 @@ export function errorPageWitness(client) {
                 .slice(start, end)
                 .flatMap((e, i) =>
                   e.sessionId === session &&
+                  (!selected || selected.has(e)) &&
                   e.method === 'Network.loadingFailed' &&
                   JSON.stringify(e.params ?? {}).includes(failedURL.split('#')[0])
                     ? [start + i]

@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
-import { errorPageRow, errorPageWitness } from './error-page-witness.mjs';
+import {
+  errorPageRow,
+  errorPageWitness,
+  observeDocumentSelections,
+} from './error-page-witness.mjs';
 
 const engine = import.meta.resolve('@ai-ecoverse/slicc-browsers/package.json');
 const probe = new URL('protected-error-page.mjs', engine).href;
@@ -13,7 +17,7 @@ const hook = registerHooks({
       : loaded;
   },
 });
-const { preEnabledEvents, reloadChecks } = await import(probe);
+const { preEnabledEvents, reloadChecks } = await observeDocumentSelections(() => import(probe));
 hook.deregister();
 
 const session = 'A'.repeat(32);
@@ -32,10 +36,10 @@ const row = {
   evidence: { guarded: { errorPage: { errorCommit: { frame } } } },
 };
 
-async function measure(client, f, start = 0) {
+async function measure(client, f, start = 0, observerEvents = []) {
   const marker = `slicc-sealed-event-witness-${f.loaderId.toLowerCase()}`;
   const reader = {
-    events: [],
+    events: observerEvents,
     send(method) {
       if (method === 'Page.createIsolatedWorld')
         this.events.push(
@@ -95,7 +99,7 @@ test('every published error-page variant gets a failure-only record', () => {
   assert.deepEqual(witness.failure({ ...row, guarded: 'pass', control: 'fail' }).windows, []);
 });
 
-test('an ordinary teardown delivered after the independent observer sample counts in the published witness', async () => {
+test('a teardown with no independent owner receipt counts after the error commit', async () => {
   const { client, witness } = fixture();
   const previous = { ...frame, unreachableUrl: '', loaderId: 'D'.repeat(32) };
   client.events.push(
@@ -114,11 +118,11 @@ test('an ordinary teardown delivered after the independent observer sample count
   witness.observer(commit(frame, 'observer'));
   const witnessCheck = await measure(client, frame);
   client.events.push(
+    commit(frame),
     event('Runtime.executionContextDestroyed', {
       executionContextId: 42,
       executionContextUniqueId: 'old-world',
-    }),
-    commit(frame)
+    })
   );
   assert.equal(witnessCheck.withheld(), false);
   const { documents, windows, observerCommits, clientCommits } = witness.failure(row);
@@ -128,18 +132,51 @@ test('an ordinary teardown delivered after the independent observer sample count
     [['initial', 2, 4]]
   );
   const [late] = windows[0].events;
-  assert.equal(late.index, 2);
+  assert.equal(late.index, 3);
   assert.equal(late.priorContext.index, 1);
   assert.equal(late.priorContext.uniqueContext, late.uniqueContext);
   assert.equal(late.sessionSuffix, session.slice(-8));
   assert.equal(observerCommits[1].clientEventCount, 2);
   assert.equal(late.observerContexts[0].precedingCommit.loader, clientCommits[0].loader);
-  assert.equal(clientCommits[1].index, 3);
+  assert.equal(clientCommits[1].index, 2);
   assert.equal(clientCommits[1].loaderSuffix, frame.loaderId.slice(-8));
   assert.doesNotMatch(
     JSON.stringify(witness.failure(row)),
     /ordinary\.invalid|old-world|fixture-value|A{32}/
   );
+});
+
+test('the witness omits a teardown attributed to the previous ordinary loader', async () => {
+  const { client, witness } = fixture();
+  const previous = {
+    ...frame,
+    securityOrigin: 'https://ordinary.invalid',
+    unreachableUrl: '',
+    loaderId: 'old',
+  };
+  const created = event('Runtime.executionContextCreated', {
+    context: {
+      id: 42,
+      uniqueId: 'prior',
+      auxData: { frameId: frame.id },
+      origin: previous.securityOrigin,
+    },
+  });
+  client.events.push(commit(previous), created);
+  const measured = await measure(client, frame, 0, [
+    commit(previous, 'observer'),
+    { ...created, sessionId: 'observer' },
+    commit(frame, 'observer'),
+  ]);
+  client.events.push(
+    commit(frame),
+    event('Runtime.executionContextDestroyed', {
+      executionContextId: 42,
+      executionContextUniqueId: 'prior',
+    })
+  );
+  assert.equal(measured.withheld(), true);
+  assert.deepEqual(witness.failure(row).windows[0].events, []);
 });
 
 test('the locked seed uses its own interval before the document check', async () => {
@@ -193,9 +230,10 @@ test('the record uses the evaluated slices, not all later events on a reused ses
     session,
     frame: () => {
       if (!reads++) return frame;
-      client.events.push(
-        event('Log.entryAdded', { entry: { source: 'network', url: frame.unreachableUrl } })
-      );
+      if (reads === 2)
+        client.events.push(
+          event('Log.entryAdded', { entry: { source: 'network', url: frame.unreachableUrl } })
+        );
       return { ...frame, url: 'chrome-error://chromewebdata/', loaderId: 'reload' };
     },
     failedURL: frame.unreachableUrl,

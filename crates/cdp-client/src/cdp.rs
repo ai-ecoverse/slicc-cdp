@@ -18,6 +18,10 @@ mod har_guard;
 mod page_scope;
 #[path = "coverage.rs"]
 mod coverage;
+#[path = "coverage_responses.rs"]
+mod coverage_responses;
+#[path = "coverage_inline.rs"]
+mod coverage_inline;
 #[path = "subscriptions.rs"]
 mod subscriptions;
 #[path = "sealed.rs"]
@@ -73,6 +77,7 @@ const DOCUMENT_CHECK: Duration = Duration::from_secs(2);
 const DOCUMENT_CHAIN_DEPTH: usize = 8;
 const WAITER_SLICE: Duration = Duration::from_millis(5);
 const AUTO_ATTACH: &str = "slicc: refused: auto-attach is not supported by slicc-cdp\n";
+const RESOURCE_URL_READ: &str = "slicc: refused: URL-based resource reads are not supported\n";
 const FLATTEN: &str = "slicc: refused: attach with flatten: true\n";
 const PERSISTENT: &str = "slicc: refused: persistent page capabilities are not supported by slicc-cdp\n";
 pub const COOKIES: &str = "slicc: refused: cookies on seven's origin\n";
@@ -389,12 +394,14 @@ pub struct Cdp {
     frame_versions: BTreeMap<String, FrameVersion>,
     frame_loaders: BTreeMap<String, String>,
     committed_failed_urls: BTreeMap<String, String>,
+    failed_roots: BTreeMap<String, slicc_browsers::engine::FailedNavigation>,
     documents: BTreeMap<String, MainDocument>,
     unobserved: BTreeSet<String>,
     route_attested: bool,
     eval_early: eval_early::Early,
     subscriptions: BTreeMap<String, subscriptions::Subscriptions>,
     coverage_sources: BTreeMap<String, coverage::Sources>,
+    coverage_responses: BTreeMap<String, coverage_responses::Responses>,
     har: har_guard::Har,
     receive_budget: Option<crate::net::ReceiveBudget>,
     waiting_calls: BTreeSet<i64>,
@@ -651,12 +658,14 @@ impl Cdp {
             frame_versions: BTreeMap::new(),
             frame_loaders: BTreeMap::new(),
             committed_failed_urls: BTreeMap::new(),
+            failed_roots: BTreeMap::new(),
             documents: BTreeMap::new(),
             unobserved: BTreeSet::new(),
             route_attested: false,
             eval_early: eval_early::Early::default(),
             subscriptions: BTreeMap::new(),
             coverage_sources: BTreeMap::new(),
+            coverage_responses: BTreeMap::new(),
             har: har_guard::Har::default(),
             receive_budget: None,
             waiting_calls: BTreeSet::new(),
@@ -935,6 +944,7 @@ impl Cdp {
         holder_debugger: bool,
         retry_opt_in: bool,
     ) -> Result<Value, String> {
+        if url_resource_read(method) { return Err(RESOURCE_URL_READ.into()) }
         self.check_recording()?;
         let result = if method == "Target.attachToTarget" {
             let target = params["targetId"].as_str().unwrap_or("").to_string();
@@ -1521,6 +1531,7 @@ impl Cdp {
         let subscription = !holder_debugger && subscriptions::command(method);
         let added = subscription && self.start_subscription(method, &params, session_id.unwrap_or(""), &checks)?;
         let coverage = coverage::filters_reply(method).then(|| self.coverage_sequence(session_id.unwrap_or("")));
+        let observed = self.coverage_observation(method, &params, session_id.unwrap_or(""), &checks)?;
         let (forwarded, sent, receipt) = self.fetch_command(method, sent, session_id)?;
         let answer = if let Some(receipt) = receipt {
             let mut ignored = None;
@@ -1539,6 +1550,7 @@ impl Cdp {
         let mut result = match answer {
             Ok(result) => result,
             Err(_) if coverage.is_some_and(|at| self.coverage_admit(method, &params, session_id.unwrap_or(""), &checks, at).is_err()) => return Err(self.refusal()),
+            Err(message) if observed.is_some() && message.starts_with(&format!("{forwarded}: ")) => return Err(self.refusal()),
             Err(message) if missing_method.is_some() => return Err(message),
             Err(message) => {
                 #[cfg(test)]
@@ -1603,7 +1615,7 @@ impl Cdp {
             if self.frame_epoch != frame_epoch || self.document_stamp(session) != tree_stamp { return Err(self.refusal()) }
             return self.projected_tree_call(method, &params, session, timeout);
         }
-        if let Some(at) = coverage { self.coverage_reply(method, &params, session_id.unwrap_or(""), &checks, at, &mut result)?; }
+        if let Some(at) = coverage { self.coverage_reply(method, &params, session_id.unwrap_or(""), &checks, at, observed, &mut result)?; }
         let result = self.after(method, &params, session_id, if setup_ack { json!({}) } else { result })?;
         self.bind_streams(method, session_id, &result, &checks);
         #[cfg(test)]
@@ -1784,7 +1796,7 @@ impl Cdp {
         session_id: Option<&str>,
     ) -> Result<(), String> {
         let session_id = session_id.filter(|id| !id.is_empty());
-        if subscriptions::command(method) || tree_read(method) {
+        if subscriptions::command(method) || tree_read(method) || url_resource_read(method) {
             return self.call(method, params, session_id).map(drop);
         }
         self.admit(method, &params, session_id)?;
@@ -1886,7 +1898,7 @@ impl Cdp {
         }
         if let Some(session) = session_id.filter(|s| !self.delivered_fetch_answer(method, params, Some(s))) {
             if let Some(target) = self.session_target(session) {
-                if self.failed_origin_reads.contains(&target) && !self.guard.sealed_allowed(method) { self.retry_origin_read(&target, refresh_left); }
+                if self.failed_origin_reads.contains(&target) && !self.sealed_method_allowed(method, params) { self.retry_origin_read(&target, refresh_left); }
                 if !self.refresh(&target, refresh_left)? && !(self.sealed_session(session) && self.sealed_method_allowed(method, params)) { return Err(self.refusal()) }
             }
             if self.sealed_session(session) {
@@ -2091,6 +2103,7 @@ impl Cdp {
     }
 
     pub fn settled_refusal(&self, method: &str, params: &Value, session_id: Option<&str>) -> Option<String> {
+        if url_resource_read(method) { return Some(RESOURCE_URL_READ.into()) }
         if debugger_domain(method) && !subscriptions::command(method) { return Some(PERSISTENT.into()); }
         let session_id = session_id.filter(|id| !id.is_empty());
         if self.renderer_crashed(session_id, params.get("targetId").and_then(Value::as_str)) { return Some(RENDERER_CRASHED.to_string()) }
@@ -2545,7 +2558,9 @@ impl Cdp {
         if self.lock_refuses_content(method, params, session_id) || self.content_refused(method, params, session_id.unwrap_or("")) || !self.sealed_method_allowed(method, params) && session_id.is_some_and(|s| self.sealed_session(s)) {
             return Err(self.refusal());
         }
-        if shield::reply_storage_key_refused(&self.guard, method, &result) {
+        if method == "CacheStorage.requestCacheNames" {
+            result = shield::project_cache_names(&self.guard, params, &result).ok_or_else(|| self.refusal())?;
+        } else if shield::reply_storage_key_refused(&self.guard, method, &result) {
             return Err(self.refusal());
         }
         if Worlds::sensitive(method) {
@@ -3765,6 +3780,8 @@ impl Cdp {
             }
         };
         self.guard_sessions.insert(session.clone());
+        self.failed_roots.remove(&session);
+        self.coverage_responses.remove(&session);
         self.guards.insert(target_id.to_string(), session.clone());
         self.release_notice_session(target_id);
         let left = budget.saturating_duration_since(Instant::now());
@@ -3796,6 +3813,9 @@ impl Cdp {
             } else {
                 self.raw_call(method, params, Some(&session), span)
             };
+            if method == "Network.enable" && answer.is_ok() {
+                self.coverage_responses.entry(session.clone()).or_default().inline.enable();
+            }
             if method == "Page.enable" && answer.is_err() {
                 self.unobserved.insert(target_id.to_string());
             }
@@ -5173,9 +5193,6 @@ impl Cdp {
         if shield::body_method(method) && (self.retained_payload(method, params, session) || shield::request_key(params).is_some_and(|id| self.protected_body_requests.contains(&id))) { return true }
         if shield::body_method(method) && shield::request_key(params).is_some_and(|id| self.request_state(&id) == Some(true)) {
             return true;
-        }
-        if matches!(method, "Page.getResourceContent" | "Page.searchInResource") {
-            return self.resource_protected(session, params.get("url").and_then(Value::as_str).unwrap_or(""));
         }
         if matches!(method, "Debugger.getWasmBytecode" | "Debugger.searchInContent" | "Debugger.disassembleWasmModule") {
             let id = params.get("styleSheetId").or_else(|| params.get("scriptId")).and_then(Value::as_str).unwrap_or("");
@@ -6886,6 +6903,8 @@ impl Cdp {
         self.eval_early.arms.remove(session);
         self.subscriptions.remove(session);
         self.coverage_sources.remove(session);
+        self.coverage_responses.remove(session);
+        self.failed_roots.remove(session);
         self.har_forget(session);
     }
 
@@ -6929,6 +6948,8 @@ impl Cdp {
         if matches!(value["method"].as_str(), Some("Runtime.bindingCalled" | "Profiler.preciseCoverageDeltaUpdate")) { return }
         if let Some(id) = value.pointer("/params/frameId").and_then(Value::as_str) { self.targets.seen(id); }
         if matches!(value["method"].as_str(), Some("ServiceWorker.workerVersionUpdated" | "ServiceWorker.workerRegistrationUpdated")) { self.observe_worker_versions(&value); }
+        self.observe_failed_root(&value);
+        self.observe_coverage_response(&value);
         self.observe_coverage_source(&value);
         self.adopt_guard_attach(&value);
         self.observe_renderer_crash(&value);
@@ -7220,6 +7241,10 @@ pub fn transport_error(message: &str) -> bool {
         || [NOTICE_OVERFLOW, IDS_EXHAUSTED].contains(&message)
 }
 
+fn url_resource_read(method: &str) -> bool {
+    matches!(method, "Page.getResourceContent" | "Page.searchInResource")
+}
+
 fn tree_read(method: &str) -> bool {
     matches!(method, "Page.getFrameTree" | "Page.getResourceTree")
 }
@@ -7350,7 +7375,7 @@ fn content_command(method: &str, params: &Value) -> Option<bool> {
         | "Page.addScriptToEvaluateOnLoad" | "Security.setIgnoreCertificateErrors" | "Inspector.enable"
         | "Storage.getSharedStorageEntries" | "Storage.getSharedStorageMetadata" | "Storage.getInterestGroupDetails" | "Storage.getTrustTokens"
         | "Storage.getAffectedUrlsForThirdPartyCookieMetadata" | "Storage.trackCacheStorageForOrigin" | "Storage.trackIndexedDBForStorageKey"
-        | "Runtime.addBinding" => None,
+        | "Page.getResourceContent" | "Page.searchInResource" | "Runtime.addBinding" => None,
         "Runtime.evaluate" | "Runtime.callFunctionOn" | "Runtime.awaitPromise" | "Runtime.compileScript" | "Runtime.runScript"
         | "Runtime.removeBinding"
         | "Runtime.getProperties" | "Runtime.getExceptionDetails" | "Runtime.queryObjects" | "Runtime.globalLexicalScopeNames" | "Runtime.getHeapUsage" | "Runtime.discardConsoleEntries"
@@ -7364,7 +7389,7 @@ fn content_command(method: &str, params: &Value) -> Option<bool> {
         | "Input.dispatchDragEvent" | "Input.dispatchKeyEvent" | "Input.dispatchMouseEvent" | "Input.dispatchTouchEvent" | "Input.emulateTouchFromMouseEvent" | "Input.insertText"
         | "Input.synthesizePinchGesture" | "Input.synthesizeScrollGesture" | "Input.synthesizeTapGesture" | "Input.cancelDragging" | "Input.imeSetComposition"
         | "Accessibility.getFullAXTree" | "Accessibility.getPartialAXTree" | "Accessibility.getRootAXNode" | "Accessibility.getAXNodeAndAncestors" | "Accessibility.getChildAXNodes" | "Accessibility.queryAXTree"
-        | "Page.captureScreenshot" | "Page.captureSnapshot" | "Page.printToPDF" | "Page.getResourceContent" | "Page.searchInResource" | "Page.getLayoutMetrics" | "Page.getPermissionsPolicyState" | "Page.setDocumentContent"
+        | "Page.captureScreenshot" | "Page.captureSnapshot" | "Page.printToPDF" | "Page.getLayoutMetrics" | "Page.getPermissionsPolicyState" | "Page.setDocumentContent"
         | "Page.getAppManifest" | "Page.getInstallabilityErrors" | "Page.getAppId" | "Page.startScreencast" | "Page.generateTestReport"
         | "Network.getResponseBody" | "Network.getRequestPostData" | "Network.getResponseBodyForInterception" | "Network.searchInResponseBody" | "Network.loadNetworkResource"
         | "Network.streamResourceContent" | "Network.takeResponseBodyForInterceptionAsStream" | "Network.replayXHR" | "Audits.getEncodedResponse"
@@ -7804,6 +7829,7 @@ mod tests {
     include!("persistent_test.rs");
     include!("subscriptions_test.rs");
     include!("coverage_test.rs");
+    include!("coverage_receipts_test.rs");
     include!("redirect_test.rs");
     include!("redirect_matrix_test.rs");
     include!("redirect_race_test.rs");

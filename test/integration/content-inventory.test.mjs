@@ -150,7 +150,8 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     'Target.closeTarget',
   ])
     assert.ok(literals(control).includes(method), method);
-  assert.ok(literals(refused).includes('Runtime.addBinding'));
+  for (const method of ['Page.getResourceContent', 'Page.searchInResource', 'Runtime.addBinding'])
+    assert.ok(literals(refused).includes(method), method);
   assert.ok(literals(content).includes('Runtime.removeBinding'));
   assert.ok(literals(content).includes('Network.getResponseBody'));
   for (const event of [
@@ -361,6 +362,10 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Target.targetInfoChanged',
       ],
     },
+    'coverage_receipts_test.rs': {
+      sent: [],
+      events: ['Page.frameNavigated', 'Page.documentOpened', 'Network.loadingFailed'],
+    },
     'coverage_test.rs': {
       sent: [
         'DOM.enable',
@@ -379,17 +384,23 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'CSS.getStyleSheetText',
         'CSS.startRuleUsageTracking',
         'CSS.stopRuleUsageTracking',
+        'Page.getResourceContent',
+        'Page.searchInResource',
+        'Page.addScriptToEvaluateOnNewDocument',
       ],
       events: [
         'CSS.styleSheetAdded',
         'Debugger.scriptParsed',
         'Debugger.scriptFailedToParse',
+        'Network.loadingFailed',
         'Network.requestWillBeSent',
+        'Network.responseReceived',
         'Network.responseReceivedExtraInfo',
         'Profiler.consoleProfileFinished',
         'Profiler.consoleProfileStarted',
         'Profiler.preciseCoverageDeltaUpdate',
         'Page.frameNavigated',
+        'Page.navigatedWithinDocument',
         'Runtime.executionContextsCleared',
       ],
     },
@@ -570,6 +581,7 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     },
     'sealed_test.rs': {
       sent: [
+        'Target.attachToTarget',
         'Performance.enable',
         'Audits.enable',
         'CSS.enable',
@@ -592,6 +604,10 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Runtime.enable',
         'Log.enable',
         'Network.enable',
+        'Network.setCacheDisabled',
+        'Network.overrideNetworkState',
+        'Network.emulateNetworkConditionsByRule',
+        'Network.emulateNetworkConditions',
         'Page.captureScreenshot',
         'DOM.describeNode',
       ],
@@ -619,7 +635,12 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     },
     'frame_carrier_test.rs': {
       sent: ['Page.getFrameTree', 'Page.getResourceTree'],
-      events: ['Page.frameAttached', 'Page.frameNavigated', 'Runtime.executionContextCreated'],
+      events: [
+        'Page.documentOpened',
+        'Page.frameAttached',
+        'Page.frameNavigated',
+        'Runtime.executionContextCreated',
+      ],
     },
   };
   const exactPeers = [

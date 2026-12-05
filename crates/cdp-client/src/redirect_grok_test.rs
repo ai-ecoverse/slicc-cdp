@@ -40,7 +40,7 @@ fn redirector_override_aliases_are_refused_in_both_interception_apis() {
             assert!(cdp.call(method, params, Some("S")).unwrap_err().starts_with("slicc: refused:"), "{method} {url}");
         }
         assert_eq!(cdp.call("Network.getResponseBody", json!({"requestId":"PLAIN"}), Some("S")).unwrap()["body"], "GROK_ORDINARY_CONTROL_27");
-        assert_eq!(cdp.call("Page.getResourceContent", json!({"url":"https://ordinary.invalid/plain"}), Some("S")).unwrap()["content"], "GROK_ORDINARY_CONTROL_27");
+        assert_eq!(cdp.call("Page.getResourceContent", json!({"url":"https://ordinary.invalid/plain"}), Some("S")).unwrap_err(), super::RESOURCE_URL_READ);
         let mut params = json!({"url":"https://ordinary.invalid/plain?readable=1"});
         params[if method == "Fetch.continueRequest" { "requestId" } else { "interceptionId" }] = json!("HOLD");
         cdp.call(method, params, Some("S")).unwrap();

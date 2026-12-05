@@ -595,7 +595,7 @@ fn frame_carrier_chrome_error_protected_unreachable_root_forwards_without_latch(
         "params": { "frame": error_frame },
     }));
     let listed = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
-    assert_eq!(listed["frameTree"]["frame"], json!({"id":"MAIN","loaderId":"ERR","url":VAULT_ORIGIN,"securityOrigin":"","unreachableUrl":VAULT_ORIGIN}));
+    assert_eq!(listed["frameTree"]["frame"], json!({"id":"MAIN","loaderId":"ERR","url":POPUP_ERROR,"securityOrigin":"://","unreachableUrl":VAULT_ORIGIN}));
     assert!(
         listed.pointer("/frameTree/frame/unreachableUrl").is_some(),
         "main and fixed forward unreachableUrl (redacted); must not drop the key"
@@ -607,6 +607,23 @@ fn frame_carrier_chrome_error_protected_unreachable_root_forwards_without_latch(
     assert!(!resources.to_string().contains(CARRIER_MARK));
     assert_eq!(resources["frameTree"]["resources"], json!([]));
     assert!(!cdp.session_blocked("S"));
+    cdp.guard_sessions.insert("G2".into());
+    cdp.guards.insert("T".into(), "G2".into());
+    cdp.session_targets.insert("G2".into(), "T".into());
+    assert_refused(cdp.call("Page.getFrameTree", json!({}), Some("S")));
+    cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"G2","params":{"frame":error_frame}}));
+    cdp.absorb(json!({"method":"Page.documentOpened","sessionId":"G2","params":{"frame":error_frame}}));
+    assert!(cdp.tree_proof("Page.getFrameTree", &json!({}), "S").is_ok());
+    let mut record = cdp.failed_roots["G2"].clone();
+    record.target_id = "different-target".into();
+    let saved = cdp.failed_roots.insert("G2".into(), record).unwrap();
+    assert!(cdp.tree_proof("Page.getFrameTree", &json!({}), "S").is_err(), "a receipt for another target cannot verify the live root");
+    cdp.failed_roots.insert("G2".into(), saved);
+    state.borrow_mut().tree["frame"]["securityOrigin"] = json!(ORDINARY_ORIGIN);
+    assert!(cdp.tree_proof("Page.getFrameTree", &json!({}), "S").is_err(), "an error-root proof requires the live opaque origin");
+    state.borrow_mut().tree["frame"]["securityOrigin"] = json!("://");
+    state.borrow_mut().tree["frame"]["unreachableUrl"] = json!(format!("{VAULT_ORIGIN}/different"));
+    assert_refused(cdp.call("Page.getFrameTree", json!({}), Some("S")));
 }
 
 fn assert_history_non_url_cleared(entry: &Value) {

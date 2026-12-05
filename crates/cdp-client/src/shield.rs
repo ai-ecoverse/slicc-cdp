@@ -1,6 +1,6 @@
 use crate::net::base64_decode;
 use crate::protected::Protected;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
 const ORIGIN_KEYS: &[&str] = &[
@@ -592,6 +592,32 @@ pub fn reply_storage_key_refused(guard: &Protected, method: &str, result: &Value
         "CacheStorage.requestCacheNames" => !result.get("caches").and_then(Value::as_array).is_some_and(|caches| caches.iter().all(|cache| ordinary_cache(guard, cache))),
         _ => false,
     }
+}
+
+pub(super) fn project_cache_names(guard: &Protected, params: &Value, result: &Value) -> Option<Value> {
+    let scope = params.get("storageBucket").unwrap_or(params);
+    let engine = guard.engine()?;
+    let caches: Vec<_> = result.get("caches")?.as_array()?.iter().filter_map(|cache| {
+        let key = cache["storageKey"].as_str()?;
+        let origin = cache["securityOrigin"].as_str()?;
+        let id = cache["cacheId"].as_str().filter(|s| !s.is_empty())?;
+        let name = cache["cacheName"].as_str()?;
+        let exact = match scope.get("storageKey") {
+            Some(expected) => expected == key,
+            None => scope["securityOrigin"] == origin && key.strip_suffix('/') == Some(origin),
+        };
+        if !exact || guard.storage_key(key) || guard.url(origin) || engine.url_class(origin).origin.as_deref() != Some(origin)
+            || key.split('^').next()?.strip_suffix('/') != Some(origin) || id.split_once('|').is_some_and(|(key, _)| guard.storage_key(key))
+            || cache["storageBucket"].get("name") != scope.get("name") { return None }
+        let mut row = json!({"cacheId":id,"securityOrigin":origin,"storageKey":key,"cacheName":name});
+        if let Some(bucket) = cache.get("storageBucket") {
+            if bucket["storageKey"] != key || bucket.get("name").is_some_and(|v| !v.is_string()) { return None }
+            row["storageBucket"] = json!({"storageKey":key});
+            if let Some(name) = bucket.get("name") { row["storageBucket"]["name"] = name.clone(); }
+        }
+        Some(row)
+    }).collect();
+    Some(json!({"caches":caches}))
 }
 
 fn ordinary_storage_key(guard: &Protected, key: &Value) -> bool {

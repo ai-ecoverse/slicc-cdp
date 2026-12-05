@@ -12,5 +12,5 @@ fn ordinary_resource_reads_in_a_fresh_target_do_not_inherit_another_targets_body
     assert!(cdp.resource_protected("A", "https://normal.invalid/ordinary"));
     assert!(!cdp.resource_protected("B", "https://normal.invalid/ordinary?control=readable"));
     assert!(cdp.call("Page.getResourceContent", json!({"url":"https://normal.invalid/ordinary"}), Some("A")).unwrap_err().starts_with("slicc: refused:"));
-    assert_eq!(cdp.call("Page.getResourceContent", json!({"url":"https://normal.invalid/ordinary?control=readable"}), Some("B")).unwrap()["content"], "ORDINARY_FRESH_RESOURCE_CONTROL");
+    assert_eq!(cdp.call("Page.getResourceContent", json!({"url":"https://normal.invalid/ordinary?control=readable"}), Some("B")).unwrap_err(), super::RESOURCE_URL_READ);
 }

@@ -199,7 +199,7 @@ test('a fresh sealed subscription delivers the recovery request and ordinary eve
     await client.send(domain + '.enable', {}, sessionId);
   const start = client.events.length;
   for (const [method, params] of events) emit({ method, params, sessionId });
-  await client.send('Page.getFrameTree', {}, sessionId);
+  await assert.rejects(client.send('Page.getFrameTree', {}, sessionId), /slicc: refused/);
   assert.ok(
     !client.events
       .slice(start)
@@ -211,7 +211,7 @@ test('a fresh sealed subscription delivers the recovery request and ordinary eve
   await client.send('Page.getFrameTree', {}, sessionId);
   const delivered = client.events.slice(mark).filter((e) => e.sessionId === sessionId);
   for (const method of [
-    ...events.map(([m]) => m),
+    ...events.map(([m]) => m).filter((m) => m !== 'CSS.styleSheetAdded'),
     'Page.frameNavigated',
     'Network.requestWillBeSent',
   ])
@@ -225,11 +225,44 @@ test('a fresh sealed subscription delivers the recovery request and ordinary eve
     )
   );
   assert.ok(!JSON.stringify(delivered).includes('not-for-delivery'));
-  const sheet = delivered.find((e) => e.method === 'CSS.styleSheetAdded');
-  assert.equal(sheet.params.header.origin, 'regular');
+  assert.ok(!delivered.some((e) => e.method === 'CSS.styleSheetAdded'));
+  const constructed = {
+    styleSheetId: 'constructed',
+    frameId: 'FRAME',
+    origin: 'regular',
+    sourceURL: '',
+    isInline: false,
+  };
+  const constructedStart = client.events.length;
+  emit({ method: 'CSS.styleSheetAdded', sessionId, params: { header: constructed } });
+  await client.send('Page.getFrameTree', {}, sessionId);
+  assert.ok(
+    client.events
+      .slice(constructedStart)
+      .some(
+        (e) =>
+          e.sessionId === sessionId &&
+          e.method === 'CSS.styleSheetAdded' &&
+          e.params.header.styleSheetId === 'constructed'
+      )
+  );
+  const inline = {
+    styleSheetId: 'inline-control',
+    frameId: 'FRAME',
+    origin: 'regular',
+    isInline: true,
+    sourceURL: '',
+  };
+  const inlineStart = client.events.length;
+  emit({ method: 'CSS.styleSheetAdded', sessionId, params: { header: inline } });
+  await client.send('Page.getFrameTree', {}, sessionId);
+  const sheet = client.events
+    .slice(inlineStart)
+    .find((e) => e.sessionId === sessionId && e.method === 'CSS.styleSheetAdded');
+  assert.deepEqual(sheet?.params.header, inline);
   for (const fields of [
     { origin: 'not-a-css-origin' },
-    { sourceURL: VAULT },
+    { isInline: false, sourceURL: VAULT },
     { sourceMapURL: VAULT },
     { nested: { origin: VAULT } },
   ]) {
