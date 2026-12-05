@@ -3,7 +3,6 @@ import { createServer } from 'node:net';
 import { mock } from 'node:test';
 import { setTimeout as wallTimer } from 'node:timers';
 import { pathToFileURL } from 'node:url';
-import { syntheticReport } from './guard-test-evidence.mjs';
 
 const simulated = process.env.TEARDOWN_MODE !== 'roundtrip';
 if (simulated) mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
@@ -43,7 +42,10 @@ const state = {
     return { events: [], send: async () => ({}), close: async () => {} };
   },
   async run(set, options) {
-    if (process.env.TEARDOWN_MODE === 'roundtrip') return { results: syntheticReport(set).results };
+    if (process.env.TEARDOWN_MODE === 'roundtrip') {
+      const { syntheticReport } = await import('./guard-test-evidence.mjs');
+      return { results: syntheticReport(set).results };
+    }
     const pair = await options.clientFactory({
       slot: 0,
       variant: 'prompt',

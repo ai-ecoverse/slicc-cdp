@@ -1,20 +1,34 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
-import test from 'node:test';
+import nodeTest from 'node:test';
+import {
+  requireAttribution,
+  withDocumentAttribution,
+  withDocumentPolicy,
+} from './document-attribution.mjs';
 import { errorPageRow, errorPageWitness } from './error-page-witness.mjs';
+
+const test = (name, fn) =>
+  nodeTest(name, (t) => withDocumentPolicy(['http://client.guard.test:33015'], () => fn(t)));
 
 const engine = import.meta.resolve('@ai-ecoverse/slicc-browsers/package.json');
 const probe = new URL('protected-error-page.mjs', engine).href;
-const hook = registerHooks({
-  load(url, context, next) {
-    const loaded = next(url, context);
-    return url === probe
-      ? { ...loaded, source: `${loaded.source}\nexport { preEnabledEvents, reloadChecks };` }
-      : loaded;
-  },
+const { preEnabledEvents, reloadChecks } = await withDocumentAttribution(async () => {
+  const hook = registerHooks({
+    load(url, context, next) {
+      const loaded = next(url, context);
+      return url === probe
+        ? { ...loaded, source: `${loaded.source}\nexport { preEnabledEvents, reloadChecks };` }
+        : loaded;
+    },
+  });
+  try {
+    return await import(probe);
+  } finally {
+    hook.deregister();
+  }
 });
-const { preEnabledEvents, reloadChecks } = await import(probe);
-hook.deregister();
+requireAttribution();
 
 const session = 'A'.repeat(32);
 const frame = {
@@ -32,10 +46,10 @@ const row = {
   evidence: { guarded: { errorPage: { errorCommit: { frame } } } },
 };
 
-async function measure(client, f, start = 0) {
+async function measure(client, f, start = 0, observerEvents = []) {
   const marker = `slicc-sealed-event-witness-${f.loaderId.toLowerCase()}`;
   const reader = {
-    events: [],
+    events: observerEvents,
     send(method) {
       if (method === 'Page.createIsolatedWorld')
         this.events.push(
@@ -142,6 +156,71 @@ test('an ordinary teardown delivered after the independent observer sample count
   );
 });
 
+test('the witness keeps the raw window and marks only the delayed ordinary realm creation as not counted', async () => {
+  const { client, witness } = fixture();
+  const previous = {
+    ...frame,
+    url: 'https://ordinary.invalid/trigger',
+    securityOrigin: 'https://ordinary.invalid',
+    unreachableUrl: '',
+    loaderId: 'old',
+  };
+  const created = event('Runtime.executionContextCreated', {
+    context: {
+      id: 42,
+      uniqueId: 'prior',
+      auxData: { frameId: frame.id },
+      origin: previous.securityOrigin,
+    },
+  });
+  const navigation = (sessionId) =>
+    event('Page.frameNavigated', { frame: previous, type: 'Navigation' }, sessionId);
+  client.events.push(navigation(session));
+  const measured = await measure(client, frame, 0, [
+    navigation('observer'),
+    { ...created, sessionId: 'observer' },
+    commit(frame, 'observer'),
+  ]);
+  client.events.push(created, commit(frame));
+  const marked = () =>
+    witness
+      .failure(row)
+      .windows[0].events.map(({ index, method, counted }) => [index, method, counted]);
+  assert.equal(measured.withheld(), true);
+  assert.deepEqual(marked(), [[1, 'Runtime.executionContextCreated', false]]);
+  client.events.push(
+    event('Runtime.executionContextDestroyed', {
+      executionContextId: 42,
+      executionContextUniqueId: 'prior',
+    })
+  );
+  assert.equal(measured.withheld(), false);
+  assert.deepEqual(marked(), [
+    [1, 'Runtime.executionContextCreated', false],
+    [3, 'Runtime.executionContextDestroyed', true],
+  ]);
+  assert.doesNotMatch(JSON.stringify(witness.failure(row)), /ordinary\.invalid|"prior"|A{32}/);
+});
+
+test('the network-failure indices cover the raw evaluated interval, not only the selected events', async () => {
+  const { client, witness } = fixture();
+  client.events.push(
+    event('Debugger.scriptParsed', { frameId: frame.id, loaderId: frame.loaderId }),
+    event('Network.loadingFailed', { requestId: 'req', errorText: frame.unreachableUrl }),
+    commit(frame)
+  );
+  const measured = await measure(client, frame);
+  assert.equal(measured.withheld(), false);
+  const [window] = witness.failure(row).windows;
+  assert.deepEqual([window.start, window.end], [0, 3]);
+  assert.deepEqual(
+    window.events.map(({ index }) => index),
+    [0]
+  );
+  assert.deepEqual(window.networkFailureUrlIndices, [1]);
+  assert.doesNotMatch(JSON.stringify(window), /fixture-value|fixture\.invalid/);
+});
+
 test('the locked seed uses its own interval before the document check', async () => {
   const { lockedSeedMeasurement } = await import(new URL('history-lock.mjs', engine));
   const { client, witness } = fixture();
@@ -193,9 +272,10 @@ test('the record uses the evaluated slices, not all later events on a reused ses
     session,
     frame: () => {
       if (!reads++) return frame;
-      client.events.push(
-        event('Log.entryAdded', { entry: { source: 'network', url: frame.unreachableUrl } })
-      );
+      if (reads === 2)
+        client.events.push(
+          event('Log.entryAdded', { entry: { source: 'network', url: frame.unreachableUrl } })
+        );
       return { ...frame, url: 'chrome-error://chromewebdata/', loaderId: 'reload' };
     },
     failedURL: frame.unreachableUrl,
