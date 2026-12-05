@@ -1,4 +1,4 @@
-use crate::cdp::{Cdp, Transport, BATCH_LIMIT};
+use crate::cdp::{Cdp, Transport, BATCH_LIMIT, PAGE_CHANGED};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -16,6 +16,16 @@ enum Twist {
     Error,
     ContextLost,
     ContextNav,
+    NodeNav,
+    RevertedError,
+    StartedError,
+    StartedAfterError,
+    LoaderAfterError,
+    DetachedWithLoaderAfterError,
+    DetachedDuringFrameRead,
+    FragmentAfterError,
+    AlreadyNavigating,
+    ProtectedError,
     Disconnect,
     Silent,
     BetweenChunks,
@@ -31,6 +41,9 @@ struct Page {
     url: String,
     sessions: Vec<String>,
     pending: Option<Value>,
+    later: Vec<Value>,
+    detach_on_frame_read: Option<String>,
+    loader: String,
     fired: bool,
     delay: Option<Duration>,
 }
@@ -40,7 +53,23 @@ impl Page {
         json!({"targetId":"T","type":"page","url":self.url,"title":"","attached":true,"browserContextId":"CTX"})
     }
 
+    fn started(&mut self, later: bool) {
+        for session in self.sessions.clone() {
+            let event = json!({"method":"Page.frameStartedNavigating","sessionId":session,"params":{"frameId":"T","url":"https://other.test/","navigationType":"differentDocument"}});
+            if later { self.later.push(event) } else { self.incoming.push_back(event) }
+        }
+    }
+
+    fn fragment_navigation(&mut self) {
+        self.fired = true;
+        for session in &self.sessions {
+            self.incoming.push_back(json!({"method":"Page.navigatedWithinDocument","sessionId":session,"params":{"frameId":"T","url":"https://example.test/#moved","navigationType":"fragment"}}));
+        }
+    }
+
     fn navigated(&mut self, loader: &str, url: &str) {
+        self.loader = loader.into();
+        self.url = url.into();
         let origin = url.trim_end_matches('/').to_string();
         for session in self.sessions.clone() {
             self.incoming.push_back(json!({"method":"Page.frameNavigated","sessionId":session,"params":{"type":"Navigation","frame":{"id":"T","loaderId":loader,"url":url,"securityOrigin":origin}}}));
@@ -57,6 +86,7 @@ impl Transport for Page {
         let method = message["method"].as_str().unwrap();
         if method != "DOM.describeNode" {
             if let Some(late) = self.pending.take() { self.incoming.push_back(late) }
+            self.incoming.extend(self.later.drain(..));
         }
         if method == "Runtime.enable" {
             self.incoming.push_back(json!({"method":"Runtime.executionContextCreated","sessionId":session,"params":{"context":{"id":1,"uniqueId":format!("world-{}", session.as_str().unwrap_or("")),"name":"","origin":"https://example.test","auxData":{"isDefault":true,"frameId":"T","type":"default"}}}}));
@@ -78,12 +108,49 @@ impl Transport for Page {
                         self.incoming.push_back(json!({"id":message["id"],"sessionId":session,"error":{"code":-32000,"message":"Could not find node with given id"}}));
                         return Ok(());
                     }
-                    Twist::ContextLost => {
+                    Twist::ContextLost | Twist::AlreadyNavigating | Twist::FragmentAfterError | Twist::DetachedDuringFrameRead => {
+                        if self.twist == Twist::DetachedDuringFrameRead { self.detach_on_frame_read = Some(session.as_str().unwrap().to_string()); }
                         self.incoming.push_back(json!({"id":message["id"],"sessionId":session,"error":{"code":-32000,"message":"Cannot find context with specified id"}}));
                         return Ok(());
                     }
                     Twist::ContextNav => {
                         self.navigated("L2", "https://other.test/");
+                        self.incoming.push_back(json!({"id":message["id"],"sessionId":session,"error":{"code":-32000,"message":"Cannot find context with specified id"}}));
+                        return Ok(());
+                    }
+                    Twist::NodeNav => {
+                        self.navigated("L2", "https://other.test/");
+                        self.incoming.push_back(json!({"id":message["id"],"sessionId":session,"error":{"code":-32000,"message":"Could not find node with given id"}}));
+                        return Ok(());
+                    }
+                    Twist::RevertedError => {
+                        self.navigated("L2", "https://other.test/");
+                        self.navigated("L", "https://example.test/");
+                        self.incoming.push_back(json!({"id":message["id"],"sessionId":session,"error":{"code":-32000,"message":"Cannot find context with specified id"}}));
+                        return Ok(());
+                    }
+                    Twist::StartedError => {
+                        self.started(false);
+                        self.incoming.push_back(json!({"id":message["id"],"sessionId":session,"error":{"code":-32000,"message":"Cannot find context with specified id"}}));
+                        return Ok(());
+                    }
+                    Twist::StartedAfterError => {
+                        self.incoming.push_back(json!({"id":message["id"],"sessionId":session,"error":{"code":-32000,"message":"Cannot find context with specified id"}}));
+                        self.started(true);
+                        return Ok(());
+                    }
+                    Twist::LoaderAfterError | Twist::DetachedWithLoaderAfterError => {
+                        if self.twist == Twist::DetachedWithLoaderAfterError {
+                            self.later.push(json!({"method":"Target.detachedFromTarget","params":{"sessionId":session,"targetId":"T"}}));
+                        }
+                        self.loader = "L2".into();
+                        self.incoming.push_back(json!({"id":message["id"],"sessionId":session,"error":{"code":-32000,"message":"Cannot find context with specified id"}}));
+                        return Ok(());
+                    }
+                    Twist::ProtectedError => {
+                        self.url = "https://seven.sliccy.ai/".into();
+                        let info = self.info();
+                        self.incoming.push_back(json!({"method":"Target.targetInfoChanged","params":{"targetInfo":info}}));
                         self.incoming.push_back(json!({"id":message["id"],"sessionId":session,"error":{"code":-32000,"message":"Cannot find context with specified id"}}));
                         return Ok(());
                     }
@@ -100,7 +167,9 @@ impl Transport for Page {
             }
         }
         let after_first_chunk = self.twist == Twist::BetweenChunks && !self.fired && method == "Page.getFrameTree" && self.described == BATCH_LIMIT;
-        let origin = self.url.trim_end_matches('/').to_string();
+        if self.twist == Twist::FragmentAfterError && self.described >= 5 && method == "Target.getTargets" && !self.fired {
+            self.fragment_navigation();
+        }
         let result = match method {
             "Target.attachToTarget" => {
                 let id = format!("S{}", self.sessions.len() + 1);
@@ -109,7 +178,18 @@ impl Transport for Page {
             }
             "Target.getTargetInfo" => json!({"targetInfo":self.info()}),
             "Target.getTargets" => json!({"targetInfos":[self.info()]}),
-            "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"T","loaderId":"L","url":self.url,"securityOrigin":origin}}}),
+            "Page.getFrameTree" => {
+                if let Some(requester) = self.detach_on_frame_read.take() {
+                    assert_ne!(session, requester);
+                    self.incoming.push_back(json!({"method":"Target.detachedFromTarget","params":{"sessionId":requester,"targetId":"T"}}));
+                    self.sessions.retain(|id| id != &requester);
+                    self.navigated("L2", "https://other.test/");
+                }
+                let origin = self.url.trim_end_matches('/').to_string();
+                let mut frame = json!({"id":"T","loaderId":self.loader,"url":self.url,"securityOrigin":origin});
+                if self.twist == Twist::FragmentAfterError && self.fired { frame["urlFragment"] = json!("#moved"); }
+                json!({"frameTree":{"frame":frame}})
+            }
             "Page.getNavigationHistory" => json!({"currentIndex":0,"entries":[{"id":1,"url":self.url,"userTypedURL":self.url,"title":""}]}),
             "Runtime.evaluate" => json!({"result":{"type":"object","objectId":"elements"}}),
             "Runtime.getProperties" => json!({"result":(0..self.objects).map(|i| json!({"name":i.to_string(),"value":{"type":"object","subtype":"node","objectId":format!("node-{i}")}})).collect::<Vec<_>>()}),
@@ -117,12 +197,8 @@ impl Transport for Page {
             _ => json!({}),
         };
         self.incoming.push_back(json!({"id":message["id"],"result":result,"sessionId":session}));
-        if after_first_chunk {
-            self.fired = true;
-            for session in self.sessions.clone() {
-                self.incoming.push_back(json!({"method":"Page.navigatedWithinDocument","sessionId":session,"params":{"frameId":"T","url":"https://example.test/#moved","navigationType":"fragment"}}));
-            }
-        }
+        if self.twist == Twist::AlreadyNavigating && method == "Runtime.getProperties" { self.started(false); }
+        if after_first_chunk { self.fragment_navigation(); }
         Ok(())
     }
 
@@ -142,7 +218,7 @@ fn page(objects: usize, twist: Twist) -> (Cdp, Rc<RefCell<Vec<Value>>>, Vec<Valu
 
 fn slow_page(objects: usize, twist: Twist, delay: Option<Duration>) -> (Cdp, Rc<RefCell<Vec<Value>>>, Vec<Value>, String) {
     let sent = Rc::new(RefCell::new(Vec::new()));
-    let mut cdp = Cdp::from_transport(Box::new(Page { sent: sent.clone(), incoming: VecDeque::new(), objects, twist, described: 0, closed: false, url: "https://example.test/".into(), sessions: Vec::new(), pending: None, fired: false, delay }));
+    let mut cdp = Cdp::from_transport(Box::new(Page { sent: sent.clone(), incoming: VecDeque::new(), objects, twist, described: 0, closed: false, url: "https://example.test/".into(), sessions: Vec::new(), pending: None, later: Vec::new(), detach_on_frame_read: None, loader: "L".into(), fired: false, delay }));
     let session = crate::cdp::attach(&mut cdp, "T").unwrap();
     cdp.call("Runtime.enable", json!({}), Some(&session)).unwrap();
     let handle = cdp.call("Runtime.evaluate", json!({"expression":"elements"}), Some(&session)).unwrap();
@@ -218,10 +294,71 @@ fn an_error_reply_mid_batch_fails_the_whole_batch_without_a_prefix() {
     assert_eq!(message, "DOM.describeNode: Could not find node with given id\n");
 }
 
+fn changed(twist: Twist) {
+    let (mut cdp, _, batch, session) = page(20, twist);
+    assert_eq!(cdp.call_batch("DOM.describeNode", batch, Some(&session)).unwrap_err(), PAGE_CHANGED);
+}
+
 #[test]
-fn an_unverified_ordinary_navigation_during_a_batch_suppresses_the_context_error() {
-    let (mut cdp, _, batch, session) = page(20, Twist::ContextNav);
+fn a_navigation_before_a_context_error_reply_refuses_the_batch_as_a_page_change() {
+    changed(Twist::ContextNav);
+}
+
+#[test]
+fn a_navigation_before_a_node_error_reply_refuses_the_batch_as_a_page_change() {
+    changed(Twist::NodeNav);
+}
+
+#[test]
+fn a_navigation_that_reverts_before_the_error_reply_refuses_the_batch_as_a_page_change() {
+    changed(Twist::RevertedError);
+}
+
+#[test]
+fn a_navigation_that_starts_before_the_error_reply_refuses_the_batch_as_a_page_change() {
+    changed(Twist::StartedError);
+}
+
+#[test]
+fn a_navigation_that_starts_after_the_error_reply_during_the_page_check_refuses_the_batch_as_a_page_change() {
+    changed(Twist::StartedAfterError);
+}
+
+#[test]
+fn a_new_root_loader_in_the_page_check_after_an_error_reply_refuses_the_batch_as_a_page_change() {
+    changed(Twist::LoaderAfterError);
+}
+
+#[test]
+fn a_requesting_session_detached_during_the_post_check_keeps_the_guard_refusal_despite_a_new_loader() {
+    let (mut cdp, _, batch, session) = page(20, Twist::DetachedWithLoaderAfterError);
+    let refusal = format!("{}\n", cdp.guard().refusal());
+    assert_eq!(cdp.call_batch("DOM.describeNode", batch, Some(&session)).unwrap_err(), refusal);
+}
+
+#[test]
+fn a_detach_during_the_closing_frame_read_keeps_the_guard_refusal_over_a_page_change() {
+    let (mut cdp, _, batch, session) = page(20, Twist::DetachedDuringFrameRead);
+    let refusal = format!("{}\n", cdp.guard().refusal());
+    assert_eq!(cdp.call_batch("DOM.describeNode", batch, Some(&session)).unwrap_err(), refusal);
+}
+
+#[test]
+fn a_root_fragment_navigation_during_the_post_check_refuses_the_batch_as_a_page_change() {
+    changed(Twist::FragmentAfterError);
+}
+
+#[test]
+fn a_root_navigation_pending_before_the_first_check_keeps_the_redacted_error() {
+    let (mut cdp, _, batch, session) = page(20, Twist::AlreadyNavigating);
     assert_eq!(cdp.call_batch("DOM.describeNode", batch, Some(&session)).unwrap_err(), "DOM.describeNode: CDP error\n");
+}
+
+#[test]
+fn a_target_that_turns_protected_before_an_error_reply_keeps_the_guard_refusal() {
+    let (mut cdp, _, batch, session) = page(20, Twist::ProtectedError);
+    let refusal = format!("{}\n", cdp.guard().refusal());
+    assert_eq!(cdp.call_batch("DOM.describeNode", batch, Some(&session)).unwrap_err(), refusal);
 }
 
 #[test]
