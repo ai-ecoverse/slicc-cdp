@@ -144,12 +144,25 @@ fn storage_key_paths(guard: &crate::protected::Protected, origin: &str, key: &st
     let cache_names = storage_backend(guard).after("CacheStorage.requestCacheNames", &json!({"securityOrigin":widget}), Some("S"), json!({"caches":[cache]}));
     if refused {
         assert!(zone_refused(frame_key), "{key}");
-        assert!(zone_refused(cache_names), "{key}");
     } else {
         assert_eq!(frame_key.unwrap(), json!({"storageKey":key}), "{key}");
-        assert!(cache_names.unwrap().to_string().contains("PARTITION_VALUE"), "{key}");
     }
+    assert_eq!(cache_names.unwrap().to_string().contains("PARTITION_VALUE"), !refused && key == format!("{widget}/"), "{key}");
     assert_eq!(guard.storage_key(key), refused, "{key}");
+}
+
+#[test]
+fn cache_name_replies_project_only_the_requested_scope() {
+    let vectors: Value = serde_json::from_str(slicc_browsers::ENGINE_VECTORS).unwrap();
+    let guard = crate::protected::Protected::new(&[]);
+    let mut count = 0;
+    for row in vectors["rows"].as_array().unwrap().iter().filter(|row| row["id"].as_str().is_some_and(|id| id.starts_with("cacheNames."))) {
+        let result = storage_backend(&guard).after("CacheStorage.requestCacheNames", &row["params"], Some("S"), row["result"].clone());
+        if let Some(expected) = row["expect"].get("result") { assert_eq!(&result.unwrap(), expected, "{}", row["id"]); }
+        else { assert!(zone_refused(result), "{}", row["id"]); }
+        count += 1;
+    }
+    assert_eq!(count, 10);
 }
 
 #[test]

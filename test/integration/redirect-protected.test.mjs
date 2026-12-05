@@ -314,12 +314,7 @@ for (const transport of ['native', 'wasi']) {
                 { frameId: tree.frameTree.frame.id, url: kind === 'control' ? ordinaryUrl : url },
                 sessionId
               );
-              if (kind === 'control')
-                check(
-                  content?.content?.includes(ordinaryMarker),
-                  'ordinary body marker must remain readable through Page.getResourceContent'
-                );
-              else check(content === null, 'tainted resource content must be refused');
+              check(content === null, 'guarded resource reads by URL must be refused');
             }
             await call('DOMSnapshot.captureSnapshot', { computedStyles: [] }, sessionId);
             check(

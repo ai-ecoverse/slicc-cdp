@@ -344,6 +344,7 @@ impl Cdp {
 
     pub(super) fn sealed_method_allowed(&self, method: &str, params: &Value) -> bool {
         self.guard.sealed_allowed(method)
+            && !matches!(method, "Network.emulateNetworkConditions" | "Network.emulateNetworkConditionsByRule" | "Network.overrideNetworkState" | "Network.setCacheDisabled")
             && (!self.guard.projected_tree_read(method) || params.as_object().is_some_and(|p| p.is_empty()))
             && !(method == "Page.navigate" && params["url"].as_str().and_then(|text| url::Url::parse(text).ok()).is_some_and(|url|
                 url.scheme() == "javascript" || url.scheme() == "about" && (url.path().eq_ignore_ascii_case("srcdoc")

@@ -43,7 +43,7 @@ fn subscription_context(cdp: &mut Cdp, session: &str, unique: &str, name: &str, 
 }
 
 fn subscription_script(session: &str, id: &str, url: &str) -> Value {
-    json!({"method":"Debugger.scriptParsed","sessionId":session,"params":{"executionContextId":8,"scriptId":id,"url":url}})
+    json!({"method":"Debugger.scriptParsed","sessionId":session,"params":{"executionContextId":8,"scriptId":id,"url":url,"embedderName":url}})
 }
 
 fn subscription_pause(session: &str, id: &str) -> Value {
@@ -74,6 +74,7 @@ fn subscription_seed_with_resume_timeout(drop_next_resume_reply: bool) -> (Cdp, 
     cdp.ws = Box::new(SubscriptionWire { peer, drop_next_resume_reply, sent: sent.clone(), inbox: VecDeque::new() });
     cdp.call("Runtime.enable", json!({}), Some(&session)).unwrap();
     subscription_context(&mut cdp, &session, "ordinary", "", "https://example.test");
+    coverage_load(&mut cdp, "Script", "L0", COVERAGE_URL);
     (cdp, state, session, sent)
 }
 
@@ -90,7 +91,7 @@ fn assert_binding_never_sent(cdp: &mut Cdp, s: &str, sent: &RefCell<Vec<Value>>,
 fn binding_registration_is_refused_before_the_wire_even_for_a_verified_context() {
     let (mut cdp, _, s, sent) = subscription_seed();
     for name in ["probe", "atob"] {
-        for params in [json!({"name":name}), json!({"name":name,"executionContextId":8})] {
+        for params in [json!({"name":name}), json!({"name":name,"executionContextName":""}), json!({"name":name,"executionContextId":8})] {
             assert_binding_never_sent(&mut cdp, &s, &sent, params);
         }
     }
@@ -148,6 +149,7 @@ fn script_metadata_controls_both_parse_and_later_pause_delivery() {
     ] {
         let (mut cdp, _, s, sent) = subscription_seed();
         cdp.call("Debugger.enable", json!({}), Some(&s)).unwrap();
+        coverage_load(&mut cdp, "Script", "L0", ordinary);
         let mut parsed = subscription_script(&s, "current", display);
         parsed["params"]["hasSourceURL"] = json!(alias);
         parsed["params"]["embedderName"] = json!(embedder);
@@ -174,6 +176,7 @@ fn script_metadata_controls_both_parse_and_later_pause_delivery() {
 fn public_pause_is_released_if_a_lock_arrives_before_client_resume() {
     let (mut cdp, _, s, sent) = subscription_seed();
     cdp.call("Debugger.enable", json!({}), Some(&s)).unwrap();
+    coverage_load(&mut cdp, "Script", "L0", "https://example.test/a.js");
     let mut mapped = subscription_script(&s, "mapped", "https://example.test/a.js");
     mapped["params"]["sourceMapURL"] = json!("./a.map");
     cdp.absorb(mapped.clone());
@@ -371,6 +374,7 @@ fn recovery_preserves_the_debugger_only_in_verified_worlds() {
     cdp.absorb(subscription_binding(&s, "bridge"));
     assert_eq!(cdp.events.len(), mark);
     assert_binding_never_sent(&mut cdp, &s, &sent, json!({"name":"bridge","executionContextId":8}));
+    coverage_load(&mut cdp, "Script", "L2", "https://example.test/b.js");
     cdp.absorb(subscription_script(&s, "recovered-id", "https://example.test/b.js"));
     assert!(cdp.events[mark..].contains(&subscription_script(&s, "recovered-id", "https://example.test/b.js")));
 }
@@ -419,6 +423,9 @@ fn persistent_subscriptions_never_publish_restricted_documents_and_rescue_the_pa
         }
         assert!(!sent.borrow().iter().any(|c| c["method"] == "Runtime.addBinding"), "{variant}");
         assert!(!sent.borrow().iter().any(|c| c["method"] == "Runtime.removeBinding"), "{variant}");
+        for params in [json!({"name":"placed"}), json!({"name":"placed","executionContextName":""}), json!({"name":"placed","executionContextId":8})] {
+            assert_binding_never_sent(&mut cdp, &recipient, &sent, params);
+        }
         let mark = cdp.events.len();
         let wire = sent.borrow().len();
         if variant != "protected-script" {
