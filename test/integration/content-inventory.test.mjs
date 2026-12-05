@@ -433,7 +433,15 @@ test('every Rust CLI and client method has an explicit content policy', async ()
       sent: ['Runtime.addBinding'],
       events: ['Runtime.executionContextCreated', 'Runtime.executionContextDestroyed'],
     },
-    'batch_test.rs': { sent: ['DOM.describeNode'], events: ['Page.frameNavigated'] },
+    'batch_test.rs': {
+      sent: ['DOM.describeNode', 'Page.getFrameTree'],
+      events: [
+        'Page.frameNavigated',
+        'Page.frameStartedNavigating',
+        'Page.navigatedWithinDocument',
+        'Target.detachedFromTarget',
+      ],
+    },
     'fetch.rs': {
       sent: ['Target.getTargetInfo', 'Target.attachToTarget', 'Page.getFrameTree', 'Fetch.enable'],
       events: ['Fetch.requestPaused'],

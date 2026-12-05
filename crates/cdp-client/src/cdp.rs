@@ -1641,6 +1641,7 @@ impl Cdp {
         if first.is_some_and(|first| !same_proof(first, &checks)) { return Err(self.refusal()) }
         if self.renderer_crashed(session_id, None) { return Err(RENDERER_CRASHED.to_string()) }
         let document = self.reply_document(session_id);
+        let navigation = self.pending_root_navigation(session_id);
         let deadline = Instant::now() + self.batch_wait;
         let mut ids = Vec::with_capacity(batch.len());
         let mut replies = Vec::with_capacity(batch.len());
@@ -1668,7 +1669,7 @@ impl Cdp {
         }
         if let Some(message) = failed {
             if message.starts_with(&format!("{method}: ")) {
-                self.verify_error_source(method, session_id, &document, &checks)?;
+                self.verify_batch_error(method, session_id, &document, navigation, &checks)?;
             }
             return Err(message);
         }
@@ -1681,6 +1682,34 @@ impl Cdp {
             results.push(result);
         }
         Ok((results, checks))
+    }
+
+    fn pending_root_navigation(&self, session: Option<&str>) -> Option<(String, String)> {
+        let target = self.session_target(session?)?;
+        let doc = self.documents.get(&target).filter(|doc| doc.navigating)?;
+        Some((doc.loader_id.clone(), doc.navigation_url.clone()))
+    }
+
+    fn verify_batch_error(&mut self, method: &str, session: Option<&str>, source: &ReplySource, navigation: Option<(String, String)>, checks: &[(String, DocumentState)]) -> Result<(), String> {
+        let verified = self.reply_source_verified(session, source)?;
+        let new_navigation = |cdp: &Self| cdp.pending_root_navigation(session).is_some_and(|now| Some(&now) != navigation.as_ref());
+        let mut changed = new_navigation(self);
+        for (target, expected) in checks {
+            let current = match self.checked_document(target, expected, false) {
+                Ok(current) => current,
+                Err(error) => {
+                    self.reply_source_verified(session, source)?;
+                    return Err(error);
+                }
+            };
+            changed |= &current != expected || current.frames != expected.frames || expected.page_scope.as_ref().is_some_and(|(page, epoch, _)| {
+                self.page_scope_epochs.get(page).copied().unwrap_or(0) != *epoch
+            });
+        }
+        let still_verified = self.reply_source_verified(session, source)?;
+        if changed || new_navigation(self) { return Err(self.page_changed()) }
+        if !verified || !still_verified { return Err(format!("{method}: CDP error\n")) }
+        Ok(())
     }
 
     fn page_scope_admit_prepare(
@@ -2414,21 +2443,22 @@ impl Cdp {
 
     fn verify_checks(&mut self, checks: &[(String, DocumentState)], same_document: bool, stable_page: bool) -> Result<(), String> {
         for (target, expected) in checks {
-            let current = if let Some(proof) = &expected.page_scope {
-                let session = self.guards.get(&proof.0).cloned().ok_or_else(|| self.unverified())?;
-                let (current, state) = self.verify_page_scope_state(Some(&session))?;
-                if stable_page && &current != proof { return Err(self.refusal()) }
-                if current.0 == *target && (expected.runtime_scope_epoch.is_none() || self.runtime_scope_reusable(target, &state)) {
-                    Some(if expected.runtime_scope_epoch.is_some() { self.scoped_page_state(&state, expected.scope.as_deref().unwrap_or("")).ok_or_else(|| self.unverified())? } else { state })
-                } else { None }
-            } else { None };
-            let current = match current {
-                Some(state) => state,
-                None => self.document_state_for(target, true, expected.scope.as_deref()).ok_or_else(|| self.unverified())?,
-            };
+            let current = self.checked_document(target, expected, stable_page)?;
             if same_document && &current != expected { return Err(self.refusal()) }
         }
         Ok(())
+    }
+
+    fn checked_document(&mut self, target: &str, expected: &DocumentState, stable_page: bool) -> Result<DocumentState, String> {
+        if let Some(proof) = &expected.page_scope {
+            let session = self.guards.get(&proof.0).cloned().ok_or_else(|| self.unverified())?;
+            let (current, state) = self.verify_page_scope_state(Some(&session))?;
+            if stable_page && &current != proof { return Err(self.refusal()) }
+            if current.0 == target && (expected.runtime_scope_epoch.is_none() || self.runtime_scope_reusable(target, &state)) {
+                return if expected.runtime_scope_epoch.is_some() { self.scoped_page_state(&state, expected.scope.as_deref().unwrap_or("")).ok_or_else(|| self.unverified()) } else { Ok(state) };
+            }
+        }
+        self.document_state_for(target, true, expected.scope.as_deref()).ok_or_else(|| self.unverified())
     }
 
     fn verify_screenshot_reply(&mut self, checks: &[(String, DocumentState)]) -> Result<(), String> {
@@ -4081,11 +4111,19 @@ impl Cdp {
         }
     }
 
-    fn incompatible_error(&self, method: &str, session: Option<&str>, source: &ReplySource) -> Option<String> {
+    fn reply_source_verified(&self, session: Option<&str>, source: &ReplySource) -> Result<bool, String> {
         let current = self.reply_document(session);
-        if source.compatible(&current) { return None }
         let restricted = matches!(source, ReplySource::Restricted) || matches!(current, ReplySource::Restricted);
-        Some(if restricted && !session.is_some_and(|s| self.guard_sessions.contains(s)) { self.refusal() } else { format!("{method}: CDP error\n") })
+        if restricted && !session.is_some_and(|s| self.guard_sessions.contains(s)) { return Err(self.refusal()) }
+        Ok(source.compatible(&current))
+    }
+
+    fn incompatible_error(&self, method: &str, session: Option<&str>, source: &ReplySource) -> Option<String> {
+        match self.reply_source_verified(session, source) {
+            Ok(true) => None,
+            Ok(false) => Some(format!("{method}: CDP error\n")),
+            Err(error) => Some(error),
+        }
     }
 
     fn backend_error(&self, method: &str, error: &Value, session: Option<&str>, source: &ReplySource) -> String {
