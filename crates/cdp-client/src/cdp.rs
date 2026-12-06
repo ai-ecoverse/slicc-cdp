@@ -16,6 +16,9 @@ mod eval_early;
 mod har_guard;
 #[path = "page_scope.rs"]
 mod page_scope;
+#[path = "batch_proof.rs"]
+mod batch_proof;
+use batch_proof::BatchProof;
 #[path = "coverage.rs"]
 mod coverage;
 #[path = "subscriptions.rs"]
@@ -123,6 +126,12 @@ struct DocumentStamp {
     root: Option<(String, String)>,
 }
 
+impl DocumentStamp {
+    fn same_route(&self, other: &Self) -> bool {
+        self.target == other.target && self.lifetime == other.lifetime && self.seal_epoch == other.seal_epoch
+    }
+}
+
 #[derive(Default)]
 struct FrameVersion {
     epoch: u64,
@@ -191,6 +200,7 @@ impl std::ops::Deref for QueuedPause {
 enum ReplySource {
     Unobserved(Option<(String, Option<u64>, u64)>),
     Document(DocumentStamp),
+    PendingOrdinaryNavigation(DocumentStamp),
     Unverified,
     Restricted,
 }
@@ -199,7 +209,7 @@ impl ReplySource {
     fn compatible(&self, current: &Self) -> bool {
         match (self, current) {
             (Self::Unobserved(old), Self::Unobserved(new)) => old == new,
-            (Self::Document(old), Self::Document(new)) => old.target == new.target && old.lifetime == new.lifetime && old.seal_epoch == new.seal_epoch,
+            (Self::Document(old), Self::Document(new)) => old.same_route(new),
             _ => false,
         }
     }
@@ -1636,11 +1646,17 @@ impl Cdp {
         Ok(results)
     }
 
-    fn call_chunk(&mut self, method: &str, batch: &[Value], session_id: Option<&str>, first: Option<&Vec<(String, DocumentState)>>) -> Result<(Vec<Value>, Vec<(String, DocumentState)>), String> {
+    fn call_chunk(&mut self, method: &str, batch: &[Value], session_id: Option<&str>, first: Option<&BatchProof>) -> Result<(Vec<Value>, BatchProof), String> {
+        let restricted = first.is_some() && matches!(self.reply_document(session_id), ReplySource::Restricted);
         let checks = self.page_scope_admit_prepare(method, batch, &batch[0], session_id, BATCH_WAIT, false, true)?;
-        if first.is_some_and(|first| !same_proof(first, &checks)) { return Err(self.refusal()) }
+        if let Some(first) = first.filter(|first| !same_proof(&first.checks, &checks)) {
+            return Err(match checks.as_slice() {
+                [(id, state)] if !restricted && self.batch_page_changed(session_id, first, id, state) => self.page_changed(),
+                _ => self.refusal(),
+            });
+        }
         if self.renderer_crashed(session_id, None) { return Err(RENDERER_CRASHED.to_string()) }
-        let document = self.reply_document(session_id);
+        let opening = self.batch_proof(session_id, checks);
         let navigation = self.pending_root_navigation(session_id);
         let deadline = Instant::now() + self.batch_wait;
         let mut ids = Vec::with_capacity(batch.len());
@@ -1669,19 +1685,26 @@ impl Cdp {
         }
         if let Some(message) = failed {
             if message.starts_with(&format!("{method}: ")) {
-                self.verify_batch_error(method, session_id, &document, navigation, &checks)?;
+                self.verify_batch_error(method, session_id, &opening.source, navigation, &opening.checks)?;
+            } else if message == format!("{method} timed out\n") && self.timed_out_batch_changed(session_id, &opening) {
+                return Err(self.page_changed());
             }
             return Err(message);
         }
-        self.verify_checks(&checks, false, true)?;
+        let restricted = matches!(self.reply_document(session_id), ReplySource::Restricted);
+        for (target, expected) in &opening.checks {
+            self.checked_document(target, expected, |cdp, state| {
+                Err(if !restricted && cdp.batch_page_changed(session_id, &opening, target, state) { cdp.page_changed() } else { cdp.refusal() })
+            })?;
+        }
         if session_id.is_some_and(|session| self.blocked.contains(session)) { return Err(self.refusal()) }
         let mut results = Vec::with_capacity(replies.len());
         for (params, reply) in batch.iter().zip(replies) {
             let result = self.after(method, params, session_id, reply)?;
-            self.bind_streams(method, session_id, &result, &checks);
+            self.bind_streams(method, session_id, &result, &opening.checks);
             results.push(result);
         }
-        Ok((results, checks))
+        Ok((results, opening))
     }
 
     fn pending_root_navigation(&self, session: Option<&str>) -> Option<(String, String)> {
@@ -1695,7 +1718,7 @@ impl Cdp {
         let new_navigation = |cdp: &Self| cdp.pending_root_navigation(session).is_some_and(|now| Some(&now) != navigation.as_ref());
         let mut changed = new_navigation(self);
         for (target, expected) in checks {
-            let current = match self.checked_document(target, expected, false) {
+            let current = match self.checked_document(target, expected, |_, _| Ok(())) {
                 Ok(current) => current,
                 Err(error) => {
                     self.reply_source_verified(session, source)?;
@@ -2443,17 +2466,17 @@ impl Cdp {
 
     fn verify_checks(&mut self, checks: &[(String, DocumentState)], same_document: bool, stable_page: bool) -> Result<(), String> {
         for (target, expected) in checks {
-            let current = self.checked_document(target, expected, stable_page)?;
+            let current = self.checked_document(target, expected, |cdp, _| if stable_page { Err(cdp.refusal()) } else { Ok(()) })?;
             if same_document && &current != expected { return Err(self.refusal()) }
         }
         Ok(())
     }
 
-    fn checked_document(&mut self, target: &str, expected: &DocumentState, stable_page: bool) -> Result<DocumentState, String> {
+    fn checked_document(&mut self, target: &str, expected: &DocumentState, scope_changed: impl FnOnce(&Self, &DocumentState) -> Result<(), String>) -> Result<DocumentState, String> {
         if let Some(proof) = &expected.page_scope {
             let session = self.guards.get(&proof.0).cloned().ok_or_else(|| self.unverified())?;
             let (current, state) = self.verify_page_scope_state(Some(&session))?;
-            if stable_page && &current != proof { return Err(self.refusal()) }
+            if &current != proof { scope_changed(self, &state)?; }
             if current.0 == target && (expected.runtime_scope_epoch.is_none() || self.runtime_scope_reusable(target, &state)) {
                 return if expected.runtime_scope_epoch.is_some() { self.scoped_page_state(&state, expected.scope.as_deref().unwrap_or("")).ok_or_else(|| self.unverified()) } else { Ok(state) };
             }
@@ -4107,6 +4130,7 @@ impl Cdp {
         match self.documents.get(&stamp.target) {
             None => ReplySource::Unobserved(Some((stamp.target, stamp.lifetime, stamp.seal_epoch))),
             Some(doc) if !doc.navigating && !doc.probed && !doc.previous => ReplySource::Document(stamp),
+            Some(doc) if doc.navigating && !doc.probed && !doc.previous && self.ordinary_http_document_url(&doc.navigation_url) => ReplySource::PendingOrdinaryNavigation(stamp),
             _ => ReplySource::Unverified,
         }
     }

@@ -436,10 +436,13 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     'batch_test.rs': {
       sent: ['DOM.describeNode', 'Page.getFrameTree'],
       events: [
+        'Page.frameAttached',
         'Page.frameNavigated',
         'Page.frameStartedNavigating',
         'Page.navigatedWithinDocument',
         'Target.detachedFromTarget',
+        'Target.targetCreated',
+        'Target.targetInfoChanged',
       ],
     },
     'fetch.rs': {
