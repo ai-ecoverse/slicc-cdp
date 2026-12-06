@@ -8,10 +8,15 @@ use std::time::{Duration, Instant};
 const UNSEEN: &str =
     "slicc: refused: that execution context or object is not exposed to browser automation\n";
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Twist {
     None,
     Protected,
+    ProtectedRoundTrip,
+    SilentProtectedRoundTrip,
+    ProtectedChild,
+    ProtectedErrorPage,
+    UnknownErrorPage,
     Reverted,
     Error,
     ContextLost,
@@ -28,6 +33,22 @@ enum Twist {
     ProtectedError,
     Disconnect,
     Silent,
+    SilentNav,
+    SilentPrivateCommit,
+    SilentFragment,
+    SilentUnknownFrame,
+    SilentExtension,
+    SilentStart,
+    SilentUnverified,
+    SilentProtectedStart,
+    SilentProtectedInfo,
+    SilentProtectedErrorPage,
+    SilentUnknownErrorPage,
+    DeadlineAfterNav,
+    Commit,
+    CommitThenDetach,
+    UnknownFrame,
+    EpochOnly,
     BetweenChunks,
 }
 
@@ -55,7 +76,8 @@ impl Page {
 
     fn started(&mut self, later: bool) {
         for session in self.sessions.clone() {
-            let event = json!({"method":"Page.frameStartedNavigating","sessionId":session,"params":{"frameId":"T","url":"https://other.test/","navigationType":"differentDocument"}});
+            let url = if self.twist == Twist::SilentProtectedStart { "https://seven.sliccy.ai/" } else { "https://other.test/" };
+            let event = json!({"method":"Page.frameStartedNavigating","sessionId":session,"params":{"frameId":"T","url":url,"navigationType":"differentDocument"}});
             if later { self.later.push(event) } else { self.incoming.push_back(event) }
         }
     }
@@ -70,10 +92,26 @@ impl Page {
     fn navigated(&mut self, loader: &str, url: &str) {
         self.loader = loader.into();
         self.url = url.into();
-        let origin = url.trim_end_matches('/').to_string();
-        for session in self.sessions.clone() {
-            self.incoming.push_back(json!({"method":"Page.frameNavigated","sessionId":session,"params":{"type":"Navigation","frame":{"id":"T","loaderId":loader,"url":url,"securityOrigin":origin}}}));
+        self.frame_event(self.root_frame());
+    }
+
+    fn root_frame(&self) -> Value {
+        let mut frame = json!({"id":"T","loaderId":self.loader,"url":self.url,"securityOrigin":self.url.trim_end_matches('/')});
+        if self.url == "chrome-error://chromewebdata/" {
+            frame["securityOrigin"] = json!("://");
+            if matches!(self.twist, Twist::ProtectedErrorPage | Twist::SilentProtectedErrorPage) { frame["unreachableUrl"] = json!("https://seven.sliccy.ai/"); }
         }
+        frame
+    }
+
+    fn frame_event(&mut self, frame: Value) {
+        for session in &self.sessions {
+            self.incoming.push_back(json!({"method":"Page.frameNavigated","sessionId":session,"params":{"type":"Navigation","frame":frame}}));
+        }
+    }
+
+    fn protected_child(&self) -> Value {
+        json!({"id":"child","parentId":"T","loaderId":"LC","url":"https://seven.sliccy.ai/","securityOrigin":"https://seven.sliccy.ai"})
     }
 }
 
@@ -85,6 +123,7 @@ impl Transport for Page {
         let session = message["sessionId"].clone();
         let method = message["method"].as_str().unwrap();
         if method != "DOM.describeNode" {
+            if self.twist == Twist::SilentNav && self.pending.is_some() && method == "Target.getTargets" { return Ok(()) }
             if let Some(late) = self.pending.take() { self.incoming.push_back(late) }
             self.incoming.extend(self.later.drain(..));
         }
@@ -95,10 +134,26 @@ impl Transport for Page {
             self.described += 1;
             if self.described == 5 {
                 match self.twist {
-                    Twist::Protected => {
+                    Twist::Protected | Twist::SilentProtectedInfo => {
+                        if self.twist == Twist::SilentProtectedInfo { self.navigated("L2", "https://other.test/"); }
                         self.url = "https://seven.sliccy.ai/".into();
                         let info = self.info();
                         self.incoming.push_back(json!({"method":"Target.targetInfoChanged","params":{"targetInfo":info}}));
+                        if self.twist == Twist::SilentProtectedInfo { return Ok(()) }
+                    }
+                    Twist::ProtectedRoundTrip | Twist::SilentProtectedRoundTrip => {
+                        self.navigated("L2", "https://seven.sliccy.ai/");
+                        self.navigated("L3", "https://other.test/");
+                        if self.twist == Twist::SilentProtectedRoundTrip { return Ok(()) }
+                    }
+                    Twist::ProtectedChild => {
+                        self.navigated("L2", "https://other.test/");
+                        self.frame_event(self.protected_child());
+                    }
+                    Twist::ProtectedErrorPage | Twist::UnknownErrorPage | Twist::SilentProtectedErrorPage | Twist::SilentUnknownErrorPage => {
+                        self.navigated("L2", "https://other.test/");
+                        self.navigated("L3", "chrome-error://chromewebdata/");
+                        if matches!(self.twist, Twist::SilentProtectedErrorPage | Twist::SilentUnknownErrorPage) { return Ok(()) }
                     }
                     Twist::Reverted => {
                         self.navigated("L2", "https://other.test/");
@@ -158,7 +213,28 @@ impl Transport for Page {
                         self.closed = true;
                         return Ok(());
                     }
-                    Twist::Silent => {
+                    Twist::Commit | Twist::CommitThenDetach | Twist::DeadlineAfterNav => {
+                        self.navigated("L2", "https://other.test/");
+                        if self.twist == Twist::CommitThenDetach { self.detach_on_frame_read = Some(session.as_str().unwrap().to_string()); }
+                    }
+                    Twist::UnknownFrame | Twist::EpochOnly => {
+                        let owner = if self.twist == Twist::EpochOnly { session.as_str().unwrap() } else { "unknown" };
+                        self.incoming.push_back(json!({"method":"Page.frameAttached","sessionId":owner,"params":{"frameId":"child","parentFrameId":"T"}}));
+                    }
+                    Twist::Silent | Twist::SilentNav | Twist::SilentPrivateCommit | Twist::SilentFragment | Twist::SilentStart | Twist::SilentProtectedStart | Twist::SilentUnverified | Twist::SilentUnknownFrame | Twist::SilentExtension => {
+                        if matches!(self.twist, Twist::SilentNav | Twist::SilentPrivateCommit | Twist::SilentUnverified | Twist::SilentUnknownFrame | Twist::SilentExtension) { self.navigated("L2", "https://other.test/"); }
+                        if self.twist == Twist::SilentPrivateCommit { self.incoming.retain(|v| v["method"] != "Page.frameNavigated" || v["sessionId"] != session); }
+                        if self.twist == Twist::SilentFragment { self.fragment_navigation(); }
+                        if self.twist == Twist::SilentUnverified {
+                            self.incoming.push_back(json!({"method":"Page.frameNavigated","sessionId":session,"params":{"frame":{"id":"T","loaderId":"","url":"https://other.test/","securityOrigin":"https://other.test"}}}));
+                        }
+                        if self.twist == Twist::SilentUnknownFrame {
+                            self.incoming.push_back(json!({"method":"Page.frameAttached","sessionId":"unknown","params":{"frameId":"child","parentFrameId":"T"}}));
+                        }
+                        if self.twist == Twist::SilentExtension {
+                            self.incoming.push_back(json!({"method":"Target.targetCreated","params":{"targetInfo":{"targetId":"EXT","type":"iframe","url":"chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/frame.html","parentFrameId":"T","browserContextId":"CTX"}}}));
+                        }
+                        if matches!(self.twist, Twist::SilentStart | Twist::SilentProtectedStart) { self.started(false); }
                         self.pending = Some(json!({"id":message["id"],"sessionId":session,"result":{"node":{"nodeId":0,"backendNodeId":5}}}));
                         return Ok(());
                     }
@@ -185,10 +261,11 @@ impl Transport for Page {
                     self.sessions.retain(|id| id != &requester);
                     self.navigated("L2", "https://other.test/");
                 }
-                let origin = self.url.trim_end_matches('/').to_string();
-                let mut frame = json!({"id":"T","loaderId":self.loader,"url":self.url,"securityOrigin":origin});
+                let mut frame = self.root_frame();
                 if self.twist == Twist::FragmentAfterError && self.fired { frame["urlFragment"] = json!("#moved"); }
-                json!({"frameTree":{"frame":frame}})
+                let mut tree = json!({"frame":frame});
+                if self.twist == Twist::ProtectedChild && self.described >= 5 { tree["childFrames"] = json!([{"frame":self.protected_child()}]); }
+                json!({"frameTree":tree})
             }
             "Page.getNavigationHistory" => json!({"currentIndex":0,"entries":[{"id":1,"url":self.url,"userTypedURL":self.url,"title":""}]}),
             "Runtime.evaluate" => json!({"result":{"type":"object","objectId":"elements"}}),
@@ -202,12 +279,18 @@ impl Transport for Page {
         Ok(())
     }
 
-    fn recv_text(&mut self, _: Instant) -> Result<Option<String>, String> {
+    fn recv_text(&mut self, deadline: Instant) -> Result<Option<String>, String> {
         if let Some(value) = self.incoming.pop_front() {
+            if self.twist == Twist::DeadlineAfterNav && value.pointer("/result/node/backendNodeId") == Some(&json!(5)) {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            }
             if let (Some(delay), true) = (self.delay, value.pointer("/result/node").is_some()) { std::thread::sleep(delay) }
             return Ok(Some(value.to_string()))
         }
         if self.closed { return Err("websocket closed 1006 \n".into()) }
+        if self.twist == Twist::SilentNav && self.pending.is_some() && self.sent.borrow().last().is_some_and(|m| m["method"] == "Target.getTargets") {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        }
         Ok(None)
     }
 }
@@ -243,12 +326,6 @@ fn inventories(sent: &Rc<RefCell<Vec<Value>>>) -> Vec<usize> {
     runs
 }
 
-fn refused(result: Result<Vec<Value>, String>) -> String {
-    let message = result.unwrap_err();
-    assert!(message.starts_with("slicc: refused: "), "{message}");
-    message
-}
-
 #[test]
 fn a_batch_sends_every_call_between_one_check_before_and_one_after() {
     let (mut cdp, sent, batch, session) = page(20, Twist::None);
@@ -276,15 +353,26 @@ fn the_cap_is_inside_call_batch_and_each_chunk_gets_its_own_checks() {
 }
 
 #[test]
-fn a_target_that_turns_protected_mid_batch_refuses_the_whole_batch() {
-    let (mut cdp, _, batch, session) = page(20, Twist::Protected);
-    refused(cdp.call_batch("DOM.describeNode", batch, Some(&session)));
+fn a_protected_target_or_a_detached_requester_keeps_the_guard_refusal() {
+    for twist in [Twist::Protected, Twist::CommitThenDetach] {
+        let (mut cdp, _, batch, session) = page(20, twist);
+        let refusal = format!("{}\n", cdp.guard().refusal());
+        assert_eq!(cdp.call_batch("DOM.describeNode", batch, Some(&session)).unwrap_err(), refusal);
+    }
+}
+
+#[test]
+fn restricted_evidence_keeps_the_original_batch_diagnostic() {
+    for twist in [Twist::ProtectedRoundTrip, Twist::SilentProtectedRoundTrip, Twist::ProtectedChild, Twist::ProtectedErrorPage, Twist::UnknownErrorPage] {
+        let (mut cdp, _, batch, session) = page(20, twist);
+        let refusal = format!("{}\n", cdp.guard().refusal());
+        assert_eq!(cdp.call_batch("DOM.describeNode", batch, Some(&session)).unwrap_err(), refusal, "{twist:?}");
+    }
 }
 
 #[test]
 fn a_navigation_that_reverts_before_the_post_check_refuses_the_whole_batch() {
-    let (mut cdp, _, batch, session) = page(20, Twist::Reverted);
-    refused(cdp.call_batch("DOM.describeNode", batch, Some(&session)));
+    changed(Twist::Reverted);
 }
 
 #[test]
@@ -297,6 +385,53 @@ fn an_error_reply_mid_batch_fails_the_whole_batch_without_a_prefix() {
 fn changed(twist: Twist) {
     let (mut cdp, _, batch, session) = page(20, twist);
     assert_eq!(cdp.call_batch("DOM.describeNode", batch, Some(&session)).unwrap_err(), PAGE_CHANGED);
+}
+
+#[test]
+fn a_missing_reply_reports_observed_root_movement_without_another_request_or_wait() {
+    for twist in [Twist::SilentNav, Twist::SilentPrivateCommit, Twist::SilentFragment, Twist::SilentStart] {
+        let (mut cdp, sent, batch, session) = page(20, twist);
+        let budget = Duration::from_secs(1);
+        cdp.batch_wait = budget;
+        let start = Instant::now();
+        let message = cdp.call_batch("DOM.describeNode", batch, Some(&session)).unwrap_err();
+        assert!(start.elapsed() < budget, "{twist:?}: exceeded the batch budget");
+        assert_eq!(sent.borrow().last().unwrap()["method"], "DOM.describeNode", "{twist:?}");
+        assert_eq!(message, PAGE_CHANGED, "{twist:?}");
+    }
+}
+
+#[test]
+fn a_missing_reply_without_a_confirmed_ordinary_change_keeps_the_timeout() {
+    let cases = [Twist::SilentUnverified, Twist::SilentProtectedStart, Twist::SilentUnknownFrame, Twist::SilentExtension,
+        Twist::SilentProtectedInfo, Twist::SilentProtectedErrorPage, Twist::SilentUnknownErrorPage];
+    let messages = cases.map(|twist| {
+        let (mut cdp, _, batch, session) = page(20, twist);
+        (twist, cdp.call_batch("DOM.describeNode", batch, Some(&session)).unwrap_err())
+    });
+    assert_eq!(messages, cases.map(|twist| (twist, "DOM.describeNode timed out\n".to_string())));
+}
+
+#[test]
+fn a_spent_reply_deadline_after_an_observed_commit_reports_the_page_change() {
+    let (mut cdp, sent, batch, session) = page(6, Twist::DeadlineAfterNav);
+    cdp.batch_wait = Duration::from_millis(150);
+    assert_eq!(cdp.call_batch("DOM.describeNode", batch, Some(&session)).unwrap_err(), PAGE_CHANGED);
+    assert_eq!(sent.borrow().last().unwrap()["method"], "DOM.describeNode");
+}
+
+#[test]
+fn a_closing_proof_mismatch_after_an_ordinary_commit_reports_the_page_change() {
+    changed(Twist::Commit);
+}
+
+#[test]
+fn a_scope_epoch_alone_is_not_an_ordinary_page_change() {
+    for twist in [Twist::UnknownFrame, Twist::EpochOnly] {
+        let (mut cdp, _, batch, session) = page(20, twist);
+        let refusal = format!("{}\n", cdp.guard().refusal());
+        assert_eq!(cdp.call_batch("DOM.describeNode", batch, Some(&session)).unwrap_err(), refusal);
+    }
 }
 
 #[test]
@@ -386,7 +521,7 @@ fn an_object_the_client_never_saw_refuses_the_batch_before_anything_is_sent() {
 #[test]
 fn a_page_change_between_chunks_refuses_the_whole_call_and_never_resends_the_first_chunk() {
     let (mut cdp, sent, batch, session) = page(BATCH_LIMIT + 1, Twist::BetweenChunks);
-    refused(cdp.call_batch("DOM.describeNode", batch, Some(&session)));
+    assert_eq!(cdp.call_batch("DOM.describeNode", batch, Some(&session)).unwrap_err(), PAGE_CHANGED);
     let ids: Vec<Value> = sent.borrow().iter().filter(|message| message["method"] == "DOM.describeNode").map(|message| message["params"]["objectId"].clone()).collect();
     assert_eq!(ids.len(), BATCH_LIMIT);
     let unique: std::collections::BTreeSet<String> = ids.iter().map(Value::to_string).collect();
