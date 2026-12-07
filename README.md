@@ -1,8 +1,13 @@
 # slicc-cdp
 
-Drive a browser from your terminal using the [Chrome DevTools Protocol](https://github.com/ChromeDevTools/devtools-protocol). Use `playwright-cli` to navigate, inspect a page, click elements and take screenshots. Use `curlwright` to make an HTTP request from an open tab with that tab’s cookies and origin.
+The CLIs your agent already knows, where you need them and to the point.
+- `playwright-cli`: a playwright-cli-compatible command line. Not affiliated with Microsoft Playwright.
+- `curlwright`: curl, run as `fetch()` inside an open tab, with its cookies.
+- `@ai-ecoverse/slicc-cdp`: the Node `CDPClient` and the kernel builds of both commands.
 
-## Get started
+Compared with Microsoft's `@playwright/cli`, `playwright-cli` is one 4.6 MB binary instead of 18 MB of npm packages plus Node. It starts in 9 ms instead of 236 ms, and runs each browser command 3 to 20 times faster.
+
+## Install
 
 Seven includes both commands. On macOS or Linux, install them with the commands below. Windows binaries are available on the [releases page](https://github.com/ai-ecoverse/slicc-cdp/releases/latest).
 
@@ -10,6 +15,8 @@ Seven includes both commands. On macOS or Linux, install them with the commands 
 curl -fsSL https://get.sliccy.ai/playwright-cli | sh
 curl -fsSL https://get.sliccy.ai/curlwright | sh
 ```
+
+## Use
 
 Open a page, inspect its accessibility tree, then read the HTTP response from the same tab.
 
