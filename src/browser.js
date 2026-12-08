@@ -317,6 +317,7 @@ export async function installBrowser({
 export const LAUNCH_FLAGS = [
   '--no-first-run',
   '--no-default-browser-check',
+  '--allow-pre-commit-input',
   '--disable-background-networking',
   '--disable-component-update',
   '--disable-sync',
