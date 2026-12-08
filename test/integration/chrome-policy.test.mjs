@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { launchBrowser, launchManagedBrowser, NO_KEYCHAIN } from './browser.mjs';
+import { launchBrowser, launchManagedBrowser, NO_KEYCHAIN, PRE_COMMIT_INPUT } from './browser.mjs';
 import { CHROME_REFUSAL, chromeSkipReason } from './chrome-policy.mjs';
 import { runPartition } from './guard-set.mjs';
 import { kernelRunner, nativeRunner, runProcess } from './runners.mjs';
@@ -172,12 +172,16 @@ chromeTest('CI cannot skip a launch failure', t => t.skip('launch failed'));
   }
 });
 
-test('the suite Chrome is launched with a mock keychain', async (t) => {
+test('the suite Chrome is launched with a mock keychain and pre-commit input in every mode', async (t) => {
   const saved = {
+    CI: process.env.CI,
+    DISPLAY: process.env.DISPLAY,
     SLICC_LOCAL_CHROME: process.env.SLICC_LOCAL_CHROME,
     SLICC_HEADLESS: process.env.SLICC_HEADLESS,
     CHROMIUM_EXECUTABLE: process.env.CHROMIUM_EXECUTABLE,
   };
+  delete process.env.CI;
+  process.env.DISPLAY = ':99';
   process.env.SLICC_LOCAL_CHROME = '1';
   process.env.SLICC_HEADLESS = '1';
   process.env.CHROMIUM_EXECUTABLE = '/stub/chrome';
@@ -190,6 +194,7 @@ test('the suite Chrome is launched with a mock keychain', async (t) => {
   try {
     await assert.rejects(launchBrowser(), /stub launch reached/);
     await assert.rejects(launchBrowser(['--disable-features=Foo']), /stub launch reached/);
+    await assert.rejects(launchBrowser([], { headless: false }), /stub launch reached/);
   } finally {
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key];
@@ -203,10 +208,15 @@ test('the suite Chrome is launched with a mock keychain', async (t) => {
         await rm(profile.slice('--user-data-dir='.length), { recursive: true, force: true });
     }
   }
-  assert.equal(launches.length, 2);
+  assert.equal(launches.length, 3);
   assert.deepEqual(NO_KEYCHAIN, ['--password-store=basic', '--use-mock-keychain']);
+  assert.equal(PRE_COMMIT_INPUT, '--allow-pre-commit-input');
+  assert.deepEqual(
+    launches.map((args) => args.includes('--headless=new')),
+    [true, true, false]
+  );
   for (const args of launches) {
-    for (const flag of NO_KEYCHAIN)
+    for (const flag of [...NO_KEYCHAIN, PRE_COMMIT_INPUT])
       assert.ok(args.includes(flag), `${flag} missing: ${args.join(' ')}`);
   }
 });

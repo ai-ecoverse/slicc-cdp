@@ -53,6 +53,7 @@ const QUIET = [
   '--no-service-autorun',
 ];
 export const NO_KEYCHAIN = ['--password-store=basic', '--use-mock-keychain'];
+export const PRE_COMMIT_INPUT = '--allow-pre-commit-input';
 const QUIET_FEATURES = [
   'Translate',
   'MediaRouter',
@@ -115,6 +116,7 @@ export async function launchBrowser(extraArgs = [], options = {}) {
       '--remote-debugging-address=127.0.0.1',
       `--user-data-dir=${userDataDir}`,
       ...modeFlags(headless),
+      PRE_COMMIT_INPUT,
       '--no-first-run',
       '--no-default-browser-check',
       ...QUIET,
