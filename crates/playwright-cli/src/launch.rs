@@ -1036,6 +1036,7 @@ fn chromium_args(user_data_dir: &str, headed: bool, temp_dir: &str) -> Vec<Strin
         format!("--user-data-dir={user_data_dir}"),
         "--no-first-run".to_string(),
         "--no-default-browser-check".to_string(),
+        "--allow-pre-commit-input".to_string(),
         "--disable-background-timer-throttling".to_string(),
         "--disable-backgrounding-occluded-windows".to_string(),
         "--disable-renderer-backgrounding".to_string(),
@@ -2189,6 +2190,7 @@ mod tests {
                     .to_string(),
                 "--no-first-run".to_string(),
                 "--no-default-browser-check".to_string(),
+                "--allow-pre-commit-input".to_string(),
                 "--disable-background-timer-throttling".to_string(),
                 "--disable-backgrounding-occluded-windows".to_string(),
                 "--disable-renderer-backgrounding".to_string(),
@@ -2392,6 +2394,7 @@ mod tests {
         assert!(!plan.user_data_dir.contains("seven-profiles"));
         assert!(!plan.args.iter().any(|arg| arg.contains("disable-features")));
         assert!(!plan.args.iter().any(|arg| arg.contains("headless")));
+        assert!(!plan.args.iter().any(|arg| arg == "--allow-pre-commit-input"));
         assert!(plan.delete_on_failure);
     }
 
@@ -3096,6 +3099,34 @@ mod tests {
     }
 
     #[test]
+    fn chromium_accepts_input_before_the_first_frame_in_every_mode() {
+        for platform in ["linux", "macos", "windows"] {
+            let mut host = env(platform);
+            host.local_app_data = Some("C:\\Users\\me\\AppData\\Local".to_string());
+            for headed in [false, true] {
+                let plan = plan_launch(
+                    &open_request(None, headed, None),
+                    &host,
+                    9333,
+                    &installed,
+                    &no_mdfind,
+                    &no_plist,
+                )
+                .unwrap();
+                assert_eq!(
+                    plan.args
+                        .iter()
+                        .filter(|arg| *arg == "--allow-pre-commit-input")
+                        .count(),
+                    1,
+                    "{platform} headed={headed}: {:?}",
+                    plan.args
+                );
+            }
+        }
+    }
+
+    #[test]
     fn headed_chromium_uses_open_without_waiting() {
         let host = env("macos");
         let request = open_request(None, true, None);
@@ -3103,6 +3134,7 @@ mod tests {
         assert_eq!(plan.program, "/usr/bin/open");
         assert!(!plan.args.iter().any(|arg| arg == "-W"));
         assert!(!plan.args.iter().any(|arg| arg.contains("headless")));
+        assert!(plan.args.iter().any(|arg| arg == "--allow-pre-commit-input"));
         assert!(plan.via_open);
         let headless = plan_launch(
             &open_request(None, false, None),
@@ -3118,6 +3150,10 @@ mod tests {
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
         );
         assert!(headless.args.iter().any(|arg| arg == "--headless=new"));
+        assert!(headless
+            .args
+            .iter()
+            .any(|arg| arg == "--allow-pre-commit-input"));
         assert!(!headless.via_open);
     }
 

@@ -30,7 +30,7 @@ The snapshot gives interactive elements references. If a link is marked `e2`, ru
 
 ## Finding a browser
 
-To choose a browser, pass its CDP endpoint to either command or set `SLICC_CDP_URL` for the session. On the desktop, both commands otherwise check SLICC browsers and profiles, the browser saved for the working directory, then local ports 9222–9229. If discovery finds nothing, `playwright-cli open` launches Chrome.
+To choose a browser, pass its CDP endpoint to either command or set `SLICC_CDP_URL` for the session. On the desktop, both commands otherwise check SLICC browsers and profiles, the browser saved for the working directory, then local ports 9222–9229. If discovery finds nothing, `playwright-cli open` launches Chrome. Chrome launched by `playwright-cli open` or by `launchBrowser` from `@ai-ecoverse/slicc-cdp` gets `--allow-pre-commit-input`, as Playwright and Puppeteer pass by default, so a page takes input before its first paint. In a headed window this applies to the person's own clicks and keys too: they are no longer dropped before a page's first paint.
 
 ```sh
 playwright-cli --cdp http://127.0.0.1:9222 tab-list
@@ -116,7 +116,7 @@ playwright-cli snapshot
 playwright-cli click e3
 ```
 
-`open` attaches to a running Chrome or launches one. Pass `--cdp <port|url>` or set `SLICC_CDP_URL` to pick a browser; otherwise it searches as described under Finding a browser in the [slicc-cdp README](https://github.com/ai-ecoverse/slicc-cdp#finding-a-browser). `--verbose` names the endpoint and the step that picked it.
+`open` attaches to a running Chrome or launches one. Pass `--cdp <port|url>` or set `SLICC_CDP_URL` to pick a browser; otherwise it searches as described under Finding a browser in the [slicc-cdp README](https://github.com/ai-ecoverse/slicc-cdp#finding-a-browser). `--verbose` names the endpoint and the step that picked it. A Chrome it launches gets `--allow-pre-commit-input`, so a page takes input before its first paint; in a headed window the person's own input before a page's first paint is no longer dropped either.
 
 Prebuilt binaries: `curl -fsSL https://get.sliccy.ai/playwright-cli | sh`. See [slicc-cdp](https://github.com/ai-ecoverse/slicc-cdp).
 

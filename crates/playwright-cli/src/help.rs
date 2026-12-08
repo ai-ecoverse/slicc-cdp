@@ -320,6 +320,7 @@ fn implemented_page(name: &str) -> Option<String> {
                 "Open the browser",
                 "The host build launches a browser when no debugger is already connected, and the wasm build only opens a tab.",
                 "Chromium uses --remote-debugging-port=0 and DevToolsActivePort in the shared seven-profiles directory.",
+                "Chromium also gets --allow-pre-commit-input, so a page takes input before its first paint. In a headed browser the person's own input before a page's first paint is no longer dropped either.",
             ],
             &[("[url]", "the url to navigate to")],
             &[

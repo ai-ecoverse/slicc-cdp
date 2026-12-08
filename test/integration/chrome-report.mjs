@@ -64,6 +64,7 @@ export const CHROME_FILES = new Set(
     'page-scope-chrome',
     'page-scope-filtered-parent-chrome',
     'plant',
+    'pre-commit-input-chrome',
     'privileged-ui',
     'protected-iframe-ancestor-chrome',
     'real-extension',
