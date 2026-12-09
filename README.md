@@ -209,6 +209,8 @@ What the clients need from a CDP backend, checked against the code by `crates/cd
 
 Every entry in the shared catalog's `commandScope.neverForward` list is refused on every route before sending, exact names and `Domain.*` wildcards alike, including `Browser.getBrowserCommandLine`, `SystemInfo.getInfo`, `SystemInfo.getProcessInfo` and `Page.setDownloadBehavior`. `Browser.setDownloadBehavior` stays refused as a persistent capability, and `Browser.cancelDownload` and the download events are unchanged. An entry above keeps its own reason; the rest are refused with `slicc: refused: this command is outside the client command scope`.
 
+`Security.setIgnoreCertificateErrors` and `Security.setOverrideCertificateErrors` are on that list, so they are refused. Playwright's `ignoreHTTPSErrors` and Puppeteer's `acceptInsecureCerts` are therefore not available through the guard. Connections that do not set them are unaffected.
+
 ### Session-level domains
 
 - `Page`
