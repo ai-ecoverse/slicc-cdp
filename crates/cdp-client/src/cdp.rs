@@ -2778,6 +2778,7 @@ impl Cdp {
                         if let Some(withheld) = &mut self.listing_withheld { withheld.push(id); }
                         continue;
                     }
+                    if self.hidden_worker(&info) { continue }
                     let verdicts = self.targets.verdicts(&info, &self.guard);
                     if !(self.guard.target_type(info.get("type").and_then(Value::as_str).unwrap_or(""))
                         || verdicts.unparseable && verdicts.protected && self.sealed_class(&id).is_none()) {
@@ -2815,7 +2816,7 @@ impl Cdp {
                             self.protect_target(&target);
                         }
                     }
-                    if self.hidden_iframe(&info) { return Err(self.refusal()) }
+                    if self.hidden_iframe(&info) || self.hidden_worker(&info) { return Err(self.refusal()) }
                     result["targetInfo"] = if let Some(sealed) = self.sealed_metadata(&info) { sealed } else if protected || self.discovery_redacted(&info) { shield::redacted(&info) } else { self.scrub_error(info) };
                 }
             }
@@ -2888,7 +2889,7 @@ impl Cdp {
     }
 
     fn project_origin_notice(&self, value: &mut Value, info: &Value) {
-        if self.hidden_iframe(info) || self.error_iframe_hidden(info) && value["method"] != "Target.attachedToTarget" {
+        if self.hidden_iframe(info) || self.hidden_worker(info) || self.error_iframe_hidden(info) && value["method"] != "Target.attachedToTarget" {
             value["sliccHide"] = json!(true);
         } else if let Some(sealed) = self.sealed_metadata(info) {
             value["params"]["targetInfo"] = sealed;
@@ -2905,6 +2906,11 @@ impl Cdp {
 
     fn hidden_iframe(&self, info: &Value) -> bool {
         info["type"] == "iframe" && (self.iframe_cycle(info) || self.iframe_listing_origin(info).is_some())
+    }
+
+    fn hidden_worker(&self, info: &Value) -> bool {
+        matches!(info.get("type").and_then(Value::as_str), Some("worker" | "service_worker" | "shared_worker"))
+            && (self.info_protected(info) || self.discovery_redacted(info))
     }
 
     fn error_iframe_hidden(&self, info: &Value) -> bool {
@@ -4055,6 +4061,15 @@ impl Cdp {
 
     fn block(&mut self, session_id: &str) {
         self.block_session(session_id, true);
+    }
+
+    fn detach_dropped_child(&mut self, value: &Value) {
+        let Some(child) = value.pointer("/params/sessionId").and_then(Value::as_str).filter(|child| !child.is_empty()).map(str::to_string) else { return };
+        if self.guard_sessions.contains(&child) { return }
+        if let Some(target) = value.pointer("/params/targetInfo/targetId").and_then(Value::as_str).filter(|target| !target.is_empty()) {
+            self.session_targets.entry(child.clone()).or_insert_with(|| target.to_string());
+        }
+        self.cut_unresolved_session(&child);
     }
 
     fn cut_unresolved_session(&mut self, session_id: &str) {
@@ -5314,7 +5329,7 @@ impl Cdp {
                 }
             }
         }
-        if method.starts_with("Target.") && params["targetId"].as_str().and_then(|id| self.targets.get(id)).is_some_and(|info| self.hidden_iframe(info)) {
+        if method.starts_with("Target.") && params["targetId"].as_str().and_then(|id| self.targets.get(id)).is_some_and(|info| self.hidden_iframe(info) || self.hidden_worker(info)) {
             value["sliccHide"] = json!(true);
         }
         if let Some(target) = session.as_deref().and_then(|session| self.session_target(session)) {
@@ -5639,7 +5654,7 @@ impl Cdp {
                     if lifetime != self.targets.lifetime(target) { value["sliccHide"] = json!(true); return }
                     let current = self.targets.get(target).cloned();
                     let info = current.as_ref().unwrap_or(info);
-                    if self.iframe_cycle(info) || nested && (self.hidden_iframe(info) || self.info_protected(info) || self.is_protected_target(target)) {
+                    if self.iframe_cycle(info) || self.hidden_worker(info) || nested && (self.hidden_iframe(info) || self.info_protected(info) || self.is_protected_target(target)) {
                         if !child.is_empty() {
                             self.deciders.remove(child);
                             self.cut_unresolved_session(child);
@@ -5839,7 +5854,7 @@ impl Cdp {
             let info = value.pointer("/params/targetInfo");
             let reported = info.and_then(|info| info.get("targetId")).and_then(Value::as_str)
                 .and_then(|target| self.targets.get(target)).or(info);
-            if reported.is_some_and(|info| self.hidden_iframe(info)) { return true }
+            if reported.is_some_and(|info| self.hidden_iframe(info) || self.hidden_worker(info)) { return true }
             if let Some(url) = reported.and_then(|info| info.get("url")).and_then(Value::as_str) {
                 if self.guard.unparseable(url) && self.guard.url(url) && reported.and_then(|i| i["targetId"].as_str()).is_none_or(|id| self.sealed_class(id).is_none()) {
                     return true;
@@ -6373,7 +6388,8 @@ impl Cdp {
             self.fail_seen_network(&value);
             return;
         }
-        if self.blocked.contains(value.get("sessionId").and_then(Value::as_str).unwrap_or("")) {
+        if let Some(parent) = value.get("sessionId").and_then(Value::as_str).filter(|session| self.blocked.contains(*session)) {
+            if value["method"] == "Target.attachedToTarget" && self.session_targets.contains_key(parent) { self.detach_dropped_child(&value); }
             self.fail_seen_network(&value);
             return;
         }
@@ -7933,6 +7949,7 @@ mod tests {
     include!("command_scope_test.rs");
     include!("command_ownership_test.rs");
     include!("tab_control_lifetime_test.rs");
+    include!("worker_listing_test.rs");
 
     #[test]
     fn queued_raw_replies_keep_pinned_execution_and_guard_denial_semantics() {
