@@ -414,7 +414,7 @@ fn workers_with_an_ordinary_own_url_of_a_protected_page_are_listed_delivered_and
 }
 
 #[test]
-fn clean_protected_worker_urls_are_listed_or_evented_redacted_not_hidden_and_attach_refused() {
+fn clean_protected_worker_urls_are_left_out_of_listing_and_discovery_and_attach_refused() {
     for (id, kind, origin, path) in [
         ("SW", "service_worker", "https://seven.sliccy.ai", "sw"),
         ("SHARED", "shared_worker", "https://seven.sliccy.ai", "shared"),
@@ -431,10 +431,13 @@ fn clean_protected_worker_urls_are_listed_or_evented_redacted_not_hidden_and_att
         let (mut cdp, _) = interim_client(vec![ordinary, info.clone()]);
         let get_targets = cdp_method("Target", "getTargets");
         assert_worker_discovery_redacted_no_mark(&mut cdp, &info, origin);
+        assert!(!cdp.events().iter().any(|event| event.pointer("/params/targetInfo/targetId") == Some(&json!(id))), "{kind} is left out of discovery: {:?}", cdp.events());
         let listed = cdp.call(&get_targets, json!({ "filter": [{}] }), None).unwrap();
-        let shown = listed_info(&listed, id).unwrap_or_else(|| panic!("{kind} clean protected URL is listed redacted by design, not hidden: {listed}"));
-        assert_origin_only_worker_info(&format!("{kind} getTargets"), shown, origin);
+        assert!(listed_info(&listed, id).is_none(), "{kind} is left out of the listing: {listed}");
+        assert!(listed_info(&listed, "ORDINARY").is_some(), "{kind}: {listed}");
         assert_no_worker_mark(&format!("{kind} getTargets"), &listed);
+        let refused = cdp.call(&cdp_method("Target", "getTargetInfo"), json!({ "targetId": id }), None);
+        assert!(refused.as_ref().is_err_and(|error| error.starts_with("slicc: refused:")), "{kind}: {refused:?}");
     }
 }
 
