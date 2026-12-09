@@ -27,10 +27,11 @@ import {
 import { browserArgs, browserStartup, origins } from './guard-fixture.mjs';
 import { inboundClients } from './inbound-clients.mjs';
 import { describeLoad, watchLoad } from './load.mjs';
+import { requireOverlay, withRunnerOverlay } from './runner-overlay.mjs';
 import { finalizeX1Privacy, recordX1Client, x1Privacy } from './x1-audit.mjs';
 
-const { run: sharedRun, summary } = await withDocumentAttribution(
-  () => import('@ai-ecoverse/slicc-browsers/guard-runner')
+const { run: sharedRun, summary } = await withDocumentAttribution(() =>
+  withRunnerOverlay(() => import('@ai-ecoverse/slicc-browsers/guard-runner'))
 );
 const run = (set, options) =>
   withDocumentPolicy([options.targets.client], () => sharedRun(set, options));
@@ -374,6 +375,7 @@ function table(results) {
 export async function runPartition(t, id) {
   requireChrome();
   requireAttribution();
+  requireOverlay();
   const selectedTargets = partitions[id];
   assert.ok(selectedTargets, 'guard partition must be declared');
   const only = process.env.SLICC_GUARD_VECTOR;
