@@ -7412,6 +7412,13 @@ fn content_command(method: &str, params: &Value) -> Option<bool> {
         | "Page.addScriptToEvaluateOnLoad" | "Security.setIgnoreCertificateErrors" | "Inspector.enable"
         | "Storage.getSharedStorageEntries" | "Storage.getSharedStorageMetadata" | "Storage.getInterestGroupDetails" | "Storage.getTrustTokens"
         | "Storage.getAffectedUrlsForThirdPartyCookieMetadata" | "Storage.trackCacheStorageForOrigin" | "Storage.trackIndexedDBForStorageKey"
+        | "BackgroundService.clearEvents" | "Browser.addMockCamera" | "Browser.addPrivacySandboxEnrollmentOverride" | "Browser.crash" | "Browser.crashGpuProcess"
+        | "Browser.getBrowserCommandLine" | "Browser.setGlobalPrivacyControl" | "Emulation.addScreen" | "Emulation.getScreenInfos" | "Emulation.removeScreen"
+        | "Emulation.setPrimaryScreen" | "Emulation.updateScreen" | "Memory.forciblyPurgeJavaScriptMemory" | "Memory.getAllTimeSamplingProfile" | "Memory.getBrowserSamplingProfile"
+        | "Memory.getDOMCountersForLeakDetection" | "Memory.getSamplingProfile" | "Memory.prepareForLeakDetection" | "Memory.setPressureNotificationsSuppressed"
+        | "Memory.simulatePressureNotification" | "Memory.startSampling" | "Memory.stopSampling" | "Network.deleteDeviceBoundSession" | "Network.enableDeviceBoundSessions"
+        | "PWA.changeAppUserSettings" | "PWA.launchFilesInApp" | "PWA.openCurrentPageInApp" | "Security.setOverrideCertificateErrors" | "Storage.getPrivateVerificationTokens"
+        | "SystemInfo.getInfo" | "SystemInfo.getProcessInfo" | "Target.getDevToolsTarget" | "Target.openDevTools" | "Target.setRemoteLocations" | "Page.setDownloadBehavior"
         | "Runtime.addBinding" => None,
         "Runtime.evaluate" | "Runtime.callFunctionOn" | "Runtime.awaitPromise" | "Runtime.compileScript" | "Runtime.runScript"
         | "Runtime.removeBinding"
@@ -7445,7 +7452,7 @@ fn content_command(method: &str, params: &Value) -> Option<bool> {
         | "CSS.setStyleSheetText" | "CSS.setStyleTexts" | "CSS.setEffectivePropertyValueForNode" | "CSS.getMediaQueries" | "CSS.getPlatformFontsForNode" => Some(true),
         "Page.enable" | "Page.disable" | "Page.navigate" | "Page.reload" | "Page.stopLoading" | "Page.navigateToHistoryEntry" | "Page.close" | "Page.bringToFront"
         | "Page.getFrameTree" | "Page.getResourceTree" | "Page.getNavigationHistory" | "Page.handleJavaScriptDialog" | "Page.createIsolatedWorld" | "Page.setLifecycleEventsEnabled" | "Page.removeScriptToEvaluateOnNewDocument"
-        | "Page.setBypassCSP" | "Page.setWebLifecycleState" | "Page.setInterceptFileChooserDialog" | "Page.stopScreencast" | "Page.screencastFrameAck" | "Page.setDownloadBehavior" | "Page.getCookies" | "Page.deleteCookie"
+        | "Page.setBypassCSP" | "Page.setWebLifecycleState" | "Page.setInterceptFileChooserDialog" | "Page.stopScreencast" | "Page.screencastFrameAck" | "Page.getCookies" | "Page.deleteCookie"
         | "Runtime.enable" | "Runtime.disable" | "Runtime.runIfWaitingForDebugger" | "Runtime.releaseObject" | "Runtime.releaseObjectGroup" | "Runtime.getIsolateId"
         | "Runtime.setAsyncCallStackDepth" | "Runtime.setCustomObjectFormatterEnabled" | "Runtime.setMaxCallStackSizeToCapture" | "Runtime.terminateExecution"
         | "DOM.enable" | "DOM.disable" | "DOM.setNodeStackTracesEnabled" | "DOMSnapshot.enable" | "DOMSnapshot.disable" | "Accessibility.enable" | "Accessibility.disable" | "CSS.enable" | "CSS.disable"
@@ -7456,7 +7463,7 @@ fn content_command(method: &str, params: &Value) -> Option<bool> {
         | "Target.attachToTarget" | "Target.attachToBrowserTarget" | "Target.detachFromTarget" | "Target.createTarget" | "Target.closeTarget" | "Target.activateTarget" | "Target.getTargets" | "Target.getTargetInfo"
         | "Target.setDiscoverTargets" | "Target.setAutoAttach" | "Target.autoAttachRelated" | "Target.createBrowserContext" | "Target.disposeBrowserContext" | "Target.getBrowserContexts"
         | "Browser.getVersion" | "Browser.close" | "Browser.getWindowForTarget" | "Browser.getWindowBounds" | "Browser.setWindowBounds" | "Browser.grantPermissions" | "Browser.resetPermissions" | "Browser.setPermission"
-        | "Browser.setDownloadBehavior" | "Browser.cancelDownload" | "Browser.getBrowserCommandLine" | "Browser.getHistograms" | "Browser.getHistogram" | "Browser.executeBrowserCommand" | "Browser.setDockTile"
+        | "Browser.setDownloadBehavior" | "Browser.cancelDownload" | "Browser.getHistograms" | "Browser.getHistogram" | "Browser.executeBrowserCommand" | "Browser.setDockTile"
         | "Emulation.setCPUThrottlingRate" | "Emulation.setFocusEmulationEnabled" | "Emulation.setDeviceMetricsOverride" | "Emulation.clearDeviceMetricsOverride" | "Emulation.setTouchEmulationEnabled"
         | "Emulation.setUserAgentOverride" | "Emulation.setLocaleOverride" | "Emulation.setTimezoneOverride" | "Emulation.setEmulatedMedia" | "Emulation.setGeolocationOverride" | "Emulation.clearGeolocationOverride"
         | "Emulation.setScriptExecutionDisabled" | "Emulation.setEmulatedVisionDeficiency" | "Emulation.setEmitTouchEventsForMouse" | "Emulation.setScrollbarsHidden" | "Emulation.setDefaultBackgroundColorOverride"
@@ -7469,7 +7476,7 @@ fn content_command(method: &str, params: &Value) -> Option<bool> {
         | "Storage.getCookies" | "Storage.setCookies" | "Storage.clearCookies"
         | "IndexedDB.enable" | "IndexedDB.disable" | "IndexedDB.releaseObject"
         | "ServiceWorker.enable" | "ServiceWorker.disable" | "ServiceWorker.unregister" | "ServiceWorker.startWorker" | "ServiceWorker.stopWorker" | "ServiceWorker.stopAllWorkers" | "ServiceWorker.updateRegistration"
-        | "PWA.install" | "PWA.launch" | "PWA.uninstall" | "Extensions.loadUnpacked" | "Extensions.uninstall" | "Extensions.getExtensions" | "SystemInfo.getInfo" | "SystemInfo.getProcessInfo"
+        | "PWA.install" | "PWA.launch" | "PWA.uninstall" | "Extensions.loadUnpacked" | "Extensions.uninstall" | "Extensions.getExtensions"
         | "Tracing.start" | "Tracing.end" | "Tracing.getCategories" | "Tracing.recordClockSyncMarker" | "Tracing.requestMemoryDump" | "Slicc.action" => Some(false),
         _ => None,
     }
@@ -7923,6 +7930,7 @@ mod tests {
     include!("pause_disable_test.rs");
     include!("iframe_error_swap_test.rs");
     include!("browser_cache_test.rs");
+    include!("command_scope_test.rs");
     include!("command_ownership_test.rs");
     include!("tab_control_lifetime_test.rs");
 

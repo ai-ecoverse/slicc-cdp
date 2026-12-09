@@ -77,6 +77,67 @@ const COOKIE_READERS: &[&str] = &[
     "Page.getCookies",
 ];
 
+pub const NEVER_FORWARD: &[&str] = &[
+    "BackgroundService.clearEvents",
+    "Emulation.addScreen",
+    "Emulation.getScreenInfos",
+    "Emulation.removeScreen",
+    "Emulation.setPrimaryScreen",
+    "Emulation.updateScreen",
+    "Network.deleteDeviceBoundSession",
+    "Network.enableDeviceBoundSessions",
+    "ServiceWorker.stopAllWorkers",
+    "Storage.getPrivateVerificationTokens",
+    "Storage.getTrustTokens",
+    "Browser.addMockCamera",
+    "Browser.addPrivacySandboxEnrollmentOverride",
+    "Browser.close",
+    "Browser.crash",
+    "Browser.crashGpuProcess",
+    "Browser.executeBrowserCommand",
+    "Browser.getBrowserCommandLine",
+    "Browser.setDockTile",
+    "Browser.setGlobalPrivacyControl",
+    "Cast.*",
+    "Extensions.*",
+    "Memory.forciblyPurgeJavaScriptMemory",
+    "Memory.getAllTimeSamplingProfile",
+    "Memory.getDOMCountersForLeakDetection",
+    "Memory.getBrowserSamplingProfile",
+    "Memory.getSamplingProfile",
+    "Memory.prepareForLeakDetection",
+    "Memory.setPressureNotificationsSuppressed",
+    "Memory.simulatePressureNotification",
+    "Memory.startSampling",
+    "Memory.stopSampling",
+    "Network.clearBrowserCache",
+    "PWA.changeAppUserSettings",
+    "PWA.install",
+    "PWA.launch",
+    "PWA.launchFilesInApp",
+    "PWA.openCurrentPageInApp",
+    "PWA.uninstall",
+    "Page.setDownloadBehavior",
+    "Security.setIgnoreCertificateErrors",
+    "Security.setOverrideCertificateErrors",
+    "SystemInfo.getInfo",
+    "SystemInfo.getProcessInfo",
+    "Target.exposeDevToolsProtocol",
+    "Target.getDevToolsTarget",
+    "Target.openDevTools",
+    "Target.sendMessageToTarget",
+    "Target.setRemoteLocations",
+    "Tethering.*",
+    "Tracing.*",
+];
+
+pub fn never_forward(method: &str) -> bool {
+    NEVER_FORWARD.iter().any(|entry| match entry.strip_suffix(".*") {
+        Some(domain) => method.split_once('.').is_some_and(|(prefix, _)| prefix == domain),
+        None => *entry == method,
+    })
+}
+
 pub fn browser_wide(
     method: &str,
     params: &Value,
@@ -121,6 +182,7 @@ pub fn browser_wide(
         _ if method.starts_with("Fetch.") && session_id.is_none() => {
             "Fetch on the browser itself would intercept seven's requests; use a page session"
         }
+        _ if never_forward(method) => "this command is outside the client command scope",
         _ => return None,
     };
     Some(format!("slicc: refused: {reason}\n"))
