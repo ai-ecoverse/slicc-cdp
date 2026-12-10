@@ -351,6 +351,7 @@ pub struct Cdp {
     unguarded_optional: BTreeMap<String, BTreeSet<String>>,
     notices: Vec<String>,
     discovering: bool,
+    client_discovery: ClientDiscovery,
     requests: BTreeMap<String, bool>,
     redirects: BTreeSet<String>,
     protected_body_requests: BTreeSet<String>,
@@ -613,6 +614,7 @@ impl Cdp {
             unguarded_optional: BTreeMap::new(),
             notices: Vec::new(),
             discovering: false,
+            client_discovery: ClientDiscovery::default(),
             requests: BTreeMap::new(),
             redirects: BTreeSet::new(),
             protected_body_requests: BTreeSet::new(),
@@ -1458,6 +1460,9 @@ impl Cdp {
         missing_method: &mut Option<i64>,
     ) -> Result<Value, String> {
         let session_id = session_id.filter(|id| !id.is_empty());
+        if method == "Target.setDiscoverTargets" && session_id.is_none() {
+            return self.client_set_discover_targets(&params, timeout);
+        }
         if method == "Target.detachFromTarget" {
             if let Some(session) = params.get("sessionId").and_then(Value::as_str) {
                 let settle = Instant::now() + OPTIONAL_STEP;
@@ -1836,7 +1841,7 @@ impl Cdp {
         session_id: Option<&str>,
     ) -> Result<(), String> {
         let session_id = session_id.filter(|id| !id.is_empty());
-        if subscriptions::command(method) || tree_read(method) {
+        if subscriptions::command(method) || tree_read(method) || method == "Target.setDiscoverTargets" && session_id.is_none() {
             return self.call(method, params, session_id).map(drop);
         }
         self.admit(method, &params, session_id)?;
@@ -6439,6 +6444,7 @@ impl Cdp {
                 }
             }
         }
+        if !self.client_discovery_admits(&value) { return }
         if !terminal { self.visible_network(&value); }
         if let Some(published) = subscription { *published = true; }
         if value["method"] == "Fetch.authRequired" {
@@ -7877,6 +7883,7 @@ include!("dialog.rs");
 include!("front.rs");
 include!("page_action.rs");
 include!("worker_control.rs");
+include!("discovery.rs");
 include!("window.rs");
 
 #[cfg(test)]
@@ -7950,6 +7957,7 @@ mod tests {
     include!("command_ownership_test.rs");
     include!("tab_control_lifetime_test.rs");
     include!("worker_listing_test.rs");
+    include!("discovery_test.rs");
 
     #[test]
     fn queued_raw_replies_keep_pinned_execution_and_guard_denial_semantics() {

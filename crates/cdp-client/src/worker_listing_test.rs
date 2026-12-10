@@ -30,6 +30,8 @@ struct ChildBrowser {
     targets: std::collections::BTreeMap<String, ChildTarget>,
     sessions: std::collections::BTreeMap<String, ChildSession>,
     discover: bool,
+    discover_filter: Vec<Value>,
+    reported: std::collections::BTreeSet<String>,
     inbox: VecDeque<Value>,
     wire: Vec<Value>,
     next: u64,
@@ -39,6 +41,19 @@ struct ChildBrowser {
 
 const CHILD_PROTECTED: &str = "https://vault.example";
 const CHILD_ORDINARY: &str = "https://ordinary.example";
+
+fn child_default_filter() -> Vec<Value> {
+    vec![json!({"type":"browser","exclude":true}), json!({"type":"tab","exclude":true}), json!({})]
+}
+
+fn child_filter_matches(filter: &[Value], kind: &str) -> bool {
+    for entry in filter {
+        if entry.get("type").and_then(Value::as_str).is_none_or(|wanted| wanted == kind) {
+            return entry.get("exclude").and_then(Value::as_bool) != Some(true);
+        }
+    }
+    false
+}
 
 fn child_origin(url: &str) -> String {
     if url.starts_with("about:") || url.is_empty() { return "://".into() }
@@ -108,7 +123,8 @@ impl ChildBrowser {
         let worker = own.as_ref().is_some_and(|t| self.targets.get(t).is_some_and(|t| t.kind == "worker"));
         match call["method"].as_str().unwrap_or("") {
             "Target.getTargets" => {
-                let infos: Vec<Value> = self.targets.keys().map(|id| self.info(id)).collect();
+                let filter = params.get("filter").and_then(Value::as_array).cloned().unwrap_or_else(child_default_filter);
+                let infos: Vec<Value> = self.targets.keys().map(|id| self.info(id)).filter(|info| child_filter_matches(&filter, info["type"].as_str().unwrap_or(""))).collect();
                 answer(self, json!({"targetInfos":infos}))
             }
             "Target.getTargetInfo" => match params["targetId"].as_str().map(str::to_string).or(own) {
@@ -117,11 +133,15 @@ impl ChildBrowser {
                 _ => answer(self, json!({"code":-32602,"message":"No target with given id found"})),
             },
             "Target.setDiscoverTargets" => {
-                self.discover = params["discover"] == true;
-                answer(self, json!({}));
-                if self.discover {
-                    for id in self.targets.keys().cloned().collect::<Vec<_>>() { let info = self.info(&id); self.emit(None, "Target.targetCreated", json!({"targetInfo":info})); }
+                let filter = params.get("filter").and_then(Value::as_array).cloned();
+                if params["discover"] != true && filter.as_ref().is_some_and(|entries| !entries.is_empty()) {
+                    return answer(self, json!({"code":-32602,"message":"Filter should not be present with `discover` is off"}));
                 }
+                self.discover = params["discover"] == true;
+                self.discover_filter = filter.unwrap_or_else(child_default_filter);
+                if !self.discover { self.reported.clear(); }
+                for id in self.targets.keys().cloned().collect::<Vec<_>>() { self.announce(&id); }
+                answer(self, json!({}));
             }
             "Target.attachToTarget" => {
                 let id = params["targetId"].as_str().unwrap_or("").to_string();
@@ -207,7 +227,7 @@ impl ChildBrowser {
             }
             if state.runtime { self.context(&s, Some(frame), url); }
         }
-        if root && self.discover { let info = self.info(target); self.emit(None, "Target.targetInfoChanged", json!({"targetInfo":info})); }
+        if root { self.info_changed(target); }
         for (s, state) in self.sessions_of(target) {
             if state.page {
                 self.emit(Some(&s), "Page.domContentEventFired", json!({"timestamp":1.0}));
@@ -224,7 +244,7 @@ impl ChildBrowser {
             if state.page { self.emit(Some(&s), "Page.frameAttached", json!({"frameId":id,"parentFrameId":page})); }
         }
         self.targets.insert(id.into(), ChildTarget { kind: "iframe".into(), url: url.into(), frames: vec![frame], parent_frame: Some(page.into()), owner: Some(page.into()) });
-        if self.discover { let info = self.info(id); self.emit(None, "Target.targetCreated", json!({"targetInfo":info})); }
+        self.announce(id);
         for (s, state) in self.sessions_of(page) {
             if state.auto { self.attach_child(&s, id); }
         }
@@ -236,12 +256,33 @@ impl ChildBrowser {
 
     fn destroy(&mut self, id: &str) {
         self.targets.remove(id);
-        if self.discover { self.emit(None, "Target.targetDestroyed", json!({"targetId":id})); }
+        if self.reported.remove(id) { self.emit(None, "Target.targetDestroyed", json!({"targetId":id})); }
+    }
+
+    fn announce(&mut self, id: &str) {
+        let info = self.info(id);
+        if self.discover && child_filter_matches(&self.discover_filter, info["type"].as_str().unwrap_or("")) && self.reported.insert(id.to_string()) {
+            self.emit(None, "Target.targetCreated", json!({"targetInfo":info}));
+        }
+    }
+
+    fn info_changed(&mut self, id: &str) {
+        if self.reported.contains(id) { let info = self.info(id); self.emit(None, "Target.targetInfoChanged", json!({"targetInfo":info})); }
+    }
+
+    fn rename(&mut self, id: &str, url: &str) {
+        self.targets.get_mut(id).unwrap().url = url.into();
+        self.info_changed(id);
+    }
+
+    fn add_target(&mut self, id: &str, kind: &str, url: &str, owner: Option<&str>) {
+        self.targets.insert(id.into(), ChildTarget { kind: kind.into(), url: url.into(), frames: vec![], parent_frame: None, owner: owner.map(str::to_string) });
+        self.announce(id);
     }
 
     fn spawn(&mut self, kind: &str, owner: &str, url: &str) -> Vec<String> {
         self.targets.insert("W".into(), ChildTarget { kind: kind.into(), url: url.into(), frames: vec![], parent_frame: None, owner: Some(owner.into()) });
-        if self.discover { let info = self.info("W"); self.emit(None, "Target.targetCreated", json!({"targetInfo":info})); }
+        self.announce("W");
         let mut delivered = vec![];
         for (s, state) in self.sessions_of(owner) {
             if state.auto { delivered.push(self.attach_child(&s, "W")); }

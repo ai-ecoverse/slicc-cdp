@@ -42,6 +42,7 @@ export const CHROME_FILES = new Set(
     'guard-c',
     'guard-c2-redirect',
     'guard-d',
+    'guard-discovery-chrome',
     'guard-extension-frame-focus',
     'guard-fail-fast',
     'guard-native',
