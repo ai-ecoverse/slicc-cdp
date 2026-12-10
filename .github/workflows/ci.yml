@@ -26,6 +26,7 @@ jobs:
     secrets: inherit
     with:
       test-glob: test/integration/*.test.mjs
+      chrome: 160.0.8195.19
       windows-test: |
         rustup toolchain install
         cargo test --locked -p slicc-cdp --lib -- har:: | Tee-Object -Variable har
