@@ -82,6 +82,14 @@ cdp-client = { package = "slicc-cdp-client", version = "1" }
 
 `cdp_client::resolve` picks the browser for both CLIs: `resolve(cdp, env, &mut finder)` walks the order from [Finding a browser](https://github.com/ai-ecoverse/slicc-cdp#finding-a-browser) and returns the endpoint, the step that chose it, and a trail of the steps passed over; `describe` and `not_found` print them, and `CONNECT_ORDER`, `CDP_FORMS` and `CDP_REPORT` are the help text both CLIs show.
 
+#### Worker session limits
+
+The guard treats a worker with a `data:` URL or an empty URL as an ordinary worker, even if a protected page created it. A client with a session can read what the browser exposes and intercept ordinary requests when the browser pauses them. The guard refuses client redirects to protected origins and never hands requests to those origins to the client for interception.
+
+On a direct session for a dedicated `data:` worker in Chrome 160, `Runtime.enable` timed out and the client saw no events for the worker’s request. On a direct session for a shared `data:` worker, the client saw the request URL, the values of the worker’s `Authorization` and `X-Worker-Message` headers, the POST data and a response event, but not the worker’s console message. `Fetch.enable` succeeded without delivering a pause. These observations are not a complete list of what an ordinary worker session can show.
+
+The guard refuses legacy request interception, adding extra HTTP headers and blocking URLs on both direct sessions. The request the client tried to block reached the server, and the header it tried to add was absent.
+
 #### Fetch interception
 
 The Fetch helper checks named hosts before enabling interception. In a CDP URL pattern, `?` matches one character; `\?` is a literal query delimiter. The helper refuses a named authority containing an ambiguous `?`. A wildcard in the path is not a host wildcard. Broad unnamed patterns such as `*` are allowed; the guard still checks the actual paused request.
