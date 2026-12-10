@@ -409,6 +409,7 @@ pub struct Cdp {
     har: har_guard::Har,
     receive_budget: Option<crate::net::ReceiveBudget>,
     waiting_calls: BTreeSet<i64>,
+    target_reads: BTreeMap<i64, (Option<String>, TargetRead)>,
     call_replies: BTreeMap<i64, Value>,
     pub(crate) batch_wait: Duration,
     issued: issued::Issued,
@@ -672,6 +673,7 @@ impl Cdp {
             har: har_guard::Har::default(),
             receive_budget: None,
             waiting_calls: BTreeSet::new(),
+            target_reads: BTreeMap::new(),
             call_replies: BTreeMap::new(),
             batch_wait: BATCH_WAIT,
             issued: issued::Issued::default(),
@@ -6639,6 +6641,7 @@ impl Cdp {
     fn wait_call_envelope(&mut self, method: &str, id: i64, session_id: Option<&str>, timeout: Duration, pinned: bool) -> Result<Value, String> {
         self.waiting_calls.insert(id);
         let result = self.raw_envelope(method, id, session_id, timeout, pinned);
+        self.target_reads.remove(&id);
         self.waiting_calls.remove(&id);
         self.call_replies.remove(&id);
         result
@@ -6683,6 +6686,7 @@ impl Cdp {
             };
             if value.get("id").and_then(|item| item.as_i64()) == Some(id) {
                 if session_id.zip(value["sessionId"].as_str()).is_some_and(|(expected, actual)| expected != actual) { return Err(self.unverified()) }
+                self.apply_target_read(id, &value);
                 self.detach_reply(id, &value);
                 self.fetch_reply(id, &value);
                 return Ok(value);
@@ -6740,6 +6744,9 @@ impl Cdp {
         }
         if method == "Runtime.evaluate" { self.last_evaluation = id; }
         self.ws.send_text(&message.to_string()).map_err(|error| self.closing(error))?;
+        if let Some(read) = TargetRead::request(method, &message["params"], || session_id.and_then(|s| self.session_target(s))) {
+            self.target_reads.insert(id, (session_id.map(str::to_string), read));
+        }
         if method == "Fetch.disable" {
             if let Some(session) = session_id { self.track_fetch(id, FetchReceipt::Config(session.into(), issued::FetchConfig::Disable { keep_armed: false })); }
         }
@@ -6980,6 +6987,7 @@ impl Cdp {
 
     fn absorb_message(&mut self, mut value: Value) {
         if let Some(id) = value.get("id").and_then(|item| item.as_i64()) {
+            self.apply_target_read(id, &value);
             if self.private_timeouts.remove(&id) {
                 if let Some(session) = value.pointer("/result/sessionId").and_then(Value::as_str) {
                     self.guard_sessions.insert(session.to_string());
@@ -7013,6 +7021,11 @@ impl Cdp {
         if matches!(value["method"].as_str(), Some("Runtime.bindingCalled" | "Profiler.preciseCoverageDeltaUpdate")) { return }
         if let Some(id) = value.pointer("/params/frameId").and_then(Value::as_str) { self.targets.seen(id); }
         if matches!(value["method"].as_str(), Some("ServiceWorker.workerVersionUpdated" | "ServiceWorker.workerRegistrationUpdated")) { self.observe_worker_versions(&value); }
+        match value["method"].as_str() {
+            Some("Target.targetCreated" | "Target.targetInfoChanged") => self.apply_worker_record(&value["params"]["targetInfo"], None),
+            Some("Target.attachedToTarget") => self.apply_worker_record(&value["params"]["targetInfo"], value["params"]["sessionId"].as_str()),
+            _ => {}
+        }
         self.observe_coverage_source(&value);
         self.adopt_guard_attach(&value);
         self.observe_renderer_crash(&value);
@@ -7883,6 +7896,7 @@ include!("dialog.rs");
 include!("front.rs");
 include!("page_action.rs");
 include!("worker_control.rs");
+include!("worker_records.rs");
 include!("discovery.rs");
 include!("window.rs");
 
@@ -7957,6 +7971,7 @@ mod tests {
     include!("command_ownership_test.rs");
     include!("tab_control_lifetime_test.rs");
     include!("worker_listing_test.rs");
+    include!("worker_records_test.rs");
     include!("discovery_test.rs");
 
     #[test]
