@@ -693,6 +693,19 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Media.playerEventsAdded',
       ],
     },
+    'discovery_test.rs': {
+      sent: ['Network.enable', 'Target.getTargets', 'Target.setDiscoverTargets'],
+      events: [
+        'Network.requestWillBeSent',
+        'Target.targetCreated',
+        'Target.targetDestroyed',
+        'Target.targetInfoChanged',
+      ],
+    },
+    'discovery.rs': {
+      sent: ['Target.getTargets', 'Target.setDiscoverTargets'],
+      events: ['Target.targetCreated', 'Target.targetDestroyed', 'Target.targetInfoChanged'],
+    },
     'frame_carrier_test.rs': {
       sent: ['Page.getFrameTree', 'Page.getResourceTree'],
       events: ['Page.frameAttached', 'Page.frameNavigated', 'Runtime.executionContextCreated'],
