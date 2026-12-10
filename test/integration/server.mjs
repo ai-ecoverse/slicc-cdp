@@ -52,6 +52,33 @@ function answer(req, res, pathname, body) {
   if (pathname === '/ping') return text(res, 200, 'pong', { 'access-control-allow-origin': '*' });
   if (pathname === '/blocked') return text(res, 200, 'not-blocked');
   if (pathname === '/api/headers') return headerEcho(req, res);
+  if (pathname === '/worker-message') {
+    const cors = {
+      'access-control-allow-origin': '*',
+      'access-control-allow-methods': 'POST',
+      'access-control-allow-headers': 'authorization, x-worker-message',
+      'cache-control': 'no-store',
+    };
+    if (req.method === 'OPTIONS') return text(res, 204, '', cors);
+    const received =
+      req.method === 'POST' &&
+      body.toString() === 'worker-fixture' &&
+      req.headers.authorization === 'WorkerExample' &&
+      req.headers['x-worker-message'] === 'posted';
+    return text(
+      res,
+      received ? 200 : 400,
+      received ? 'received POST and both headers' : 'unexpected request',
+      cors
+    );
+  }
+  if (pathname === '/worker-settings') {
+    return text(res, 200, req.headers['x-worker-fixture'] === 'on' ? 'marked' : 'unmarked', {
+      'access-control-allow-origin': '*',
+      'access-control-allow-headers': 'x-worker-fixture',
+      'cache-control': 'no-store',
+    });
+  }
   if (pathname === '/slow') return hold(req, res);
   if (pathname === '/api/me') return text(res, 200, req.headers.cookie || 'missing');
   if (pathname === '/api/boot') return text(res, 200, 'booted');

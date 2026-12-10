@@ -49,6 +49,7 @@ export const CHROME_FILES = new Set(
     'guard-persistent',
     'guard-service-worker-chrome',
     'guard-setup-budget',
+    'guard-worker-sessions-chrome',
     'har-chrome',
     'har-receive-limit-chrome',
     'har-tls-chrome',
