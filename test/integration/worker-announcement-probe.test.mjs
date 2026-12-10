@@ -9,52 +9,29 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const PAGE = '<!doctype html><title>probe</title>';
 const body = (base) =>
-  `const ping = () => fetch('${base}/ping', { headers: { authorization: 'probe-value' } }).catch(() => {}); console.log('worker-ran'); ping(); setInterval(ping, 200)`;
-const data = (base) => JSON.stringify(`data:text/javascript,${encodeURIComponent(body(base))}`);
+  `const ping = () => fetch('${base}/ping').catch(() => {}); console.log('worker-ran'); ping(); setInterval(ping, 200)`;
 
 const STARTS = {
   dedicated: () => "window.w = new Worker('/worker.js')",
-  'dedicated-data': (base) => `window.w = new Worker(${data(base)})`,
-  'shared-data': (base) => `window.w = new SharedWorker(${data(base)})`,
+  'dedicated-data': (base) =>
+    `window.w = new Worker(${JSON.stringify(`data:text/javascript,${encodeURIComponent(body(base))}`)})`,
 };
 
-const EXTRA = { 'x-probe-rewritten': '1' };
-
-const WAYS = {
-  interception: [['Network.setRequestInterception', { patterns: [{ urlPattern: '*' }] }]],
-  headers: [['Network.setExtraHTTPHeaders', { headers: EXTRA }]],
-  blocked: [['Network.setBlockedURLs', { urls: ['*/ping'] }]],
-  patterns: [
-    ['Network.setBlockedURLs', { urlPatterns: [{ urlPattern: 'http://*:*/ping', block: true }] }],
-  ],
+const MODES = {
+  'auto-later': { direct: true, later: 'auto' },
+  'related-later': { direct: true, later: 'related' },
+  'auto-later-only': { later: 'auto' },
 };
 
-const RUNS = [
-  ...Object.keys(WAYS).map((way) => ({ kind: 'shared-data', mode: way, way })),
-  ...Object.keys(WAYS).map((way) => ({ kind: 'dedicated-data', mode: way, way, auto: true })),
-  { kind: 'dedicated', mode: 'early-then-auto', later: true },
-  { kind: 'dedicated-data', mode: 'early-then-auto', later: true },
-];
+const FILTER = { waitForDebuggerOnStart: false, filter: [{}] };
 
 function serve() {
-  const seen = { pings: 0, rewritten: 0 };
   const server = createServer((request, response) => {
     const path = new URL(request.url, 'http://host').pathname;
-    const cors = {
-      'access-control-allow-origin': '*',
-      'access-control-allow-headers': 'authorization, x-probe-rewritten',
-      'cache-control': 'no-store',
-    };
-    if (request.method === 'OPTIONS') {
-      response.writeHead(204, cors);
-      response.end();
-      return;
-    }
-    if (path === '/ping') seen.pings += 1;
-    if (request.headers['x-probe-rewritten']) seen.rewritten += 1;
     const script = path.endsWith('.js') ? body(`http://${request.headers.host}`) : undefined;
     response.writeHead(200, {
-      ...cors,
+      'access-control-allow-origin': '*',
+      'cache-control': 'no-store',
       'content-type': script ? 'text/javascript' : 'text/html',
     });
     response.end(script ?? (path === '/ping' ? 'ok' : PAGE));
@@ -62,7 +39,6 @@ function serve() {
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
       resolve({
-        seen,
         url: `http://127.0.0.1:${server.address().port}`,
         close: () => {
           server.closeAllConnections();
@@ -82,8 +58,8 @@ async function connect(url) {
   const pending = new Map();
   const listeners = new Set();
   let next = 0;
-  socket.addEventListener('message', ({ data: text }) => {
-    const message = JSON.parse(text);
+  socket.addEventListener('message', ({ data }) => {
+    const message = JSON.parse(data);
     if (message.id) pending.get(message.id)?.(message);
     else for (const listener of listeners) listener(message);
   });
@@ -101,24 +77,18 @@ async function connect(url) {
   return { listeners, send, close: () => socket.close() };
 }
 
-async function observe(raw, site, label, run) {
+async function observe(raw, site, label, kind, name) {
+  const mode = MODES[name];
   const created = await raw.send('Target.createTarget', { url: `${site.url}/` });
   const pageId = created.result.targetId;
   await sleep(700);
   const attached = await raw.send('Target.attachToTarget', { targetId: pageId, flatten: true });
   const page = attached.result.sessionId;
-  const autoAttach = () =>
-    raw.send(
-      'Target.setAutoAttach',
-      { autoAttach: true, waitForDebuggerOnStart: false, flatten: true, filter: [{}] },
-      page
-    );
-  if (run.auto) await autoAttach();
   const marks = new Map();
   let worker;
   let session;
   let zero;
-  let counted;
+  const named = (url) => (url ? 'named' : 'empty');
   const mark = (event) => {
     if (zero !== undefined && !marks.has(event)) {
       marks.set(event, Math.round(performance.now() - zero));
@@ -126,79 +96,69 @@ async function observe(raw, site, label, run) {
   };
   const reply = (event) => (message) =>
     mark(message.error ? `${event}=error(${message.error.message.slice(0, 60)})` : `${event}=ok`);
-  const enable = async () => {
-    raw.send('Runtime.enable', {}, session).then(reply('Runtime.enable'));
-    raw.send('Network.enable', {}, session).then(reply('Network.enable'));
-    for (const [method, params] of WAYS[run.way] ?? []) {
-      await raw.send(method, params, session).then(reply(method));
-    }
-    counted = { ...site.seen };
-  };
   const direct = async () => {
     const result = await raw.send('Target.attachToTarget', { targetId: worker, flatten: true });
-    reply('attach')(result);
     session = result.result?.sessionId;
-    if (session) await enable();
+    reply('attach')(result);
+    if (!session) return;
+    raw.send('Runtime.enable', {}, session).then(reply('Runtime.enable'));
+    raw.send('Network.enable', {}, session).then(reply('Network.enable'));
   };
   const listener = (message) => {
     const info = message.params?.targetInfo;
     if (message.method === 'Target.targetCreated' && /worker/.test(info.type) && !worker) {
       worker = info.targetId;
       zero = performance.now();
-      mark(info.url ? 'created(named)' : 'created(empty)');
-      if (!run.auto) direct().catch((error) => mark(`attach=threw(${error.message})`));
+      mark(`created(${named(info.url)})`);
+      if (mode.direct) direct().catch((error) => mark(`attach=threw(${error.message})`));
       return;
     }
-    if (message.method === 'Target.targetInfoChanged' && info.targetId === worker && info.url) {
-      mark('NAMED');
+    if (message.method === 'Target.targetInfoChanged' && info.targetId === worker) {
+      mark(`changed(${named(info.url)})`);
       return;
     }
-    if (message.method === 'Target.attachedToTarget' && /worker/.test(info.type)) {
-      if (run.auto && !session) {
-        session = message.params.sessionId;
-        enable().catch((error) => mark(`enable=threw(${error.message})`));
-      }
+    if (message.method === 'Target.attachedToTarget' && info.targetId === worker) {
+      const where = message.sessionId === page ? 'page' : 'root';
+      mark(`attached-${where}(${named(info.url)})`);
       return;
     }
-    if (!session || message.sessionId !== session) return;
-    if (message.method === 'Network.requestIntercepted') {
-      mark('Network.requestIntercepted');
-      raw
-        .send(
-          'Network.continueInterceptedRequest',
-          {
-            interceptionId: message.params.interceptionId,
-            headers: { ...message.params.request.headers, ...EXTRA },
-          },
-          session
-        )
-        .then(reply('Network.continueInterceptedRequest'));
+    if (!message.sessionId || message.sessionId === page) return;
+    const on = message.sessionId === session ? 'direct' : 'other';
+    if (message.method === 'Runtime.executionContextCreated') {
+      const origin = String(message.params.context.origin).replaceAll(site.url, 'ORIGIN');
+      mark(`${on}:context[${origin}]`);
       return;
     }
-    if (/^(Network|Runtime)\./.test(message.method)) mark(message.method);
+    if (/^(Network|Runtime)\./.test(message.method)) mark(`${on}:${message.method}`);
   };
   raw.listeners.add(listener);
-  await raw.send('Runtime.evaluate', { expression: STARTS[run.kind](site.url) }, page);
+  await raw.send('Runtime.evaluate', { expression: STARTS[kind](site.url) }, page);
   await sleep(1000);
-  if (run.later) {
-    mark('autoAttach-requested');
-    await autoAttach();
-  }
-  await sleep(3000);
+  mark('later');
+  const later =
+    mode.later === 'related'
+      ? await raw.send('Target.autoAttachRelated', { targetId: pageId, ...FILTER })
+      : await raw.send(
+          'Target.setAutoAttach',
+          { autoAttach: true, flatten: true, ...FILTER },
+          page
+        );
+  reply('later-reply')(later);
+  await sleep(2500);
+  const targets = await raw.send('Target.getTargets', { filter: [{}] });
+  const found = targets.result?.targetInfos.find((info) => info.targetId === worker);
+  const one = await raw.send('Target.getTargetInfo', { targetId: worker });
   raw.listeners.delete(listener);
-  const after = counted
-    ? `pingsAfter=${site.seen.pings - counted.pings} rewrittenAfter=${site.seen.rewritten - counted.rewritten}`
-    : 'setup-unfinished';
   const timeline = [...marks].map(([event, at]) => `${event}@${at}`).join(' ');
   console.log(
-    `${label} kind=${run.kind} mode=${run.mode} ${after} :: ${timeline || 'no worker target'}`
+    `${label} kind=${kind} mode=${name} listed=${found ? named(found.url) : 'absent'} info=${one.result ? named(one.result.targetInfo.url) : 'error'} :: ${timeline || 'no worker target'}`
   );
   await raw.send('Target.closeTarget', { targetId: pageId });
   await sleep(1200);
 }
 
 for (const version of ['159.0.8154.59', '160.0.8195.19']) {
-  test(`network controls on a worker session on Chrome ${version}`, {
+  test(`late automatic attaching to a worker on Chrome ${version}`, {
     timeout: 300000,
   }, async () => {
     const { executable } = await installBrowser({ version });
@@ -216,8 +176,10 @@ for (const version of ['159.0.8154.59', '160.0.8195.19']) {
         filter: [{}],
       });
       assert.equal(discover.error, undefined);
-      for (const run of RUNS) {
-        await observe(raw, site, `WORKERNET chrome=${version}`, run);
+      for (const name of Object.keys(MODES)) {
+        for (const kind of Object.keys(STARTS)) {
+          await observe(raw, site, `WORKERLATE chrome=${version}`, kind, name);
+        }
       }
     } finally {
       raw?.close();
