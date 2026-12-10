@@ -710,6 +710,20 @@ test('every Rust CLI and client method has an explicit content policy', async ()
       sent: ['Page.getFrameTree', 'Page.getResourceTree'],
       events: ['Page.frameAttached', 'Page.frameNavigated', 'Runtime.executionContextCreated'],
     },
+    'worker_records_test.rs': {
+      sent: [
+        'Browser.getVersion',
+        'Target.detachFromTarget',
+        'Target.getTargetInfo',
+        'Target.getTargets',
+      ],
+      events: [
+        'Log.entryAdded',
+        'Target.attachedToTarget',
+        'Target.targetCreated',
+        'Target.targetInfoChanged',
+      ],
+    },
     'worker_listing_test.rs': {
       sent: [
         'Network.enable',
