@@ -179,6 +179,7 @@ export async function fakeCdp({
     canAccessOpener: false,
     browserContextId: target.browserContextId ?? 'CTX',
     ...(target.parentFrameId ? { parentFrameId: target.parentFrameId } : {}),
+    ...(target.listedParentId ? { parentId: target.listedParentId } : {}),
   });
   const serve = (handler) => (tls ? createSecureServer(tls, handler) : createServer(handler));
   const server = serve((req, res) => {

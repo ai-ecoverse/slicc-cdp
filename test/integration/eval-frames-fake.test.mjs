@@ -851,3 +851,323 @@ test('eval frames fake: requested descendant under an unrequested ordinary OOPIF
     await rm(home, { recursive: true, force: true });
   }
 });
+
+const sliccRoot = 'https://www.sliccy.ai/7/';
+const buster = 'https://framebuster.test';
+const withheldRoot = {
+  frameId: 'TAB',
+  loaderId: null,
+  origin: null,
+  permissionsPolicy: null,
+  toolsAllowed: null,
+  allow: null,
+  srcOrigin: null,
+};
+const rootContent = (call) =>
+  call.target === 'TAB' &&
+  /^(Runtime\.|DOM\.|Page\.createIsolatedWorld|Page\.getPermissionsPolicyState)/.test(call.method);
+const childInstalls = (backend) =>
+  backend.calls.filter(
+    (call) =>
+      call.target === 'CHILD' && call.params?.expression?.startsWith('(() => { const queue = [];')
+  );
+
+async function framebuster(t, url, origin, frames) {
+  const home = await mkdtemp(path.join(tmpdir(), 'slicc-eval-framebuster-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const backend = await evalBackend({ evalCalls: true });
+  t.after(() => backend.close());
+  const child = {
+    targetId: 'CHILD',
+    type: 'iframe',
+    parentFrameId: 'TAB',
+    url,
+    loaderId: 'CL',
+    frame: {
+      id: 'CHILD',
+      parentId: 'TAB',
+      loaderId: 'CL',
+      url,
+      securityOrigin: origin,
+    },
+  };
+  backend.targets.push({ targetId: 'TAB', url: sliccRoot, loaderId: 'L' }, child);
+  await writeFile(
+    path.join(home, 'shim.js'),
+    'globalThis.marker = location.href; send({href: location.href});'
+  );
+  const held = holder(
+    backend.url,
+    ['eval-attach', 'shim.js', '--tab', 'TAB', ...frames.flatMap((value) => ['--frames', value])],
+    home
+  );
+  t.after(() => held.child.kill('SIGKILL'));
+  const ready = await held.event('ready');
+  const call = (loaderId) =>
+    command(
+      backend.url,
+      [
+        'eval',
+        'globalThis.marker',
+        '--tab',
+        'TAB',
+        '--frame',
+        'CHILD',
+        '--attachment',
+        ready.attachmentId,
+        '--loader',
+        loaderId,
+      ],
+      home
+    );
+  const settle = async () => {
+    const seen = backend.calls.filter((item) => item.method === 'Target.getTargets').length;
+    while (backend.calls.filter((item) => item.method === 'Target.getTargets').length < seen + 8)
+      await new Promise((resolve) => setTimeout(resolve, 50));
+  };
+  const stop = async () => {
+    held.child.stdin.end();
+    assert.equal((await held.ended).code, 0);
+  };
+  return { backend, child, held, ready, call, settle, stop };
+}
+
+test('eval frames fake: an explicit origin child of a protected root installs under a withheld root', async (t) => {
+  const { held, call, stop } = await framebuster(t, `${buster}/frame`, buster, [buster]);
+  const installed = await held.event('document-ready', (event) => event.frameId === 'CHILD');
+  assert.equal(installed.parentFrameId, 'TAB');
+  assert.equal(installed.origin, buster);
+  assert.equal(installed.url, `${buster}/frame`);
+  assert.deepEqual(installed.ancestors, [withheldRoot]);
+  const message = await held.event('message', (event) => event.frameId === 'CHILD');
+  assert.deepEqual(message.payload, { href: `${buster}/frame` });
+  assert.deepEqual(message.ancestors, [withheldRoot]);
+  const called = await call(installed.loaderId);
+  assert.equal(called.code, 0, called.stderr);
+  assert.equal(called.stdout.trim(), `${buster}/frame`);
+  await stop();
+});
+
+for (const frames of [[buster], [buster, 'same-origin'], ['same-origin']]) {
+  test(`eval frames fake: the protected root stays refused once and withheld with --frames ${frames.join(' ')}`, async (t) => {
+    const { backend, held, ready, settle, stop } = await framebuster(
+      t,
+      `${buster}/frame`,
+      buster,
+      frames
+    );
+    if (frames.includes(buster))
+      await held.event('document-ready', (event) => event.frameId === 'CHILD');
+    await settle();
+    await stop();
+    const rootEvents = held.events().filter((event) => event.frameId === 'TAB');
+    assert.deepEqual(rootEvents, [
+      {
+        event: 'refused',
+        attachmentId: ready.attachmentId,
+        tab: 'TAB',
+        frameId: 'TAB',
+        reason: 'guard',
+      },
+    ]);
+    const output = held.output().stdout;
+    assert.doesNotMatch(output, /sliccy|\/7\//);
+    for (const event of held.events().filter((item) => item.ancestors))
+      assert.deepEqual(event.ancestors, [withheldRoot]);
+    assert.deepEqual(backend.calls.filter(rootContent), []);
+    assert.equal(childInstalls(backend).length > 0, frames.includes(buster));
+    if (!frames.includes(buster)) {
+      assert.ok(!held.events().some((event) => event.event === 'document-ready'));
+      assert.ok(
+        !backend.calls.some(
+          (item) => item.method === 'Target.attachToTarget' && item.params.targetId === 'CHILD'
+        )
+      );
+    }
+  });
+}
+
+test('eval frames fake: an unlisted child of a protected root gets nothing', async (t) => {
+  const { backend, held, settle, stop } = await framebuster(
+    t,
+    'https://other.test/frame',
+    'https://other.test',
+    [buster]
+  );
+  const refused = await held.event('refused', (event) => event.frameId === 'CHILD');
+  assert.deepEqual(
+    {
+      reason: refused.reason,
+      parentFrameId: refused.parentFrameId,
+      origin: refused.origin,
+    },
+    {
+      reason: 'origin-not-requested',
+      parentFrameId: 'TAB',
+      origin: 'https://other.test',
+    }
+  );
+  await settle();
+  await stop();
+  assert.deepEqual(childInstalls(backend), []);
+  assert.deepEqual(backend.calls.filter(rootContent), []);
+  assert.ok(!held.events().some((event) => ['document-ready', 'message'].includes(event.event)));
+});
+
+for (const [url, frames] of [
+  ['https://vault.sliccy.ai/frame', ['https://vault.sliccy.ai']],
+  ['https://seven.sliccy.ai/os/', ['https://seven.sliccy.ai']],
+  ['https://www.sliccy.ai/frame', ['https://www.sliccy.ai']],
+  ['chrome-extension://abcdefghijklmnopabcdefghijklmnop/frame.html', [buster]],
+]) {
+  test(`eval frames fake: a protected-origin child of a protected root gets nothing: ${url}`, async (t) => {
+    const origin = url.startsWith('chrome-extension:')
+      ? 'chrome-extension://abcdefghijklmnopabcdefghijklmnop'
+      : new URL(url).origin;
+    const { backend, held, settle, stop } = await framebuster(t, url, origin, frames);
+    await settle();
+    await stop();
+    for (const event of held.events().filter((item) => item.frameId === 'CHILD'))
+      assert.deepEqual(
+        {
+          event: event.event,
+          reason: event.reason,
+          parentFrameId: event.parentFrameId,
+        },
+        { event: 'refused', reason: 'guard', parentFrameId: 'TAB' }
+      );
+    assert.ok(
+      !held.events().some((item) => item.frameId === 'CHILD' && item.origin !== null),
+      held.output().stdout
+    );
+    assert.deepEqual(childInstalls(backend), []);
+    assert.deepEqual(backend.calls.filter(rootContent), []);
+    assert.ok(!held.events().some((event) => ['document-ready', 'message'].includes(event.event)));
+    assert.doesNotMatch(held.output().stdout, /sliccy|chrome-extension|\/7\//);
+  });
+}
+
+test('eval frames fake: a framebuster child navigating to an unlisted origin drops its install', async (t) => {
+  const { backend, child, held, call, settle, stop } = await framebuster(
+    t,
+    `${buster}/frame`,
+    buster,
+    [buster]
+  );
+  const installed = await held.event('document-ready', (event) => event.frameId === 'CHILD');
+  assert.equal((await call(installed.loaderId)).code, 0);
+  backend.navigate(child, 'https://other.test/away', 'AWAY');
+  await held.event(
+    'refused',
+    (event) => event.frameId === 'CHILD' && event.reason === 'origin-not-requested'
+  );
+  await settle();
+  for (const loaderId of [installed.loaderId, 'AWAY']) {
+    const stale = await call(loaderId);
+    assert.equal(stale.code, 1);
+    assert.equal(stale.stdout, '');
+    assert.match(stale.stderr, /unavailable or changed|refused/);
+  }
+  await stop();
+  assert.equal(
+    held.events().filter((event) => event.event === 'document-ready').length,
+    1,
+    held.output().stdout
+  );
+  assert.ok(!childInstalls(backend).some((item) => item.params.uniqueContextId?.includes(':AWAY')));
+  assert.deepEqual(backend.calls.filter(rootContent), []);
+});
+
+test('eval frames fake: a child listed with parentId of the protected tab is matched by it and placed under its parentFrameId', async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), 'slicc-eval-framebuster-parent-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const backend = await evalBackend({ evalCalls: true });
+  t.after(() => backend.close());
+  const child = (targetId, parentId) => ({
+    targetId,
+    type: 'iframe',
+    listedParentId: parentId,
+    parentFrameId: 'ROOTF',
+    url: `${buster}/${targetId}`,
+    loaderId: `${targetId}-L`,
+    frame: {
+      id: targetId,
+      parentId: 'ROOTF',
+      loaderId: `${targetId}-L`,
+      url: `${buster}/${targetId}`,
+      securityOrigin: buster,
+    },
+  });
+  backend.targets.push(
+    {
+      targetId: 'TAB',
+      url: sliccRoot,
+      loaderId: 'L',
+      frame: {
+        id: 'ROOTF',
+        url: sliccRoot,
+        securityOrigin: 'https://www.sliccy.ai',
+        loaderId: 'L',
+      },
+    },
+    child('CHILD', 'TAB'),
+    child('ELSEWHERE', 'OTHER')
+  );
+  await writeFile(
+    path.join(home, 'shim.js'),
+    'globalThis.marker = location.href; send({href: location.href});'
+  );
+  const held = holder(
+    backend.url,
+    ['eval-attach', 'shim.js', '--tab', 'TAB', '--frames', buster],
+    home
+  );
+  t.after(() => held.child.kill('SIGKILL'));
+  const ready = await held.event('ready');
+  const installed = await held.event('document-ready', (event) => event.frameId === 'CHILD');
+  assert.equal(installed.parentFrameId, 'ROOTF');
+  assert.deepEqual(installed.ancestors, [{ ...withheldRoot, frameId: 'ROOTF' }]);
+  const called = await command(
+    backend.url,
+    [
+      'eval',
+      'globalThis.marker',
+      '--tab',
+      'TAB',
+      '--frame',
+      'CHILD',
+      '--attachment',
+      ready.attachmentId,
+      '--loader',
+      installed.loaderId,
+    ],
+    home
+  );
+  assert.equal(called.code, 0, called.stderr);
+  assert.equal(called.stdout.trim(), `${buster}/CHILD`);
+  const seen = backend.calls.filter((item) => item.method === 'Target.getTargets').length;
+  while (backend.calls.filter((item) => item.method === 'Target.getTargets').length < seen + 8)
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  held.child.stdin.end();
+  assert.equal((await held.ended).code, 0);
+  assert.ok(!held.events().some((event) => event.frameId === 'ELSEWHERE'));
+  assert.ok(
+    !backend.calls.some(
+      (item) => item.method === 'Target.attachToTarget' && item.params.targetId === 'ELSEWHERE'
+    )
+  );
+  assert.deepEqual(backend.calls.filter(rootContent), []);
+  assert.deepEqual(
+    held.events().filter((event) => event.frameId === 'TAB' || event.frameId === 'ROOTF'),
+    [
+      {
+        event: 'refused',
+        attachmentId: ready.attachmentId,
+        tab: 'TAB',
+        frameId: 'TAB',
+        reason: 'guard',
+      },
+    ]
+  );
+  assert.doesNotMatch(held.output().stdout, /sliccy|\/7\//);
+});

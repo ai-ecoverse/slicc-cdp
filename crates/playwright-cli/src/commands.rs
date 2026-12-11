@@ -1057,6 +1057,16 @@ pub(crate) fn evaluate_source(
     }
     if invocation.flags.contains_key("loader") && !invocation.flags.contains_key("attachment") { return Err("eval: --loader requires --attachment\n".into()); }
     let pages = browser::list_pages(cdp)?;
+    if let Some(tab) = invocation.flags.get("tab").filter(|tab| invocation.flags.contains_key("attachment") && !pages.iter().any(|page| page.target_id == **tab)) {
+        if crate::eval_frames::withheld_record(invocation, tab) && crate::eval_frames::withheld_root(cdp, tab)? {
+            report.tab(tab);
+            report.begin(cdp);
+            let value = crate::eval_frames::evaluate(cdp, invocation, tab, "", expression).or_else(|err| {
+                retry_await(err, expression, |source| crate::eval_frames::evaluate(cdp, invocation, tab, "", source))
+            })?;
+            return Ok(browser::format_eval(&value));
+        }
+    }
     let target = resolve_target(cdp, invocation, state, &pages, false)?;
     report.tab(&target);
     report.begin(cdp);
