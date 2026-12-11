@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { launchBrowser, rawSocket } from './browser.mjs';
+import { cdpProxy } from './cdp-proxy.mjs';
 import { chromeTest as test } from './chrome-policy.mjs';
 import { evalFrameWire } from './eval-frame-wire.mjs';
 import { evalCommand as command, evalHolder as holder } from './eval-support.mjs';
@@ -213,3 +214,276 @@ for (const world of ['main', 'isolated']) {
     }
   });
 }
+
+const rootContent = /^(Runtime\.|DOM\.|Page\.createIsolatedWorld|Page\.getPermissionsPolicyState)/;
+
+async function framebusterChrome(child, frames, run, { local = false } = {}) {
+  const home = await mkdtemp(path.join(tmpdir(), 'slicc-eval-framebuster-chrome-'));
+  const server = createServer((req, res) => {
+    const port = server.address().port;
+    const route = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    res.setHeader('Content-Type', 'text/html');
+    res.end(
+      route === '/7/'
+        ? `<!doctype html><title>slicc-root-secret</title><p>slicc-root-secret</p><iframe id="buster" src="${child(port)}"></iframe>`
+        : `<!doctype html><title>${route}</title><p>${route}</p>`
+    );
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const rootUrl = `http://www.sliccy.ai:${port}/7/`;
+  const sessions = new Map();
+  const attaches = new Map();
+  const rootCalls = [];
+  let rootId;
+  let browser;
+  let raw;
+  let wire;
+  let held;
+  try {
+    browser = await launchBrowser([
+      '--site-per-process',
+      '--host-resolver-rules=MAP *.test 127.0.0.1, MAP *.sliccy.ai 127.0.0.1',
+      '--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable',
+      '--no-proxy-server',
+    ]);
+    raw = await rawSocket(browser.wsUrl);
+    rootId = await raw.open(rootUrl);
+    const expected = new URL(child(port));
+    const placed = async () => {
+      const { sessionId } = await raw.send('Target.attachToTarget', {
+        targetId: rootId,
+        flatten: true,
+      });
+      try {
+        const { frameTree } = await raw.send('Page.getFrameTree', {}, sessionId);
+        const frame = (frameTree.childFrames ?? [])
+          .map((node) => node.frame)
+          .find((item) => String(item.url).startsWith(`${expected.protocol}//${expected.host}`));
+        return frame && { targetId: frame.id, local: true };
+      } finally {
+        await raw.send('Target.detachFromTarget', { sessionId });
+      }
+    };
+    const listed = async () =>
+      local
+        ? await placed()
+        : (await raw.send('Target.getTargets')).targetInfos.find(
+            (info) =>
+              info.type === 'iframe' &&
+              info.parentFrameId === rootId &&
+              String(info.url).startsWith(`${expected.protocol}//${expected.host}`)
+          );
+    const deadline = Date.now() + 20000;
+    let childInfo;
+    while (!(childInfo = await listed())) {
+      if (Date.now() > deadline) throw new Error('framebuster child never placed');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    wire = await cdpProxy(browser.wsUrl, {
+      transform: null,
+      observe(direction, message, connection) {
+        if (direction === 'client' && message.method === 'Target.attachToTarget')
+          attaches.set(`${connection}:${message.id}`, message.params?.targetId);
+        if (direction === 'browser' && message.result?.sessionId) {
+          const target = attaches.get(`${connection}:${message.id}`);
+          if (target) sessions.set(message.result.sessionId, target);
+        }
+        if (direction === 'browser' && message.method === 'Target.attachedToTarget')
+          sessions.set(message.params.sessionId, message.params.targetInfo?.targetId);
+        if (
+          direction === 'client' &&
+          message.sessionId &&
+          sessions.get(message.sessionId) === rootId &&
+          rootContent.test(message.method ?? '')
+        )
+          rootCalls.push(message.method);
+      },
+    });
+    await writeFile(
+      path.join(home, 'shim.js'),
+      'globalThis.marker = location.href; send({href: location.href});'
+    );
+    held = holder(
+      wire.url,
+      [
+        'eval-attach',
+        'shim.js',
+        '--tab',
+        rootId,
+        ...frames(port).flatMap((value) => ['--frames', value]),
+      ],
+      home
+    );
+    const ready = await held.event('ready');
+    const call = (loaderId) =>
+      command(
+        wire.url,
+        [
+          'eval',
+          'globalThis.marker',
+          '--tab',
+          rootId,
+          '--frame',
+          childInfo.targetId,
+          '--attachment',
+          ready.attachmentId,
+          '--loader',
+          loaderId,
+        ],
+        home
+      );
+    await run({ held, ready, raw, port, rootId, child: childInfo, call });
+    held.child.stdin.end();
+    assert.equal((await held.ended).code, 0);
+    const rootEvents = held.events().filter((event) => event.frameId === rootId);
+    assert.deepEqual(rootEvents, [
+      {
+        event: 'refused',
+        attachmentId: ready.attachmentId,
+        tab: rootId,
+        frameId: rootId,
+        reason: 'guard',
+      },
+    ]);
+    assert.doesNotMatch(held.output().stdout, /sliccy|slicc-root-secret|\/7\//);
+    for (const event of held.events().filter((item) => item.ancestors))
+      assert.deepEqual(event.ancestors, [
+        {
+          frameId: rootId,
+          loaderId: null,
+          origin: null,
+          permissionsPolicy: null,
+          toolsAllowed: null,
+          allow: null,
+          srcOrigin: null,
+        },
+      ]);
+    assert.deepEqual(rootCalls, []);
+  } finally {
+    held?.child.kill('SIGKILL');
+    await wire?.close();
+    raw?.close();
+    await browser?.close();
+    await new Promise((resolve) => server.close(resolve));
+    await rm(home, { recursive: true, force: true });
+  }
+}
+
+const settleChrome = () => new Promise((resolve) => setTimeout(resolve, 3000));
+
+test('eval frames Chrome: an explicit origin child of a protected root installs under a withheld root', {
+  timeout: 180000,
+}, async () => {
+  await framebusterChrome(
+    (port) => `http://framebuster.test:${port}/frame`,
+    (port) => [`http://framebuster.test:${port}`],
+    async ({ held, port, rootId, child, call }) => {
+      const installed = await held.event(
+        'document-ready',
+        (event) => event.frameId === child.targetId
+      );
+      assert.equal(installed.parentFrameId, rootId);
+      assert.equal(installed.origin, `http://framebuster.test:${port}`);
+      const message = await held.event('message', (event) => event.frameId === child.targetId);
+      assert.equal(message.payload.href, `http://framebuster.test:${port}/frame`);
+      const called = await call(installed.loaderId);
+      assert.equal(called.code, 0, called.stderr);
+      assert.equal(called.stdout.trim(), `http://framebuster.test:${port}/frame`);
+    }
+  );
+});
+
+test('eval frames Chrome: the protected root stays refused once and withheld, and same-origin installs nothing', {
+  timeout: 180000,
+}, async () => {
+  await framebusterChrome(
+    (port) => `http://framebuster.test:${port}/frame`,
+    () => ['same-origin'],
+    async ({ held }) => {
+      await settleChrome();
+      assert.ok(
+        !held.events().some((event) => ['document-ready', 'message'].includes(event.event))
+      );
+    }
+  );
+});
+
+test('eval frames Chrome: an unlisted child of a protected root gets nothing', {
+  timeout: 180000,
+}, async () => {
+  await framebusterChrome(
+    (port) => `http://other.test:${port}/frame`,
+    (port) => [`http://framebuster.test:${port}`],
+    async ({ held, child }) => {
+      await held.event(
+        'refused',
+        (event) => event.frameId === child.targetId && event.reason === 'origin-not-requested'
+      );
+      await settleChrome();
+      assert.ok(
+        !held.events().some((event) => ['document-ready', 'message'].includes(event.event))
+      );
+    }
+  );
+});
+
+test('eval frames Chrome: a protected-origin child of a protected root gets nothing', {
+  timeout: 180000,
+}, async () => {
+  await framebusterChrome(
+    (port) => `http://vault.sliccy.ai:${port}/frame`,
+    (port) => [`http://vault.sliccy.ai:${port}`],
+    async ({ held, raw, child }) => {
+      assert.ok(
+        !(await raw.send('Target.getTargets')).targetInfos.some(
+          (info) => info.targetId === child.targetId
+        )
+      );
+      await settleChrome();
+      assert.ok(
+        !held.events().some((event) => ['document-ready', 'message'].includes(event.event))
+      );
+      for (const event of held.events().filter((item) => item.frameId === child.targetId)) {
+        assert.equal(event.reason, 'guard');
+        assert.equal(event.origin, null);
+      }
+    },
+    { local: true }
+  );
+});
+
+test('eval frames Chrome: a framebuster child navigating to an unlisted origin drops its install', {
+  timeout: 180000,
+}, async () => {
+  await framebusterChrome(
+    (port) => `http://framebuster.test:${port}/frame`,
+    (port) => [`http://framebuster.test:${port}`],
+    async ({ held, raw, port, child, call }) => {
+      const installed = await held.event(
+        'document-ready',
+        (event) => event.frameId === child.targetId
+      );
+      assert.equal((await call(installed.loaderId)).code, 0);
+      const { sessionId } = await raw.send('Target.attachToTarget', {
+        targetId: child.targetId,
+        flatten: true,
+      });
+      await raw.send('Page.navigate', { url: `http://other.test:${port}/away` }, sessionId);
+      const deadline = Date.now() + 20000;
+      let stale;
+      do {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        stale = await call(installed.loaderId);
+      } while (stale.code === 0 && Date.now() < deadline);
+      assert.equal(stale.code, 1, stale.stdout);
+      await settleChrome();
+      assert.equal(
+        held.events().filter((event) => event.event === 'document-ready').length,
+        1,
+        held.output().stdout
+      );
+      assert.ok(!held.events().some((event) => String(event.url ?? '').includes('/away')));
+    }
+  );
+});

@@ -36,13 +36,14 @@ pub(crate) fn hold(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation) 
     let early = invocation.flags.contains_key("early");
     let (same_origin, origins) = crate::eval_frames::origins(invocation).unwrap();
     let cross_origin = (same_origin || !origins.is_empty()) && cdp.eval_attach_cross_origin_available();
-    let mut holder = Holder { lease: &lease, scope, source, world, early, same_origin, origins, cross_origin, active: BTreeMap::new(), observed: BTreeSet::new(), tabs: BTreeMap::new(), refused: Refusals::default(), key: format!("__slicc_{}", lease.id.replace('-', "_")), invocation, state, id: &lease.id };
+    let mut holder = Holder { lease: &lease, scope, source, world, early, same_origin, origins, cross_origin, active: BTreeMap::new(), observed: BTreeSet::new(), tabs: BTreeMap::new(), withheld: BTreeMap::new(), refused: Refusals::default(), key: format!("__slicc_{}", lease.id.replace('-', "_")), invocation, state, id: &lease.id };
     let result = holder.run(cdp, &lease);
     for tab in holder.tabs.values() {
         if early { cdp.eval_attach_early_stop(&tab.session); }
         stop_children(cdp, tab);
         cdp::detach(cdp, &tab.session);
     }
+    for tab in holder.withheld.values() { stop_children(cdp, tab); }
     let reason = result.as_deref().unwrap_or("error");
     let finished = lease.finish(reason).and_then(emit);
     match result.and(finished.map(|_| String::new())) { Ok(_) => Output::ok(""), Err(message) => Output::err(message) }
@@ -77,6 +78,10 @@ struct Tab {
 }
 
 impl Tab {
+    fn fresh(target: &str, session: String, seen: usize) -> Tab {
+        Tab { target: target.to_string(), children: BTreeMap::new(), session, seen, root_loader: String::new(), recovery: Recovery::default(), finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), reattempts: BTreeMap::new(), snapshot: seen, moved: false, ended: BTreeSet::new(), installed: None }
+    }
+
     fn rollback(&mut self, previous: Option<&str>, unique: &str) -> bool {
         previous.is_some_and(|loader| !loader.is_empty()) && self.reattempt(previous, unique)
     }
@@ -118,6 +123,7 @@ struct Holder<'a> {
     active: BTreeMap<String, Value>,
     observed: BTreeSet<String>,
     tabs: BTreeMap<String, Tab>,
+    withheld: BTreeMap<String, Tab>,
     refused: Refusals,
     key: String,
     invocation: &'a Invocation,
@@ -191,6 +197,14 @@ impl Holder<'_> {
                 self.tabs.insert(target, tab);
                 result?;
             }
+            let roots: Vec<_> = self.withheld.keys().cloned().collect();
+            for target in roots {
+                let mut tab = self.withheld.remove(&target).unwrap();
+                match self.withheld_tick(cdp, &target, &mut tab) {
+                    Ok(false) => stop_children(cdp, &tab),
+                    kept => { self.withheld.insert(target, tab); kept?; }
+                }
+            }
             self.active.retain(|key, _| self.observed.contains(key));
             lease.publish(self.active.values().cloned().collect())?;
             cdp.pump(Instant::now() + Duration::from_millis(100))?;
@@ -219,6 +233,7 @@ impl Holder<'_> {
             if self.tabs.contains_key(&target) { continue }
             let info = cdp.call("Target.getTargetInfo", json!({"targetId":target}), None);
             if !info.is_ok_and(|info| info["targetInfo"]["type"] == "page" && info["targetInfo"].get("parentFrameId").is_none()) {
+                self.release_withheld(cdp, &target);
                 self.refuse_guard(&target, None)?;
                 continue;
             }
@@ -236,11 +251,54 @@ impl Holder<'_> {
                 Ok(session)
             });
             match attached {
-                Ok(session) => { self.tabs.insert(target.clone(), Tab { target: target.clone(), children: BTreeMap::new(), session, seen, root_loader: String::new(), recovery: Recovery::default(), finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), reattempts: BTreeMap::new(), snapshot: seen, moved: false, ended: BTreeSet::new(), installed: None }); }
-                Err(_) => self.refuse_guard(&target, None)?,
+                Ok(session) => {
+                    self.release_withheld(cdp, &target);
+                    self.tabs.insert(target.clone(), Tab::fresh(&target, session, seen));
+                }
+                Err(_) => {
+                    self.refuse_guard(&target, None)?;
+                    if matches!(&self.scope, Scope::Tab(_)) && !self.origins.is_empty() && cdp.is_protected_target(&target) {
+                        self.withheld.entry(target.clone()).or_insert_with(|| Tab::fresh(&target, String::new(), cdp.events().len()));
+                    } else { self.release_withheld(cdp, &target); }
+                }
             }
         }
         Ok(())
+    }
+
+    fn release_withheld(&mut self, cdp: &mut Cdp, target: &str) {
+        if let Some(tab) = self.withheld.remove(target) { stop_children(cdp, &tab); }
+    }
+
+    fn withheld_tick(&mut self, cdp: &mut Cdp, target: &str, tab: &mut Tab) -> Result<bool, String> {
+        let listed = match cdp.call("Target.getTargets", json!({}), None) {
+            Err(message) if cdp::transport_error(&message) => return Err(message),
+            listed => listed.ok().and_then(|value| value["targetInfos"].as_array().cloned()),
+        };
+        let Some(infos) = listed else { return Ok(true) };
+        if !infos.iter().any(|info| info["targetId"] == target && info["type"] == "page" && info.get("parentFrameId").is_none()) { return Ok(false) }
+        prune_children(cdp, tab, &infos);
+        let stray: Vec<_> = tab.children.keys().filter(|id| !infos.iter().any(|info| info["targetId"] == id.as_str() && crate::eval_frames::withheld_child(info, target))).cloned().collect();
+        for id in stray {
+            if let Some(child) = tab.children.remove(&id) { stop_children(cdp, &child); cdp::detach(cdp, &child.session); }
+        }
+        let parents: BTreeSet<_> = infos.iter().filter(|info| crate::eval_frames::withheld_child(info, target)).filter_map(|info| info["parentFrameId"].as_str()).map(str::to_owned).collect();
+        for parent in parents {
+            let chain = [crate::eval_frames::Document::withheld_root(target, &parent)];
+            match crate::eval_frames::verify(cdp, &chain) {
+                Err(message) if cdp::transport_error(&message) => return Err(message),
+                Err(_) => return Ok(false),
+                Ok(()) => {}
+            }
+            let scoped: Vec<_> = infos.iter().filter(|info| info["parentFrameId"] != parent.as_str() || crate::eval_frames::withheld_child(info, target)).cloned().collect();
+            let root = chain[0].frame.clone();
+            self.remote(cdp, target, tab, &root, &chain, &mut Visit { infos: &scoped, ..Default::default() })?;
+        }
+        Ok(true)
+    }
+
+    fn same_origin(&self, chain: &[crate::eval_frames::Document], origin: &str) -> bool {
+        self.same_origin && !chain[0].is_withheld() && origin == chain[0].text("securityOrigin")
     }
 
     fn tick(&mut self, cdp: &mut Cdp, target: &str, tab: &mut Tab) -> Result<(), String> {
@@ -300,7 +358,7 @@ impl Holder<'_> {
         let child = !ancestors.is_empty();
         visit.named |= child;
         let origin = text(frame, "securityOrigin");
-        let requested = !child || self.same_origin && origin == chain[0].text("securityOrigin") || self.origins.iter().any(|wanted| wanted == origin);
+        let requested = !child || self.same_origin(&chain, origin) || self.origins.iter().any(|wanted| wanted == origin);
         let withheld_here = child && crate::eval_frames::positive_origin(cdp, &frame["securityOrigin"]);
         let reason = if child && (visit.locked || withheld_here || cdp.document_locked(&tab.session) || crate::eval_frames::verify(cdp, &chain).is_err()) { Some("guard") }
             else if !requested { Some("origin-not-requested") }
@@ -357,7 +415,7 @@ impl Holder<'_> {
                 }
                 continue;
             }
-            let requested = self.same_origin && origin == chain[0].text("securityOrigin") || self.origins.contains(&origin);
+            let requested = self.same_origin(chain, &origin) || self.origins.contains(&origin);
             if origin != chain[0].text("securityOrigin") && !self.cross_origin {
                 self.refuse_document(target, &seed, chain, "blocked", if requested { crate::eval_frames::UNAVAILABLE } else { "origin-not-requested" })?;
                 continue;
@@ -368,7 +426,7 @@ impl Holder<'_> {
                 cdp::attach(cdp, id).and_then(|session| {
                     let enabled = ["Page.enable", "Runtime.enable", "Network.enable"].iter().try_for_each(|method| cdp.call(method, json!({}), Some(&session)).map(|_| ()));
                     if let Err(message) = enabled { cdp::detach(cdp, &session); return Err(message) }
-                    Ok(Tab { target: id.to_string(), children: BTreeMap::new(), session, seen, root_loader: String::new(), recovery: Recovery::default(), finish_early: false, contexts: BTreeMap::new(), attempted: BTreeMap::new(), retries: BTreeMap::new(), reattempts: BTreeMap::new(), snapshot: seen, moved: false, ended: BTreeSet::new(), installed: None })
+                    Ok(Tab::fresh(id, session, seen))
                 })
             };
             match opened {
@@ -416,7 +474,8 @@ impl Holder<'_> {
 
     fn event_fields(&self, cdp: &mut Cdp, mut event: Value, chain: &[crate::eval_frames::Document]) -> Result<Value, String> {
         if chain.len() > 1 {
-            let evidence: Vec<_> = chain.iter().enumerate().map(|(index, document)| document.evidence(cdp, index.checked_sub(1).map(|index| &chain[index]))).collect();
+            let framed = chain[0].is_withheld_root();
+            let evidence: Vec<_> = chain.iter().enumerate().map(|(index, document)| document.evidence(cdp, index.checked_sub(1).filter(|_| !framed).map(|index| &chain[index]))).collect();
             let child = evidence.last().unwrap();
             for key in ["origin", "permissionsPolicy", "toolsAllowed", "allow", "srcOrigin"] { event[key] = child[key].clone(); }
             event["parentFrameId"] = json!(chain[chain.len() - 2].text("id"));

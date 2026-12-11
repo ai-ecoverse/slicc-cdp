@@ -30,13 +30,24 @@ impl Document {
         Document { target: target.to_string(), session: String::new(), frame: json!({"id":target,"parentId":parent,"withheld":true}) }
     }
 
+    pub(crate) fn withheld_root(target: &str, frame: &str) -> Document {
+        Document { target: target.to_string(), session: String::new(), frame: json!({"id":frame,"withheld":true,"root":true}) }
+    }
+
+    pub(crate) fn is_withheld_root(&self) -> bool {
+        self.is_withheld() && self.frame["root"] == true && self.frame.as_object().is_some_and(|frame| frame.len() == 3) && !self.text("id").is_empty()
+    }
+
     pub(crate) fn withheld_local(target: &str, session: &str, frame: &Value) -> Document {
         Document { target: target.to_string(), session: session.to_string(), frame: json!({"id":frame["id"],"parentId":frame["parentId"],"loaderId":frame["loaderId"],"withheld":true,"local":true}) }
     }
 
-    fn is_withheld(&self) -> bool { self.frame["withheld"] == true }
+    pub(crate) fn is_withheld(&self) -> bool { self.frame["withheld"] == true }
 
     pub(crate) fn verify(&self, cdp: &mut Cdp) -> Result<(), String> {
+        if self.is_withheld() && self.frame["root"] == true {
+            return if self.is_withheld_root() && withheld_root(cdp, &self.target)? { Ok(()) } else { Err("eval-attach: document changed\n".into()) };
+        }
         if self.is_withheld() && self.frame["local"] == true {
             if cdp.eval_attach_placement(&self.session, self.text("id"), self.text("parentId"), self.text("loaderId"))? != crate::cdp::FramePlacement::WithheldOwnOrigin {
                 return Err("eval-attach: document changed\n".into());
@@ -76,6 +87,25 @@ impl Document {
 }
 
 
+
+pub(crate) fn withheld_root(cdp: &mut Cdp, target: &str) -> Result<bool, String> {
+    if target.is_empty() || !cdp.is_protected_target(target) && !cdp.target_protected(target, false)? { return Ok(false) }
+    let info = cdp.call("Target.getTargetInfo", json!({"targetId":target}), None)?;
+    let info = &info["targetInfo"];
+    Ok(info["targetId"] == target && info["type"] == "page" && info.get("parentFrameId").is_none() && cdp.is_protected_target(target))
+}
+
+pub(crate) fn withheld_record(invocation: &Invocation, target: &str) -> bool {
+    let Some(frame) = invocation.flags.get("frame") else { return false };
+    crate::eval_lease::context(invocation, target, frame).is_ok_and(|installed| {
+        installed["chain"][0]["target"] == target && Document { target: target.to_string(), session: String::new(), frame: installed["chain"][0]["frame"].clone() }.is_withheld_root()
+    })
+}
+
+pub(crate) fn withheld_child(info: &Value, target: &str) -> bool {
+    info["type"] == "iframe" && info["parentFrameId"].as_str().is_some_and(|parent| !parent.is_empty())
+        && info.get("parentId").map_or(info["parentFrameId"] == target, |parent| parent == target)
+}
 
 pub(crate) fn positive_origin(cdp: &Cdp, value: &Value) -> bool {
     value.as_str().is_some_and(|text| url::Url::parse(text).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) && cdp.guard().url(text))
@@ -129,6 +159,12 @@ pub(crate) fn evaluate(cdp: &mut Cdp, invocation: &Invocation, target: &str, ses
         let mut current_session = session.to_string();
         for entry in frames {
             let owner = entry["target"].as_str().ok_or("eval: invalid attachment owner\n")?;
+            if entry["frame"]["withheld"] == true && entry["frame"]["root"] == true {
+                let root = Document { target: owner.to_string(), session: String::new(), frame: entry["frame"].clone() };
+                if !chain.is_empty() || owner != target || !session.is_empty() || !root.is_withheld_root() { return Err("eval: attachment ancestor changed\n".into()) }
+                chain.push(root);
+                continue;
+            }
             if entry["frame"]["withheld"] == true && entry["frame"]["local"] == true {
 
                 if owner != current_target || chain.last().is_none_or(|parent: &Document| entry["frame"]["parentId"] != parent.text("id")) {
@@ -148,7 +184,9 @@ pub(crate) fn evaluate(cdp: &mut Cdp, invocation: &Invocation, target: &str, ses
             }
             if owner != current_target {
                 let info = cdp.call("Target.getTargetInfo", json!({"targetId":owner}), None)?;
-                if info["targetInfo"]["type"] != "iframe" || chain.last().is_none_or(|parent: &Document| info["targetInfo"]["parentFrameId"] != parent.text("id")) {
+                let under_root = chain.len() == 1 && chain[0].is_withheld_root();
+                if info["targetInfo"]["type"] != "iframe" || chain.last().is_none_or(|parent: &Document| info["targetInfo"]["parentFrameId"] != parent.text("id"))
+                    || under_root && !withheld_child(&info["targetInfo"], target) {
                     return Err("eval: attachment ancestor changed\n".into());
                 }
                 current_session = crate::cdp::attach(cdp, owner)?;
@@ -157,6 +195,7 @@ pub(crate) fn evaluate(cdp: &mut Cdp, invocation: &Invocation, target: &str, ses
             }
             chain.push(Document { session: current_session.clone(), target: owner.to_string(), frame: entry["frame"].clone() });
         }
+        if current_session.is_empty() { return Err("eval: attachment document is unavailable or changed\n".into()) }
         verify(cdp, &chain)?;
         let context = installed["context"].as_str().ok_or("eval: invalid attachment context\n")?;
         cdp.call("Runtime.enable", json!({}), Some(&current_session))?;
