@@ -35,6 +35,10 @@ path = "../../test/integration/guard-domain-premise.rs"
 name = "browsers-discovery-cache"
 path = "../../test/integration/browsers-discovery-cache.rs"
 
+[[test]]
+name = "public-api"
+path = "../../test/integration/public-api.rs"
+
 [features]
 dial-guard = []
 playwright-tab-commands = []

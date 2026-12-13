@@ -20,6 +20,15 @@ test('each published crate gets its README from its section of the root README',
     assert.ok(text.length > 400, `${name} README is short`);
   }
   assert.match(crateReadme(readme, 'slicc-cdp-client'), /^## Fetch interception$/m);
+  const client = crateReadme(readme, 'slicc-cdp-client');
+  assert.match(client, /^## API changes in 2\.x$/m);
+  assert.match(
+    client,
+    /`resolve::describe` and `resolve::announce` take only the choice since 2\.13\.0/
+  );
+  assert.match(client, /`sanitize::redact_query_string` was private from 2\.13\.0 to 2\.16\.0/);
+  assert.match(client, /^## Testing against a CDP stub$/m);
+  assert.match(client, /^cdp-client = \{ package = "slicc-cdp-client", version = "2" \}$/m);
 });
 
 test('the crate READMEs are generated, not tracked', () => {

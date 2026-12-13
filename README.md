@@ -77,10 +77,24 @@ More examples are available in the [archived command reference](https://github.c
 The Chrome DevTools Protocol connection behind `playwright-cli` and `curlwright`. One browser WebSocket, flat sessions, and a guard that keeps seven's origins out of reach.
 
 ```
-cdp-client = { package = "slicc-cdp-client", version = "1" }
+cdp-client = { package = "slicc-cdp-client", version = "2" }
 ```
 
 `cdp_client::resolve` picks the browser for both CLIs: `resolve(cdp, env, &mut finder)` walks the order from [Finding a browser](https://github.com/ai-ecoverse/slicc-cdp#finding-a-browser) and returns the endpoint, the step that chose it, and a trail of the steps passed over; `describe` and `not_found` print them, and `CONNECT_ORDER`, `CDP_FORMS` and `CDP_REPORT` are the help text both CLIs show.
+
+#### API changes in 2.x
+
+CI runs `cargo-semver-checks` against the last release on crates.io, so a public API break fails unless its commit declares it with a `BREAKING CHANGE:` footer and the release is a major one. Against 2.12.2 it finds these breaks inside 2.x, all from 2.13.0:
+
+- `resolve::describe` and `resolve::announce` take only the choice since 2.13.0. Their `full_urls: bool` argument is gone, and the endpoint is always shown through `sanitize::redact_url`, as `false` did. Write `describe(&choice)` for `describe(&choice, false)` and `announce(&choice)` for `announce(&choice, false)`. For the full endpoint that `true` gave, build the line yourself: `format!("* CDP {} (via {})\n", resolve::endpoint(&choice.start), choice.rule.label())`. The two-argument forms stay gone: Rust has no overloading, so bringing them back would break every caller built against 2.13.0 to 2.16.0.
+- `sanitize::redact_query_string` was private from 2.13.0 to 2.16.0. It is public again in the release after 2.16.0 and behaves as it did in 2.12.2: `redact_query_string("id_token=eyJ&state=x")` is `"id_token=…&state=…"`.
+
+#### Testing against a CDP stub
+
+The client checks pages through CDP sessions of its own. To guard a page target it attaches with `Target.attachToTarget` (`flatten: true`) and sends on that guard session `Inspector.enable`, `Fetch.enable`, `Network.enable`, `Network.setBypassServiceWorker`, `Page.enable` and `Runtime.enable`, then `Page.getFrameTree`. An error reply to one of the first four makes the client treat the target as protected; `Page.enable` and `Runtime.enable` may fail or time out. A stub that stands in for Chrome in tests has to do two things Chrome does:
+
+- Send each `Page` event to every session on the target that sent `Page.enable`, not only to the session whose command caused it. Once `Page.enable` has succeeded on the guard session, the client takes the target's current document (frame `id`, `loaderId`, `url`, `securityOrigin`, `unreachableUrl`) only from a main-frame `Page.frameNavigated` on the guard session, and reads `Page.frameStartedNavigating` only there too. A `Page.frameNavigated` on any other session only counts when it shows a protected origin. On the session it is given, `Cdp::wait_load_since` waits for a `Page.frameNavigated` to a URL other than `about:blank` followed by a `Page.loadEventFired` or a `Page.lifecycleEvent` named `load`, and `Cdp::wait_load` for the load event alone unless a `Runtime.evaluate` of `document.readyState` on that session answers anything but `loading` or `interactive`; without those events each waits 15 seconds.
+- Answer `Page.getFrameTree` on every session, the client's own included, with a `frameTree` whose `frame` carries the current `id`, `loaderId`, `url` and `securityOrigin`. Before a command that reads or runs page content, such as `Runtime.evaluate`, `DOM.getDocument` or `Page.captureScreenshot`, the client reads the frame tree again and waits at most 2 seconds for each read. For the content commands of the `Runtime`, `DOM`, `CSS`, `DOMSnapshot`, `Accessibility` and `Input` domains and for `Page.captureScreenshot`, `Page.printToPDF` and `Page.startScreencast`, it also lists targets with `Target.getTargets` first. With no answer, an error or no `frameTree.frame`, it refuses the command, usually with `slicc: refused: slicc could not finish checking this target, so it left it alone; the browser may not answer the check`.
 
 #### Worker session limits
 

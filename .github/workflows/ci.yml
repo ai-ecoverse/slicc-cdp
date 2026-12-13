@@ -25,6 +25,10 @@ jobs:
     uses: ai-ecoverse/slicc-shared-web/.github/workflows/pipeline.yml@v3.12.0
     secrets: inherit
     with:
+      lint: |
+        npm run lint
+        # renovate: datasource=crate depName=cargo-semver-checks
+        SEMVER_CHECKS=0.52.0 node scripts/public-api.mjs
       test-glob: test/integration/*.test.mjs
       windows-test: |
         rustup toolchain install
