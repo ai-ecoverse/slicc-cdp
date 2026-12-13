@@ -30,6 +30,22 @@ jobs:
         # renovate: datasource=crate depName=cargo-semver-checks
         SEMVER_CHECKS=0.52.0 node scripts/public-api.mjs
       test-glob: test/integration/*.test.mjs
+      test-model: select
+      test-model-always: |
+        test/integration/bb-*-setup.test.mjs
+        test/integration/catalog-parity.test.mjs
+        test/integration/chrome-proof.test.mjs
+        test/integration/ci-file-manifest.test.mjs
+        test/integration/cli-symlink.test.mjs
+        test/integration/content-inventory.test.mjs
+        test/integration/crate-readmes.test.mjs
+        test/integration/landing-vendor.test.mjs
+        test/integration/macos-release-retry.test.mjs
+        test/integration/publish-crates.test.mjs
+        test/integration/release-checksums.test.mjs
+        test/integration/snapshot-shadow-refs.test.mjs
+        test/integration/test-model.test.mjs
+        test/integration/workflows.test.mjs
       windows-test: |
         rustup toolchain install
         cargo test --locked -p slicc-cdp --lib -- har:: | Tee-Object -Variable har
