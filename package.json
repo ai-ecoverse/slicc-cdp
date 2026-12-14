@@ -79,6 +79,6 @@
     "@ai-ecoverse/wasm-tls-engine": "4.3.0-2",
     "@biomejs/biome": "2.6.10",
     "lefthook": "2.3.2",
-    "semantic-release": "26.0.1"
+    "semantic-release": "26.0.2"
   }
 }
