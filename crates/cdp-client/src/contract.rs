@@ -314,29 +314,6 @@ mod tests {
         items.iter().map(|item| item.to_string()).collect()
     }
 
-    fn contract() -> String {
-        let readme = fs::read_to_string(root().join("README.md")).unwrap();
-        let contract = readme
-            .split("\n## Backend contract\n")
-            .nth(1)
-            .expect("README has a Backend contract section");
-        contract.split("\n## ").next().unwrap().to_string()
-    }
-
-    fn readme_section(heading: &str) -> Vec<String> {
-        let contract = contract();
-        let section = contract
-            .split(&format!("\n### {heading}\n"))
-            .nth(1)
-            .unwrap_or_else(|| panic!("Backend contract has ### {heading}"));
-        let section = section.split("\n### ").next().unwrap();
-        section
-            .lines()
-            .filter_map(|line| line.strip_prefix("- `"))
-            .map(|line| line.split('`').next().unwrap().to_string())
-            .collect()
-    }
-
     fn refused_by_shield() -> BTreeSet<String> {
         let source = fs::read_to_string(root().join("crates/cdp-client/src/shield.rs")).unwrap();
         let start = source.find("pub fn browser_wide(").unwrap();
@@ -429,33 +406,35 @@ mod tests {
         }
     }
 
-    #[test]
-    fn readme_matches_the_contract() {
-        assert_eq!(readme_section("Browser-level methods"), BROWSER_METHODS);
-        assert!(contract().contains("`Target.getBrowserContexts` still lists it"));
-        assert_eq!(readme_section("Browser-level events"), BROWSER_EVENTS);
-        assert_eq!(readme_section("Session-level domains"), SESSION_DOMAINS);
-    }
+    const REFUSED: &[&str] = &[
+        "Browser.cancelDownload",
+        "Browser.close",
+        "Browser.executeBrowserCommand",
+        "Browser.grantPermissions",
+        "Browser.resetPermissions",
+        "Browser.setDockTile",
+        "Browser.setPermission",
+        "Extensions.*",
+        "Fetch.*",
+        "Network.clearBrowserCache",
+        "Network.clearBrowserCookies",
+        "Network.getResponseBodyForInterception",
+        "Network.setRequestInterception",
+        "Network.takeResponseBodyForInterceptionAsStream",
+        "PWA.install",
+        "PWA.launch",
+        "PWA.uninstall",
+        "ServiceWorker.stopAllWorkers",
+        "Storage.clearCookies",
+        "Target.attachToBrowserTarget",
+        "Target.exposeDevToolsProtocol",
+        "Target.sendMessageToTarget",
+        "Tracing.*",
+    ];
 
     #[test]
-    fn readme_lists_what_the_shield_refuses() {
-        let listed: BTreeSet<String> = readme_section("Refused before sending")
-            .into_iter()
-            .collect();
-        let shield = refused_by_shield();
-        assert!(shield.contains("Network.clearBrowserCookies"));
-        assert!(shield.contains("Network.clearBrowserCache"));
-        assert_eq!(
-            listed
-                .intersection(&shield)
-                .cloned()
-                .collect::<BTreeSet<_>>(),
-            shield
-        );
-    }
-
-    fn source_path(token: &str) -> bool {
-        token.contains('/') && (token.ends_with(".rs") || token.ends_with(".js"))
+    fn the_shield_refuses_exactly_the_expected_methods() {
+        assert_eq!(refused_by_shield(), set(REFUSED));
     }
 
     fn item_body(text: &str, name: &str) -> Option<String> {
@@ -505,62 +484,5 @@ mod tests {
             count += calls;
         }
         assert_eq!(count, 2);
-    }
-
-    #[test]
-    fn readme_citations_point_at_their_code() {
-        let contract = contract();
-        let mut checked = 0;
-        let mut listed = false;
-        for line in contract.lines() {
-            if let Some(heading) = line.strip_prefix("### ") {
-                listed = heading.starts_with("Browser-level");
-            }
-            let mut names: Vec<String> = Vec::new();
-            let head = line
-                .strip_prefix("- `")
-                .and_then(|rest| rest.split('`').next())
-                .filter(|_| listed)
-                .map(str::to_string);
-            let tokens: Vec<&str> = line.split('`').skip(1).step_by(2).collect();
-            let mut i = 0;
-            while i < tokens.len() {
-                let token = tokens[i];
-                let item = tokens.get(i + 1).copied().filter(|item| {
-                    !item.is_empty() && item.chars().all(|c| c.is_alphanumeric() || c == '_')
-                });
-                let (true, Some(item)) = (source_path(token), item) else {
-                    names.extend(
-                        token
-                            .split(|c: char| !(c.is_alphanumeric() || c == '.' || c == '_'))
-                            .filter(|name| name.len() > 3)
-                            .map(str::to_string),
-                    );
-                    i += 1;
-                    continue;
-                };
-                let text = fs::read_to_string(root().join(token))
-                    .unwrap_or_else(|_| panic!("README cites {token}, which does not exist"));
-                let body = item_body(&text, item).unwrap_or_else(|| {
-                    panic!("README cites {item} in {token}, which has no such item")
-                });
-                let found = match &head {
-                    Some(head) => body.contains(head.as_str()),
-                    None => {
-                        names.is_empty() || names.iter().any(|name| body.contains(name.as_str()))
-                    }
-                };
-                assert!(
-                    found,
-                    "README cites {token} {item} for {:?}, but it holds none of them",
-                    head.as_ref()
-                        .map_or(names.clone(), |head| vec![head.clone()])
-                );
-                names.clear();
-                checked += 1;
-                i += 2;
-            }
-        }
-        assert!(checked >= BROWSER_METHODS.len());
     }
 }

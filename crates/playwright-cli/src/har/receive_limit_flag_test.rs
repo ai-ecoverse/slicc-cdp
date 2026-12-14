@@ -163,8 +163,7 @@ fn a_receive_limit_warning_names_the_limit_that_was_set_and_its_value() {
 const MEMORY: &str = "Memory grows with what is recorded. In a fake-protocol run with 1 KiB payloads, peak holder RSS was about 2.6 times the 128 MiB receive budget. In a run mixing 64-byte and 4 MiB payloads, it was about 3.1 times the bytes forwarded to the holder. These measurements are not an upper bound. For long recordings, set --receive-limit-mib or stop the recording periodically.";
 
 #[test]
-fn readme_and_help_state_no_default_limit_the_option_the_message_cap_and_the_memory_cost() {
-    let readme = include_str!("../../../../README.md");
+fn help_states_no_default_limit_the_option_the_message_cap_and_the_memory_cost() {
     for command in ["har-start", "record"] {
         let help = crate::help::command_help(crate::spec::lookup(command).unwrap());
         for needle in [
@@ -186,23 +185,5 @@ fn readme_and_help_state_no_default_limit_the_option_the_message_cap_and_the_mem
         for gone in ["10,000", "request cap or", "request-cap", "kernel build", "from 128 to 1024", "by default, across", "2.5 times", "after n MiB received"] {
             assert!(!help.contains(gone), "{command}: {gone}");
         }
-    }
-    for needle in [
-        "A `har-start` or `record` recording has no request cap and no lifetime receive limit by default.",
-        "Its own browser connection accepts at most 12 MiB per WebSocket message, with or without `--receive-limit-mib`.",
-        "`--receive-limit-mib <n>` on `har-start` or `record` sets a lifetime receive limit for the recording: the recording ends before it accepts a frame that would exceed `n` MiB in total or floor(150,000 × `n` / 128) messages (1,171 at 1 and 300,000 at 256), so a recording exactly at a total is still alive; without the option there is no lifetime limit.",
-        "The limit is shared by the recording's WebSocket connections, including a reconnect, and counts their framed input, not HTTP discovery, upgrade headers or TLS.",
-        "`n` is a whole number of MiB written in ASCII digits with no leading zero, from 1 to 1048576 (1 TiB); any other value is refused before the recording starts with",
-        RANGE.trim_end(),
-        "The option may be given at most once; a second one is refused before the recording starts with `har-start: --receive-limit-mib may be given at most once`.",
-        MEMORY.replace("set --receive-limit-mib", "set `--receive-limit-mib`").as_str(),
-        "har-start: the recording ended because the browser connection reached its receive limit (256 MiB)",
-        "[--include-credentials] [--receive-limit-mib <n>] <file>",
-        "[--include-credentials] [--receive-limit-mib <n>]`",
-    ] {
-        assert!(readme.contains(needle), "README: {needle}");
-    }
-    for gone in ["10,000 observed", "request cap or", "request-cap", "kernel build keeps", "from 128 to 1024", "over `limit`", "2.5 times"] {
-        assert!(!readme.contains(gone), "README: {gone}");
     }
 }

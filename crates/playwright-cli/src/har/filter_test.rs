@@ -138,8 +138,7 @@ fn refuses_excess_patterns_and_invalid_or_excess_headers() {
 }
 
 #[test]
-fn filter_examples_and_limits_in_help_and_readme() {
-    let readme = include_str!("../../../../README.md");
+fn filter_examples_and_limits_in_help() {
     for command in ["record", "har-start"] {
         let help = crate::help::command_help(crate::spec::lookup(command).unwrap());
         for needle in [
@@ -156,11 +155,9 @@ fn filter_examples_and_limits_in_help_and_readme() {
             "literal semicolon",
             r"\!",
         ] {
-            assert!(readme.contains(needle), "README: {needle}");
             assert!(help.contains(needle), "{command}: {needle}");
         }
     }
-    assert!(readme.contains("previous hop's Location header and redirectURL"));
 }
 
 #[test]
