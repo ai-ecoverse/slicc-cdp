@@ -315,6 +315,7 @@ pub struct Cdp {
     latched_iframe_origins: BTreeMap<String, String>,
     attach_content_ok: BTreeSet<String>,
     client_targets: BTreeSet<String>,
+    unannounced_workers: BTreeSet<String>,
     created_pages: BTreeSet<String>,
     worker_versions: BTreeMap<String, BTreeMap<String, WorkerControl>>,
     client_sessions: BTreeSet<String>,
@@ -579,6 +580,7 @@ impl Cdp {
             latched_iframe_origins: BTreeMap::new(),
             attach_content_ok: BTreeSet::new(),
             client_targets: BTreeSet::new(),
+            unannounced_workers: BTreeSet::new(),
             created_pages: BTreeSet::new(),
             worker_versions: BTreeMap::new(),
             client_sessions: BTreeSet::new(),
@@ -2916,6 +2918,34 @@ impl Cdp {
 
     fn hidden_iframe(&self, info: &Value) -> bool {
         info["type"] == "iframe" && (self.iframe_cycle(info) || self.iframe_listing_origin(info).is_some())
+    }
+
+    fn announce_classified_worker(&mut self, value: &mut Value, info: &Value, target: &str, method: &str) {
+        if target.is_empty() || info.get("type").and_then(Value::as_str) != Some("worker") { return }
+        if value.get("sliccHide").is_some() {
+            if method == "Target.targetCreated" || self.hidden_worker(info) { self.unannounced_workers.insert(target.to_string()); }
+            return;
+        }
+        let unclassified = info.get("url").and_then(Value::as_str).is_none_or(str::is_empty) && !self.worker_creator_ordinary(info);
+        let pending = self.unannounced_workers.contains(target);
+        if unclassified && (pending || method == "Target.targetCreated") {
+            self.unannounced_workers.insert(target.to_string());
+            value["sliccHide"] = json!(true);
+        } else if pending && !unclassified {
+            self.unannounced_workers.remove(target);
+            value["method"] = json!("Target.targetCreated");
+        }
+    }
+
+    fn worker_creator_ordinary(&self, info: &Value) -> bool {
+        let creators: Vec<&str> = ["parentId", "parentFrameId", "openerId", "openerFrameId"].iter()
+            .filter_map(|key| info.get(*key).and_then(Value::as_str)).filter(|id| !id.is_empty()).collect();
+        !creators.is_empty() && creators.iter().all(|id| self.targets.get(*id).is_some_and(|creator| {
+            matches!(creator.get("type").and_then(Value::as_str), Some("page" | "iframe"))
+                && creator.get("url").and_then(Value::as_str).and_then(|url| url::Url::parse(url).ok()).is_some_and(|url| matches!(url.scheme(), "http" | "https"))
+                && !self.info_protected(creator) && !self.discovery_redacted(creator) && !self.hidden_iframe(creator)
+                && !self.error_iframe_hidden(creator) && !self.is_protected_target(id)
+        }))
     }
 
     fn hidden_worker(&self, info: &Value) -> bool {
@@ -5640,6 +5670,7 @@ impl Cdp {
                     self.release_target_latch(&target);
                 }
                 self.project_origin_notice(value, &info);
+                self.announce_classified_worker(value, &info, &target, &method);
             }
             "Target.attachedToTarget" => {
                 let child = params.get("sessionId").and_then(Value::as_str).unwrap_or("");
@@ -5682,6 +5713,7 @@ impl Cdp {
             }
             "Target.targetDestroyed" => {
                 if let Some(target) = params.get("targetId").and_then(|v| v.as_str()) {
+                    if self.unannounced_workers.remove(target) { value["sliccHide"] = json!(true); }
                     if self.announcing_creation.is_some() && self.targets.lifetime(target) == self.announcing_creation { value["sliccHide"] = json!(true); }
                     let mut detaches = Vec::new();
                     self.pending_events.retain_mut(|pending| {
