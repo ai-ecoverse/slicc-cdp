@@ -82,11 +82,11 @@ test('CI lint, which the release job needs, builds the wasm the same way and che
   assert.ok(check > build, lint);
 });
 
-test('only the wasm build uses the size profile: native release builds keep the default release profile', () => {
+test('only the wasm build uses the wasm-release profile: native release builds keep the default release profile', () => {
   const manifest = read('Cargo.toml');
   assert.match(
     manifest,
-    /\n\[profile\.wasm-release\]\ninherits = "release"\nopt-level = "z"\nlto = "fat"\ncodegen-units = 1\nstrip = "symbols"\n$/
+    /\n\[profile\.wasm-release\]\ninherits = "release"\nopt-level = 3\nlto = "fat"\ncodegen-units = 1\nstrip = "symbols"\n$/
   );
   assert.equal(manifest.match(/^\[profile\./gm).length, 1);
   assert.match(ci, /build --locked --release --target "\$TARGET" -p slicc-cdp -p curlwright/);
