@@ -55,7 +55,7 @@ fn locked_tree_reads_project_the_measured_root_and_each_descendant() {
             let result = cdp.call(method, json!({}), Some("S")).unwrap();
             let tree = &result["frameTree"];
             let mut expected = json!({"id":"MAIN","loaderId":"L0","url":ORDINARY_ORIGIN,"securityOrigin":""});
-            if sealed { expected["url"] = json!(VAULT_ORIGIN); expected["unreachableUrl"] = json!(VAULT_ORIGIN); }
+            if sealed { expected["url"] = json!(POPUP_ERROR); expected["securityOrigin"] = json!("://"); expected["unreachableUrl"] = json!(VAULT_ORIGIN); }
             assert_eq!(tree["frame"], expected);
             assert_eq!(tree["childFrames"][1]["frame"], json!({"id":"PROT","parentId":"MAIN","loaderId":"PROT","url":VAULT_ORIGIN,"securityOrigin":VAULT_ORIGIN}));
             let plain = &tree["childFrames"][0];
@@ -236,7 +236,8 @@ fn locked_setup(lock: &str) {
         assert!(cdp.events()[mark..].iter().all(|e| !e.to_string().contains("burst-fixture")), "{method}");
     }
     let tree = cdp.call("Page.getFrameTree", json!({}), Some(session)).unwrap();
-    assert_eq!(tree["frameTree"]["frame"]["securityOrigin"], "");
+    assert_eq!(tree["frameTree"]["frame"]["securityOrigin"], if lock == "sealed" { "://" } else { "" });
+    if lock == "sealed" { assert_eq!(tree["frameTree"]["frame"]["url"], POPUP_ERROR); }
     for method in ["Accessibility.nodesUpdated", "Debugger.scriptParsed", "Runtime.bindingCalled", "DOM.documentUpdated", "Media.playerEventsAdded", "Runtime.executionContextsCleared", "Log.entryAdded"] {
         let mark = cdp.events().len();
         cdp.absorb(json!({"sessionId":session,"method":method,"params":{"payload":"sample"}}));
