@@ -17,6 +17,7 @@ export const PROFILE_PREFIX = 'slicc-cdp-profile-';
 export const RESERVED_PORTS = [9222, 9229];
 const EXACT = /^\d+\.\d+\.\d+\.\d+$/u;
 const MILESTONE = /^\d+$/u;
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export function cftPlatform(platform = process.platform, arch = process.arch) {
   if (platform === 'darwin') return arch === 'arm64' ? 'mac-arm64' : 'mac-x64';
@@ -160,9 +161,46 @@ function channelName(channel) {
   return match;
 }
 
-async function json(fetchImpl, url) {
-  const response = await fetchImpl(url);
-  if (!response.ok) throw new Error(`GET ${url}: ${response.status} ${response.statusText}`);
+const RETRY_STATUSES = [429, 503];
+const RETRY_ATTEMPTS = 3;
+const RETRY_DEFAULT_MS = 2000;
+const RETRY_CAP_MS = 10000;
+
+function retryDelay(header) {
+  const text = typeof header === 'string' ? header.trim() : '';
+  if (/^\d+$/u.test(text)) return Math.min(Number(text) * 1000, RETRY_CAP_MS);
+  const date = /[a-z]/iu.test(text) ? Date.parse(text) : Number.NaN;
+  if (Number.isFinite(date)) return Math.min(Math.max(date - Date.now(), 0), RETRY_CAP_MS);
+  return RETRY_DEFAULT_MS;
+}
+
+async function release(response) {
+  try {
+    await response.body?.cancel();
+  } catch {
+    return;
+  }
+}
+
+async function request(fetchImpl, sleep, args, check = () => {}) {
+  for (let attempt = 1; ; attempt += 1) {
+    check();
+    const response = await fetchImpl(...args);
+    const retry = RETRY_STATUSES.includes(response.status) && attempt < RETRY_ATTEMPTS;
+    if (response.ok || !retry) return response;
+    await release(response);
+    await sleep(retryDelay(response.headers?.get('retry-after')));
+  }
+}
+
+async function rejected(url, response) {
+  await release(response);
+  return new Error(`GET ${url}: ${response.status} ${response.statusText}`);
+}
+
+async function json(fetchImpl, url, sleep = pause) {
+  const response = await request(fetchImpl, sleep, [url]);
+  if (!response.ok) throw await rejected(url, response);
   return response.json();
 }
 
@@ -170,34 +208,43 @@ export async function resolveRelease({
   channel = 'Stable',
   version,
   fetch: fetchImpl = fetch,
+  sleep = pause,
 } = {}) {
   let entry;
   if (version && EXACT.test(version)) {
-    const data = await json(fetchImpl, `${CFT}/known-good-versions-with-downloads.json`);
+    const data = await json(fetchImpl, `${CFT}/known-good-versions-with-downloads.json`, sleep);
     entry = data.versions?.find((item) => item.version === version);
   } else if (version && MILESTONE.test(version)) {
-    const data = await json(fetchImpl, `${CFT}/latest-versions-per-milestone-with-downloads.json`);
+    const data = await json(
+      fetchImpl,
+      `${CFT}/latest-versions-per-milestone-with-downloads.json`,
+      sleep
+    );
     entry = data.milestones?.[version];
   } else if (version) {
     throw new Error(
       `unsupported version "${version}" (expected a full version such as 148.0.7778.97, or a milestone)`
     );
   } else {
-    const data = await json(fetchImpl, `${CFT}/last-known-good-versions-with-downloads.json`);
+    const data = await json(
+      fetchImpl,
+      `${CFT}/last-known-good-versions-with-downloads.json`,
+      sleep
+    );
     entry = data.channels?.[channelName(channel)];
   }
   if (!entry) throw new Error(`Chrome for Testing has no release for ${version ?? channel}`);
   return { version: entry.version, downloads: entry.downloads?.chrome ?? [] };
 }
 
-async function download(fetchImpl, url, file) {
-  if (!trusted(url)) {
-    throw new Error(`refusing to download ${url}: only https from ${TRUSTED_HOSTS.join(', ')}`);
-  }
-  const response = await fetchImpl(url, { redirect: 'error' });
-  if (!response.ok || !response.body) {
-    throw new Error(`GET ${url}: ${response.status} ${response.statusText}`);
-  }
+async function download(fetchImpl, url, file, sleep = pause) {
+  const check = () => {
+    if (!trusted(url)) {
+      throw new Error(`refusing to download ${url}: only https from ${TRUSTED_HOSTS.join(', ')}`);
+    }
+  };
+  const response = await request(fetchImpl, sleep, [url, { redirect: 'error' }], check);
+  if (!response.ok || !response.body) throw await rejected(url, response);
   await pipeline(Readable.fromWeb(response.body), createWriteStream(file));
   const expected = Number(response.headers.get('content-length'));
   const actual = statSync(file).size;
@@ -265,6 +312,7 @@ export async function installBrowser({
   withDeps = false,
   force = false,
   fetch: fetchImpl = fetch,
+  sleep = pause,
   run = execFile,
   uid = process.getuid?.(),
   log = () => {},
@@ -281,7 +329,7 @@ export async function installBrowser({
       return { ...ready, installed: false };
     }
   }
-  const release = await resolveRelease({ channel, version, fetch: fetchImpl });
+  const release = await resolveRelease({ channel, version, fetch: fetchImpl, sleep });
   const dir = join(root, `chrome-${release.version}-${platform}`);
   const executable = executableIn(dir, platform);
   if (!force && existsSync(join(dir, MARKER)) && isFile(executable)) {
@@ -295,7 +343,7 @@ export async function installBrowser({
   try {
     const zip = join(staging, 'chrome.zip');
     log(`downloading Chrome for Testing ${release.version} (${platform}) from ${url}`);
-    await download(fetchImpl, url, zip);
+    await download(fetchImpl, url, zip, sleep);
     const unpacked = join(staging, 'unpacked');
     await mkdir(unpacked);
     await extract(zip, unpacked, platform, run);
@@ -359,7 +407,6 @@ function owned(arg, platform) {
   return name !== null && OWNED_SWITCHES.some((owned) => owned.slice(2) === name);
 }
 
-const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const reserved = (port) => port >= RESERVED_PORTS[0] && port <= RESERVED_PORTS[1];
 const gone = (child) => child.exitCode !== null || child.signalCode !== null;
 
