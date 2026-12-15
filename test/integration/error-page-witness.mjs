@@ -136,12 +136,8 @@ export function errorPageWitness(client) {
           args.length === 1 &&
           (start <= seedStart || start === documents.at(-1)?.start || start <= reloadStart)
         ) {
-          const [, caller, parent] = getCallSites(3);
-          if (
-            caller?.scriptName === historyProbe &&
-            caller.functionName === 'events' &&
-            parent?.functionName === 'measure'
-          )
+          const [, caller] = getCallSites(2);
+          if (caller?.scriptName === historyProbe && caller.functionName === 'measure')
             windows.push({ phase: 'seed', session, start, end: start + result.length });
         }
         return result;

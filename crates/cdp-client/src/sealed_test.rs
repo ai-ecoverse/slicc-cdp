@@ -269,6 +269,44 @@ fn locked_setup(lock: &str) {
 }
 
 #[test]
+fn sealed_tab_refuses_the_four_network_settings_as_a_seven_target_without_forwarding() {
+    let listed = slicc_browsers::catalog().protected_origins.sealed_allowed.unwrap_or_default();
+    assert!(crate::protected::SEALED_NETWORK_REFUSED.iter().all(|method| listed.iter().any(|allowed| allowed == method)));
+    let info = own_info("https://example.test/", "ordinary");
+    let state = own_state(info.clone(), PopupFrame::Frame(json!({"id":"T","loaderId":"L0","url":info["url"],"securityOrigin":"https://example.test"})));
+    let mut cdp = own_client_from(state.clone(), &info);
+    let attached = cdp.call("Target.attachToTarget", json!({"targetId":"T","flatten":true}), None).unwrap();
+    let session = attached["sessionId"].as_str().unwrap().to_string();
+    let guard = cdp.guards["T"].clone();
+    let frame = own_error_frame("L1", POPUP_SEVEN);
+    state.borrow_mut().frame = PopupFrame::Frame(frame.clone());
+    cdp.absorb(json!({"sessionId":guard,"method":"Page.frameNavigated","params":{"frame":frame}}));
+    assert!(cdp.document_locked(&session));
+    struct Record { peer: Box<dyn Transport>, sent: std::rc::Rc<std::cell::RefCell<Vec<String>>> }
+    impl Transport for Record {
+        fn send_text(&mut self, text: &str) -> Result<(), String> {
+            let call: Value = serde_json::from_str(text).unwrap();
+            self.sent.borrow_mut().push(call["method"].as_str().unwrap_or("").to_string());
+            self.peer.send_text(text)
+        }
+        fn recv_text(&mut self, deadline: Instant) -> Result<Option<String>, String> { self.peer.recv_text(deadline) }
+    }
+    let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let peer = std::mem::replace(&mut cdp.ws, Box::new(Pending { inbox:VecDeque::new(), answer:|_| vec![] }));
+    cdp.ws = Box::new(Record { peer, sent: sent.clone() });
+    let rates = json!({"offline":true,"latency":0,"downloadThroughput":-1,"uploadThroughput":-1});
+    for (method, params) in [
+        ("Network.setCacheDisabled", json!({"cacheDisabled":true})),
+        ("Network.emulateNetworkConditions", rates.clone()),
+        ("Network.overrideNetworkState", rates),
+        ("Network.emulateNetworkConditionsByRule", json!({"matchedNetworkConditions":[{"urlPattern":"","latency":0,"downloadThroughput":-1,"uploadThroughput":-1,"offline":true}]})),
+    ] {
+        assert_eq!(cdp.call(method, params, Some(&session)).unwrap_err(), "slicc: refused: target is on seven's origin\n", "{method}");
+        assert!(sent.borrow().iter().all(|sent| sent != method), "{method}");
+    }
+}
+
+#[test]
 fn only_a_forwarded_enable_with_the_backend_code_is_browser_unsupported() {
     let mut cdp = boundary_fixture();
     cdp.ws = Box::new(Pending { inbox:VecDeque::new(), answer:|call| {
