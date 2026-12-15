@@ -162,6 +162,16 @@ fn command_scope_matches_the_catalog_fixture() {
 }
 
 #[test]
+fn command_scope_refuses_the_published_never_forward_list_and_emulation_get_screen_infos() {
+    let catalog: slicc_browsers::CatalogWithCommandScope = serde_json::from_str(slicc_browsers::CATALOG).unwrap();
+    let published = catalog.command_scope.unwrap().never_forward;
+    let kept: Vec<&str> = crate::shield::NEVER_FORWARD.iter().copied().filter(|entry| *entry != "Emulation.getScreenInfos").collect();
+    assert_eq!(kept, published);
+    assert_eq!(crate::shield::NEVER_FORWARD.len(), published.len() + 1);
+    assert!(crate::shield::never_forward("Emulation.getScreenInfos"));
+}
+
+#[test]
 fn command_scope_wildcards_cover_whole_domains_only() {
     for domain in ["Cast", "Extensions", "Tethering", "Tracing"] {
         assert!(crate::shield::never_forward(&format!("{domain}.anything")), "{domain}");

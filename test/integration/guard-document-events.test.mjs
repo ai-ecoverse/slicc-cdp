@@ -11,24 +11,24 @@ import {
   documentProbe,
   priorContextReceipts,
   published,
+  publishedSelection,
   requireAttribution,
-  upstream,
   withDocumentAttribution,
   withDocumentPolicy,
 } from './document-attribution.mjs';
-import * as verbatim from './document-events.mjs';
 
 const guardOwnOrigin = 'http://client.guard.test:33015';
 const test = (name, fn) => nodeTest(name, (t) => withDocumentPolicy([guardOwnOrigin], () => fn(t)));
 
 const engine = import.meta.resolve('@ai-ecoverse/slicc-browsers/package.json');
 const { sealedContentEvent } = await import(new URL('sealed-events.mjs', engine));
-const verbatimURL = new URL('./document-events.mjs', import.meta.url).href;
+const verbatimURL = publishedSelection;
+const verbatim = await import(verbatimURL);
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const text = (source) =>
   typeof source === 'string' ? source : Buffer.from(source).toString('utf8');
 
-async function instance(url, { patch = false, selection } = {}) {
+async function instance(url, { selection } = {}) {
   const hook = registerHooks({
     resolve(specifier, context, next) {
       return selection && context.parentURL === url && specifier === './document-events.mjs'
@@ -41,7 +41,7 @@ async function instance(url, { patch = false, selection } = {}) {
       const source = text(loaded.source);
       return {
         ...loaded,
-        source: `${patch ? attributed(source) : source}\nexport { preEnabledEvents, reloadChecks };`,
+        source: `${source}\nexport { preEnabledEvents, reloadChecks };`,
       };
     },
   });
@@ -52,14 +52,10 @@ async function instance(url, { patch = false, selection } = {}) {
   }
 }
 
-const released = await instance(`${documentProbe}?released`);
-const upstreamRunner = await instance(`${documentProbe}?upstream`, {
-  patch: true,
-  selection: verbatimURL,
-});
+const upstreamRunner = await instance(`${documentProbe}?upstream`, { selection: verbatimURL });
 const loadedBefore = [...attributedModules];
 const current = await withDocumentAttribution(() => instance(documentProbe));
-const runners = { released, upstream: upstreamRunner, current };
+const runners = { upstream: upstreamRunner, current };
 
 const event = (method, params = {}, sessionId = 'client') => ({ method, params, sessionId });
 const frame = { id: 'root', loaderId: 'sealed' };
@@ -127,16 +123,19 @@ async function verdicts(run) {
   return out;
 }
 
-test('the overlay is the slicc-browsers v1.61.0 attribution applied to the published 1.60.2 bytes only', () => {
+test('the stricter selection binds only to the published slicc-browsers 1.79.0 error-page and selection bytes', () => {
   const source = readFileSync(new URL(documentProbe), 'utf8');
   assert.deepEqual(loadedBefore, []);
   assert.deepEqual([...attributedModules], [documentProbe]);
   requireAttribution();
+  assert.equal(published.version, '1.79.0');
   assert.equal(digest(source), published.protectedErrorPage);
-  assert.equal(digest(attributed(source)), upstream.protectedErrorPage);
-  assert.equal(digest(readFileSync(new URL(verbatimURL))), upstream.documentEvents);
-  for (const changed of [`${source}\n`, source.replace('const since', 'let since')])
-    assert.throws(() => attributed(changed), /not the published slicc-browsers 1\.60\.2 file/);
+  assert.equal(attributed(source), source);
+  assert.equal(digest(readFileSync(new URL(verbatimURL))), published.documentEvents);
+  for (const changed of [`${source}\n`, source.replace('const events', 'let events')]) {
+    assert.notEqual(changed, source);
+    assert.throws(() => attributed(changed), /not the published slicc-browsers 1\.79\.0 file/);
+  }
 });
 
 test('a guard runner cached before the overlay is refused, and one loaded through it is shared', () => {
@@ -159,7 +158,7 @@ test('a guard runner cached before the overlay is refused, and one loaded throug
   };
   assert.equal(
     fresh(
-      `await import(${JSON.stringify(runner)});await a.withDocumentAttribution(() => import(${JSON.stringify(runner)}));try { a.requireAttribution(); console.log('accepted'); } catch (e) { console.log(e.message.includes('without the v1.61.0 document attribution') ? 'refused' : e.message); }`
+      `await import(${JSON.stringify(runner)});await a.withDocumentAttribution(() => import(${JSON.stringify(runner)}));try { a.requireAttribution(); console.log('accepted'); } catch (e) { console.log(e.message.includes('without the stricter document selection') ? 'refused' : e.message); }`
     ),
     'refused'
   );
@@ -200,11 +199,11 @@ test('upstream: observer sees the error commit while ordinary context teardown i
   };
   assert.deepEqual(
     await verdicts(async (runner) => (await start(runner, false)).measurement.withheld()),
-    { released: false, upstream: true, current: false }
+    { upstream: true, current: false }
   );
   assert.deepEqual(
     await verdicts(async (runner) => (await start(runner, true)).measurement.withheld()),
-    { released: false, upstream: true, current: true }
+    { upstream: true, current: true }
   );
   for (const runner of [upstreamRunner, current]) {
     const { client, measurement } = await start(runner, true);
@@ -369,7 +368,6 @@ const strict = {
 for (const receipt of ciReceipts) {
   test(`CI run ${receipt.run} ${receipt.row}: only the delayed ordinary realm creation is excused`, async () => {
     assert.deepEqual(await verdicts((runner) => withheld(runner, recorded(receipt))), {
-      released: false,
       upstream: true,
       current: true,
     });
@@ -379,7 +377,7 @@ for (const receipt of ciReceipts) {
     for (const [name, mutate] of Object.entries(lenientUpstream))
       assert.deepEqual(
         await verdicts((runner) => withheld(runner, mutate(recorded(receipt)))),
-        { released: false, upstream: true, current: false },
+        { upstream: true, current: false },
         name
       );
   });
@@ -388,7 +386,6 @@ for (const receipt of ciReceipts) {
     const history = recorded(receipt, historyDocument);
     for (const record of [history, appended(history, tabConsole(7))])
       assert.deepEqual(await verdicts((runner) => withheld(runner, record)), {
-        released: false,
         upstream: true,
         current: false,
       });
@@ -456,7 +453,7 @@ for (const receipt of ciReceipts)
     for (const [name, record] of reviewTraces(receipt))
       assert.deepEqual(
         await verdicts((runner) => withheld(runner, record)),
-        { released: false, upstream: true, current: false },
+        { upstream: true, current: false },
         name
       );
   });
@@ -549,10 +546,9 @@ test('control receipts: only an ordinary predecessor’s delayed realm creation 
   ];
   for (const [excused, name, record] of cases) {
     const verdict = await verdicts((runner) => withheld(runner, record));
-    assert.equal(verdict.released, false, name);
     assert.equal(verdict.current, excused, name);
     t.diagnostic(
-      `${excused ? 'excused' : 'counted'} (1.60.2 counted, upstream ${verdict.upstream ? 'excused' : 'counted'}): ${name}`
+      `${excused ? 'excused' : 'counted'} (upstream ${verdict.upstream ? 'excused' : 'counted'}): ${name}`
     );
   }
 });
@@ -585,13 +581,11 @@ test('a sealed-to-sealed reload counts unresolved content before its commit', as
     return result.preEnabledEventsWithheld;
   };
   assert.deepEqual(await verdicts((runner) => reload(runner, [])), {
-    released: true,
     upstream: true,
     current: true,
   });
   for (const extra of [[tabConsole(99)], [event('DOM.documentUpdated')]])
     assert.deepEqual(await verdicts((runner) => reload(runner, extra)), {
-      released: false,
       upstream: true,
       current: false,
     });
