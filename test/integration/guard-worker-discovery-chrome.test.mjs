@@ -72,14 +72,20 @@ const CASES = [
   { creator: 'framed-cross', script: 'same', hidden: true },
   { creator: 'framed-same', script: 'same', hidden: true },
   { creator: 'framed-ordinary', script: 'same', hidden: false },
+  { creator: 'framed-same-ordinary', script: 'same', hidden: false },
+  { creator: 'framed-same-ordinary', script: 'data', hidden: false },
 ];
 
 function hostUrl(origins, { creator, script }) {
   const spawn = `spawn=${script}`;
   if (creator === 'ordinary') return `${origins.plain}/page?${spawn}`;
   if (creator === 'protected') return `${origins.kept}/page?${spawn}`;
-  const inner = creator === 'framed-ordinary' ? origins.plain : origins.kept;
-  const outer = creator === 'framed-same' ? origins.plain : origins.other;
+  const inner = ['framed-ordinary', 'framed-same-ordinary'].includes(creator)
+    ? origins.plain
+    : origins.kept;
+  const outer = ['framed-same', 'framed-same-ordinary'].includes(creator)
+    ? origins.plain
+    : origins.other;
   return `${outer}/page?frame=${encodeURIComponent(`${inner}/page?${spawn}`)}`;
 }
 
