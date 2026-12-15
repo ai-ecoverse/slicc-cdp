@@ -202,7 +202,7 @@ cargo build --locked -p slicc-cdp -p curlwright
 npm run build:wasm
 ```
 
-`npm run build:wasm` writes size-optimised `bin/playwright-cli.wasm` and `bin/curlwright.wasm`; don't commit them. `npm run check:wasm-size` fails if either is over the 8 MiB the kernel accepts; publishing and CI run it. Behaviour is specified by the integration tests in [`test/integration/`](test/integration) and the `#[cfg(test)]` tests in each crate, and CI runs them all, against a real Chrome, on every pull request. A behaviour change comes with a test; a change to what users type or see also updates this README.
+`npm run build:wasm` writes `bin/playwright-cli.wasm` and `bin/curlwright.wasm`; don't commit them. `npm run check:wasm-size` fails if either is over the 8 MiB the kernel accepts; publishing and CI run it. Behaviour is specified by the integration tests in [`test/integration/`](test/integration) and the `#[cfg(test)]` tests in each crate, and CI runs them all, against a real Chrome, on every pull request. A behaviour change comes with a test; a change to what users type or see also updates this README.
 
 ## Related
 
