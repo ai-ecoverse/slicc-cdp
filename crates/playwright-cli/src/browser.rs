@@ -455,8 +455,20 @@ pub fn frame_tree(cdp: &mut Cdp, session: &str) -> Result<Vec<FrameRec>, String>
     enable_page(cdp, session)?;
     let result = cdp.call("Page.getFrameTree", json!({}), Some(session))?;
     let mut frames = snapshot::flatten_frame_tree(&result);
+    if let (Some(root), Some(url)) = (frames.first_mut(), projected_root_url(cdp, session, &result["frameTree"]["frame"])) {
+        root.url = url;
+    }
     await_child_commits(cdp, session, from, &mut frames, FRAME_COMMIT_WAIT)?;
     Ok(frames)
+}
+
+fn projected_root_url(cdp: &Cdp, session: &str, root: &Value) -> Option<String> {
+    let failed = root.get("unreachableUrl")?.as_str()?;
+    let url = root["url"].as_str()?;
+    let bare = failed.is_empty() || failed == "about:blank" || failed.split_once("://").is_some_and(|(scheme, rest)| !scheme.is_empty() && !rest.contains(['/', '?', '#', '@']));
+    if !bare || root.get("parentId").is_some() || root["securityOrigin"] != "://" || !cdp.guard().error_page_url(url) { return None }
+    if cdp.content_blocked(session) { return Some(failed.to_string()) }
+    cdp.document_locked(session).then(|| url.strip_suffix('/').unwrap_or(url).to_string())
 }
 
 pub fn page_frames(cdp: &mut Cdp, session: &str) -> Result<Vec<FrameRec>, String> {

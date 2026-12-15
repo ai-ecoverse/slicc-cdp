@@ -164,7 +164,15 @@ test('a fresh sealed subscription delivers the recovery request and ordinary eve
     ['DOM.documentUpdated', {}],
     [
       'CSS.styleSheetAdded',
-      { header: { styleSheetId: 'sheet', frameId: 'FRAME', origin: 'regular', sourceURL: '' } },
+      {
+        header: {
+          styleSheetId: 'sheet',
+          frameId: 'FRAME',
+          origin: 'regular',
+          sourceURL: '',
+          isInline: false,
+        },
+      },
     ],
     ['Audits.issueAdded', { issue: { code: 'ContentSecurityPolicyIssue' } }],
   ];

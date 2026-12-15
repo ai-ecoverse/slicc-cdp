@@ -481,3 +481,56 @@ fn persistent_subscriptions_never_publish_restricted_documents_and_rescue_the_pa
         }
     }
 }
+
+const FETCHED_PAUSE_AS_RELEASED: [(&str, &str); 6] = [
+    ("Debugger.scriptParsed", "published"),
+    ("Debugger.paused", "published"),
+    ("private Debugger.resume", "0"),
+    ("Debugger.resume", "forwarded {}"),
+    ("Debugger.resumed", "published"),
+    ("Debugger.getScriptSource", "forwarded"),
+];
+
+fn fetched_script_pause(observed_response: bool, embedder: Option<&str>) -> Vec<(String, String)> {
+    let url = "https://example.test/unreceipted.js";
+    let (mut cdp, _, s, sent) = subscription_seed();
+    cdp.call("Debugger.enable", json!({}), Some(&s)).unwrap();
+    if observed_response { coverage_load(&mut cdp, "Script", "L0", url); }
+    let shown = |cdp: &mut Cdp, event: Value| {
+        let mark = cdp.events.len();
+        cdp.absorb(event.clone());
+        if cdp.events[mark..].contains(&event) { "published" } else { "withheld" }.to_string()
+    };
+    let call = |cdp: &mut Cdp, method: &str, params: Value| {
+        let from = sent.borrow().len();
+        let reply = cdp.call(method, params, Some(&s));
+        let forwarded = sent.borrow()[from..].iter().filter(|c| c["method"] == method && c["sessionId"] == s).count();
+        match reply {
+            Ok(value) if forwarded == 1 && method == "Debugger.resume" => format!("forwarded {value}"),
+            _ if forwarded == 1 && method == "Debugger.getScriptSource" => "forwarded".to_string(),
+            Err(error) if forwarded == 0 => format!("refused {}", error.trim_end()),
+            other => panic!("{method}: forwarded={forwarded} {other:?}"),
+        }
+    };
+    let mut parsed = json!({"method":"Debugger.scriptParsed","sessionId":s,"params":{"executionContextId":8,"scriptId":"fetched","url":url}});
+    if let Some(embedder) = embedder { parsed["params"]["embedderName"] = json!(embedder); }
+    let mut out = vec![("Debugger.scriptParsed".to_string(), shown(&mut cdp, parsed))];
+    let wire = sent.borrow().len();
+    out.push(("Debugger.paused".to_string(), shown(&mut cdp, subscription_pause(&s, "fetched"))));
+    let private = sent.borrow()[wire..].iter().filter(|c| c["method"] == "Debugger.resume" && c["sessionId"] == s).count();
+    out.push(("private Debugger.resume".to_string(), private.to_string()));
+    out.push(("Debugger.resume".to_string(), call(&mut cdp, "Debugger.resume", json!({}))));
+    out.push(("Debugger.resumed".to_string(), shown(&mut cdp, json!({"method":"Debugger.resumed","sessionId":s,"params":{}}))));
+    out.push(("Debugger.getScriptSource".to_string(), call(&mut cdp, "Debugger.getScriptSource", json!({"scriptId":"fetched"}))));
+    out
+}
+
+#[test]
+fn a_pause_in_a_fetched_or_label_named_script_keeps_its_stack_and_one_client_resume() {
+    let released: Vec<(String, String)> = FETCHED_PAUSE_AS_RELEASED.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    for observed in [false, true] {
+        for embedder in [Some("https://example.test/unreceipted.js"), None] {
+            assert_eq!(fetched_script_pause(observed, embedder), released, "{observed} {embedder:?}");
+        }
+    }
+}

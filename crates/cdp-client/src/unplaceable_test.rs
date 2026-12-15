@@ -194,7 +194,7 @@ fn context_origin_proof_is_required_at_every_frame_depth() {
     let (_, state) = cdp.verify_page_scope_state(Some(&session)).unwrap();
     for frame in ["T", "PLAIN", "INNER"] {
         assert!(state.frames.contains_key(frame));
-        let mut proof = super::ContextProof { id:7, frame:frame.into(), loader:Some(state.frames[frame][0].clone()), name:String::new(), origin:String::new(), default:false };
+        let mut proof = super::ContextProof { id:7, frame:frame.into(), loader:Some(state.frames[frame][0].clone()), name:String::new(), origin:String::new(), default:false, generation:1 };
         assert!(!cdp.execution_origin_verified(&session, "T", &state, &proof));
         cdp.created_contexts.insert((session.clone(), 7));
         assert!(cdp.execution_origin_verified(&session, "T", &state, &proof));

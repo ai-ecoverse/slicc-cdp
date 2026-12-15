@@ -13,6 +13,7 @@ struct CarrierState {
     history: Value,
     inbox: VecDeque<String>,
     tree_serves: usize,
+    after_client_tree: Vec<Value>,
 }
 
 struct CarrierTransport {
@@ -52,6 +53,10 @@ impl Transport for CarrierTransport {
             })
             .to_string(),
         );
+        if call["sessionId"] == "S" && super::tree_read(call["method"].as_str().unwrap_or("")) {
+            let events: Vec<_> = state.after_client_tree.drain(..).map(|event| event.to_string()).collect();
+            state.inbox.extend(events);
+        }
         Ok(())
     }
 
@@ -100,6 +105,7 @@ fn carrier_cdp(tree: Value) -> (Cdp, Rc<RefCell<CarrierState>>) {
         }),
         inbox: VecDeque::new(),
         tree_serves: 0,
+        after_client_tree: Vec::new(),
     }));
     let mut cdp = Cdp::from_transport(Box::new(CarrierTransport {
         state: state.clone(),
@@ -609,6 +615,84 @@ fn frame_carrier_chrome_error_protected_unreachable_root_forwards_without_latch(
     assert!(!cdp.session_blocked("S"));
 }
 
+fn staged_child_frame() -> Value {
+    json!({"id":"STAGED-CHILD","parentId":"MAIN","loaderId":"L0","url":format!("{ORDINARY}/staged-child"),"securityOrigin":ORDINARY_ORIGIN})
+}
+
+fn staged_tree(child: Option<Value>) -> Value {
+    let root = json!({"id":"MAIN","loaderId":"NEW","url":POPUP_ERROR,"securityOrigin":"://","unreachableUrl":format!("{VAULT}/staged")});
+    let mut tree = json!({"frame": root, "resources": [{"url":format!("{ORDINARY}/staged-resource"),"type":"Image"}]});
+    if let Some(child) = child { tree["childFrames"] = json!([{"frame": child, "resources": []}]); }
+    tree
+}
+
+fn sealed_reply_before_commit(method: &str) -> (Cdp, Rc<RefCell<CarrierState>>, Result<Value, String>) {
+    let old = frame("MAIN", ORDINARY, ORDINARY_ORIGIN, "", "L0");
+    let (mut cdp, state) = measured_carrier_cdp(json!({"frame": old.clone(), "resources": []}));
+    cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"G","params":{"frame":old}}));
+    let first = cdp.call(method, json!({}), Some("S")).unwrap();
+    assert_eq!(first["frameTree"]["frame"]["loaderId"], "L0", "{method}");
+    let staged = staged_tree(Some(staged_child_frame()));
+    {
+        let mut state = state.borrow_mut();
+        state.tree = staged.clone();
+        state.resources = staged.clone();
+        state.after_client_tree = ["S", "G"].iter().map(|session| json!({"method":"Page.frameNavigated","sessionId":session,"params":{"frame":staged["frame"]}})).collect();
+    }
+    let early = cdp.call(method, json!({}), Some("S"));
+    assert!(state.borrow().after_client_tree.is_empty(), "{method}: the commit followed the staged reply");
+    (cdp, state, early)
+}
+
+#[test]
+fn frame_carrier_a_sealed_tree_reply_before_its_commit_is_refused() {
+    for method in ["Page.getResourceTree", "Page.getFrameTree"] {
+        let (_, _, early) = sealed_reply_before_commit(method);
+        let error = early.expect_err(method);
+        assert!(error.starts_with("slicc: refused:") && !error.contains("staged"), "{method}: {error}");
+    }
+}
+
+#[test]
+fn frame_carrier_a_request_after_the_commit_projects_the_child_its_private_tree_places() {
+    let root = json!({"id":"MAIN","loaderId":"NEW","url":POPUP_ERROR,"securityOrigin":"://","unreachableUrl":VAULT_ORIGIN});
+    let (mut cdp, _, early) = sealed_reply_before_commit("Page.getResourceTree");
+    assert!(early.unwrap_err().starts_with("slicc: refused:"), "the early request stays refused");
+    let later = cdp.call("Page.getResourceTree", json!({}), Some("S")).unwrap();
+    assert_eq!(later, json!({"frameTree":{"frame":root,"resources":[],"childFrames":[{"frame":staged_child_frame(),"resources":[]}]}}));
+    let (mut cdp, _, early) = sealed_reply_before_commit("Page.getFrameTree");
+    assert!(early.unwrap_err().starts_with("slicc: refused:"));
+    assert_refused(cdp.call("Page.getFrameTree", json!({}), Some("S")));
+}
+
+#[test]
+fn frame_carrier_a_later_private_tree_without_or_reclassifying_the_child_publishes_nothing_of_it() {
+    let mut protected = staged_child_frame();
+    protected["url"] = json!(VAULT);
+    protected["securityOrigin"] = json!(VAULT_ORIGIN);
+    let edit = |key: &str, value: Value| { let mut child = staged_child_frame(); child[key] = value; Some(child) };
+    for (label, private_child) in [
+        ("absent", None),
+        ("protected", Some(protected)),
+        ("remapped", edit("parentId", json!("OTHER"))),
+        ("loaderless", edit("loaderId", json!(""))),
+        ("other loader", edit("loaderId", json!("L9"))),
+    ] {
+        for method in ["Page.getResourceTree", "Page.getFrameTree"] {
+            let (mut cdp, state, early) = sealed_reply_before_commit(method);
+            assert!(early.is_err(), "{label} {method}");
+            state.borrow_mut().tree = staged_tree(private_child.clone());
+            let later = cdp.call(method, json!({}), Some("S"));
+            assert!(!format!("{later:?}").contains("staged"), "{label} {method}: {later:?}");
+            if label == "protected" && method == "Page.getResourceTree" {
+                assert_eq!(later.unwrap()["frameTree"]["childFrames"], json!([{"frame":{"id":"STAGED-CHILD","parentId":"MAIN","loaderId":"L0","url":VAULT_ORIGIN,"securityOrigin":VAULT_ORIGIN},"resources":[]}]), "{label}");
+            } else {
+                assert_refused(later);
+            }
+        }
+    }
+}
+
 fn assert_history_non_url_cleared(entry: &Value) {
     assert_eq!(entry["title"], "");
     assert_eq!(entry["transitionType"], "");
@@ -878,7 +962,7 @@ fn page_lock_uses_the_loader_matched_default_context() {
     let node = json!({"frame":{"id":"CHILD","parentId":"P","loaderId":"L","url":"about:srcdoc","securityOrigin":"null"}});
     let (mut cdp, _) = carrier_cdp(node.clone());
     for (loader, expected) in [("OLD", false), ("L", true)] {
-        cdp.context_proofs.insert(("S".into(), "u".into()), crate::cdp::ContextProof { id:5, frame:"CHILD".into(), origin:"https://vault.sliccy.ai".into(), name:String::new(), loader:Some(loader.into()), default:true });
+        cdp.context_proofs.insert(("S".into(), "u".into()), crate::cdp::ContextProof { id:5, frame:"CHILD".into(), origin:"https://vault.sliccy.ai".into(), name:String::new(), loader:Some(loader.into()), default:true, generation:1 });
         assert_eq!(cdp.seven_frames(&node), expected);
     }
 }

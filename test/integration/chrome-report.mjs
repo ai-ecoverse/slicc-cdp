@@ -76,6 +76,7 @@ export const CHROME_FILES = new Set(
     'redirect-protected',
     'redirect-userinfo',
     'runtime-page-scope-chrome',
+    'sealed-tree-fresh-chrome',
     'session',
     'sessionless-page-close-chrome',
     'sliccy-browser',

@@ -21,6 +21,10 @@ mod batch_proof;
 use batch_proof::BatchProof;
 #[path = "coverage.rs"]
 mod coverage;
+#[path = "coverage_responses.rs"]
+mod coverage_responses;
+#[path = "coverage_inline.rs"]
+mod coverage_inline;
 #[path = "subscriptions.rs"]
 mod subscriptions;
 #[path = "sealed.rs"]
@@ -115,6 +119,7 @@ struct ContextProof {
     name: String,
     loader: Option<String>,
     default: bool,
+    generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -384,6 +389,7 @@ pub struct Cdp {
     context_proofs: BTreeMap<(String, String), ContextProof>,
     runtime_sessions: BTreeMap<String, String>,
     created_contexts: BTreeSet<(String, i64)>,
+    context_generation: u64,
     cached_documents: BTreeMap<String, DocumentState>,
     paused_documents: BTreeSet<(String, String)>,
     executing_sessions: BTreeSet<String>,
@@ -407,6 +413,7 @@ pub struct Cdp {
     eval_early: eval_early::Early,
     subscriptions: BTreeMap<String, subscriptions::Subscriptions>,
     coverage_sources: BTreeMap<String, coverage::Sources>,
+    coverage_responses: BTreeMap<String, coverage_responses::Responses>,
     har: har_guard::Har,
     receive_budget: Option<crate::net::ReceiveBudget>,
     waiting_calls: BTreeSet<i64>,
@@ -424,6 +431,8 @@ pub struct Cdp {
     runtime_probe: Vec<Value>,
     #[cfg(test)]
     admit_probe: Vec<Value>,
+    #[cfg(test)]
+    source_facts: std::cell::RefCell<Vec<Value>>,
     #[cfg(test)]
     pub(crate) paused_trail: Vec<(String, String, &'static str)>,
     #[cfg(test)]
@@ -649,6 +658,7 @@ impl Cdp {
             context_proofs: BTreeMap::new(),
             runtime_sessions: BTreeMap::new(),
             created_contexts: BTreeSet::new(),
+            context_generation: 0,
             cached_documents: BTreeMap::new(),
             paused_documents: BTreeSet::new(),
             executing_sessions: BTreeSet::new(),
@@ -672,6 +682,7 @@ impl Cdp {
             eval_early: eval_early::Early::default(),
             subscriptions: BTreeMap::new(),
             coverage_sources: BTreeMap::new(),
+            coverage_responses: BTreeMap::new(),
             har: har_guard::Har::default(),
             receive_budget: None,
             waiting_calls: BTreeSet::new(),
@@ -689,6 +700,8 @@ impl Cdp {
             runtime_probe: Vec::new(),
             #[cfg(test)]
             admit_probe: Vec::new(),
+            #[cfg(test)]
+            source_facts: std::cell::RefCell::new(Vec::new()),
             #[cfg(test)]
             paused_trail: Vec::new(),
             #[cfg(test)]
@@ -1540,13 +1553,17 @@ impl Cdp {
         let subscription = !holder_debugger && subscriptions::command(method);
         let added = subscription && self.start_subscription(method, &params, session_id.unwrap_or(""), &checks)?;
         let coverage = coverage::filters_reply(method).then(|| self.coverage_sequence(session_id.unwrap_or("")));
+        let observed = self.coverage_observation(method, &params, session_id.unwrap_or(""), &checks)?;
         let (forwarded, sent, receipt) = self.fetch_command(method, sent, session_id)?;
+        let mut backend_error = None;
         let answer = if let Some(receipt) = receipt {
             let mut ignored = None;
             let code = if method == "Fetch.enable" { &mut *missing_method } else { &mut ignored };
             self.fetch_exchange(forwarded, sent, session_id, timeout, receipt, code)
         } else if method.ends_with(".enable") && forwarded == method {
             self.exchange_reply_code(method, sent, session_id, timeout, false, missing_method)
+        } else if observed.is_some() && !executed && compile_session.is_none() {
+            self.coverage_exchange(forwarded, sent, session_id, timeout, &mut backend_error)
         } else { self.raw_call_execution(forwarded, sent, compile_session.as_deref().or(session_id), timeout, executed) };
         use subscriptions::Reply;
         let reply = match &answer {
@@ -1558,6 +1575,8 @@ impl Cdp {
         let mut result = match answer {
             Ok(result) => result,
             Err(_) if coverage.is_some_and(|at| self.coverage_admit(method, &params, session_id.unwrap_or(""), &checks, at).is_err()) => return Err(self.refusal()),
+            Err(message) if observed.is_some() && message.starts_with(&format!("{forwarded}: "))
+                && !coverage.zip(backend_error.as_ref()).is_some_and(|(at, error)| self.coverage_error(method, &params, session_id.unwrap_or(""), &checks, at, observed.as_ref(), error)) => return Err(self.refusal()),
             Err(message) if missing_method.is_some() => return Err(message),
             Err(message) => {
                 #[cfg(test)]
@@ -1622,7 +1641,7 @@ impl Cdp {
             if self.frame_epoch != frame_epoch || self.document_stamp(session) != tree_stamp { return Err(self.refusal()) }
             return self.projected_tree_call(method, &params, session, timeout);
         }
-        if let Some(at) = coverage { self.coverage_reply(method, &params, session_id.unwrap_or(""), &checks, at, &mut result)?; }
+        if let Some(at) = coverage { self.coverage_reply(method, &params, session_id.unwrap_or(""), &checks, at, observed, &mut result)?; }
         let result = self.after(method, &params, session_id, if setup_ack { json!({}) } else { result })?;
         self.bind_streams(method, session_id, &result, &checks);
         #[cfg(test)]
@@ -3864,6 +3883,7 @@ impl Cdp {
             }
         };
         self.guard_sessions.insert(session.clone());
+        self.coverage_responses.remove(&session);
         self.guards.insert(target_id.to_string(), session.clone());
         self.release_notice_session(target_id);
         let left = budget.saturating_duration_since(Instant::now());
@@ -3895,6 +3915,9 @@ impl Cdp {
             } else {
                 self.raw_call(method, params, Some(&session), span)
             };
+            if method == "Network.enable" && answer.is_ok() {
+                self.coverage_responses.entry(session.clone()).or_default().inline.enable();
+            }
             if method == "Page.enable" && answer.is_err() {
                 self.unobserved.insert(target_id.to_string());
             }
@@ -5415,10 +5438,12 @@ impl Cdp {
             if let (Some(session), Some(unique), Some(id)) = (session.as_ref(), params.pointer("/context/uniqueId").and_then(Value::as_str), params.pointer("/context/id").and_then(Value::as_i64)) {
                 let frame = params.pointer("/context/auxData/frameId").and_then(Value::as_str).unwrap_or("").to_string();
                 let loader = self.session_target(session).and_then(|target| self.document_versions.get(&(target, frame.clone())).cloned());
+                self.context_generation += 1;
                 self.context_proofs.insert((session.clone(), unique.to_string()), ContextProof {
                     id, frame, loader, origin:params.pointer("/context/origin").and_then(Value::as_str).unwrap_or("").to_string(),
                     name:params.pointer("/context/name").and_then(Value::as_str).unwrap_or("").to_string(),
                     default:params.pointer("/context/auxData/isDefault").and_then(Value::as_bool) == Some(true),
+                    generation:self.context_generation,
                 });
             }
             if let Some(session) = session.as_ref() {
@@ -7012,6 +7037,7 @@ impl Cdp {
         self.eval_early.arms.remove(session);
         self.subscriptions.remove(session);
         self.coverage_sources.remove(session);
+        self.coverage_responses.remove(session);
         self.har_forget(session);
     }
 
@@ -7061,6 +7087,7 @@ impl Cdp {
             Some("Target.attachedToTarget") => self.apply_worker_record(&value["params"]["targetInfo"], value["params"]["sessionId"].as_str()),
             _ => {}
         }
+        self.observe_coverage_response(&value);
         self.observe_coverage_source(&value);
         self.adopt_guard_attach(&value);
         self.observe_renderer_crash(&value);
@@ -7945,6 +7972,9 @@ mod tests {
     include!("persistent_test.rs");
     include!("subscriptions_test.rs");
     include!("coverage_test.rs");
+    include!("coverage_evidence_test.rs");
+    include!("coverage_case_b_test.rs");
+    include!("resource_url_reads_test.rs");
     include!("redirect_test.rs");
     include!("redirect_matrix_test.rs");
     include!("redirect_race_test.rs");
@@ -7988,6 +8018,7 @@ mod tests {
     include!("popup_error_attach_test.rs");
     include!("navigation_away_test.rs");
     include!("sealed_test.rs");
+    include!("sealed_fresh_tree_test.rs");
     include!("seal_boundary_test.rs");
     include!("sealed_recovery_test.rs");
     include!("interim_lock_test.rs");

@@ -238,6 +238,17 @@ fn locked_setup(lock: &str) {
     let tree = cdp.call("Page.getFrameTree", json!({}), Some(session)).unwrap();
     assert_eq!(tree["frameTree"]["frame"]["securityOrigin"], if lock == "sealed" { "://" } else { "" });
     if lock == "sealed" { assert_eq!(tree["frameTree"]["frame"]["url"], POPUP_ERROR); }
+    if lock == "sealed" {
+        for (method, params) in [
+            ("Network.setCacheDisabled", json!({"cacheDisabled":true})),
+            ("Network.overrideNetworkState", json!({"offline":true,"latency":0,"downloadThroughput":0,"uploadThroughput":0})),
+            ("Network.emulateNetworkConditionsByRule", json!({"offline":true,"matchedNetworkConditions":[]})),
+            ("Network.emulateNetworkConditions", json!({"offline":true,"latency":0,"downloadThroughput":0,"uploadThroughput":0})),
+        ] {
+            assert_refused(cdp.call(method, params, Some(session)));
+            assert!(!forwarded.borrow().iter().any(|call| call["method"] == method));
+        }
+    }
     for method in ["Accessibility.nodesUpdated", "Debugger.scriptParsed", "Runtime.bindingCalled", "DOM.documentUpdated", "Media.playerEventsAdded", "Runtime.executionContextsCleared", "Log.entryAdded"] {
         let mark = cdp.events().len();
         cdp.absorb(json!({"sessionId":session,"method":method,"params":{"payload":"sample"}}));
@@ -427,6 +438,36 @@ fn failed_read_body_ids_remain_refused_after_recovery() {
             assert_eq!(cdp.admit(method, &params, Some("S")), Err(cdp.refusal()), "{method} recovered={recovered}");
         }
     }
+}
+
+fn cli_offline_params() -> Value {
+    json!({"offline":true,"latency":0,"downloadThroughput":-1,"uploadThroughput":-1})
+}
+
+#[test]
+fn cli_offline_retries_a_failed_origin_read_before_arming_the_new_page() {
+    let info = own_info("about:blank", "blank");
+    let state = own_state(info.clone(), PopupFrame::Error);
+    let mut cdp = own_client_from(state.clone(), &info);
+    let attached = cdp.call("Target.attachToTarget", json!({"targetId":"T","flatten":true}), None).unwrap();
+    let session = attached["sessionId"].as_str().unwrap();
+    assert!(cdp.failed_origin_reads.contains("T") && cdp.content_blocked(session));
+    state.borrow_mut().frame = PopupFrame::Frame(json!({"id":"T","loaderId":"L","url":"about:blank","securityOrigin":"https://example.test"}));
+    cdp.call("Network.emulateNetworkConditions", cli_offline_params(), Some(session)).unwrap();
+    assert!(!cdp.failed_origin_reads.contains("T") && !cdp.content_blocked(session));
+}
+
+#[test]
+fn cli_offline_remains_refused_on_a_sealed_unparseable_failure() {
+    let (mut cdp, state, session, sent) = subscription_seed();
+    let frame = own_error_frame("L1", "http://[");
+    state.borrow_mut().frame = PopupFrame::Frame(frame.clone());
+    cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":cdp.guards["T"],"params":{"frame":frame}}));
+    let method = "Network.emulateNetworkConditions";
+    let params = cli_offline_params();
+    assert!(cdp.sealed_session(&session) && cdp.network_state_admitted(method, &params, Some(&session)));
+    assert_refused(cdp.call(method, params, Some(&session)));
+    assert!(!sent.borrow().iter().any(|c| c["method"] == method));
 }
 
 #[test]

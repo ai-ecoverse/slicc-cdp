@@ -87,6 +87,7 @@ const events = new Set([
   'Target.attachedToTarget',
   'Target.detachedFromTarget',
   'Target.receivedMessageFromTarget',
+  'Target.targetCrashed',
   'Target.targetCreated',
   'Target.targetDestroyed',
   'Target.targetInfoChanged',
@@ -154,6 +155,8 @@ test('every Rust CLI and client method has an explicit content policy', async ()
   ])
     assert.ok(literals(control).includes(method), method);
   assert.ok(literals(refused).includes('Runtime.addBinding'));
+  for (const method of ['Page.getResourceContent', 'Page.searchInResource'])
+    assert.ok(literals(content).includes(method) && !literals(refused).includes(method), method);
   assert.ok(literals(content).includes('Runtime.removeBinding'));
   assert.ok(literals(content).includes('Network.getResponseBody'));
   for (const event of [
@@ -426,6 +429,85 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Target.targetInfoChanged',
       ],
     },
+    'resource_url_reads_test.rs': {
+      sent: ['Target.attachToTarget', 'Page.getResourceContent', 'Page.searchInResource'],
+      events: [],
+    },
+    'sealed_fresh_tree_test.rs': {
+      sent: [
+        'Target.attachToTarget',
+        'Page.getFrameTree',
+        'Page.getResourceTree',
+        'Runtime.evaluate',
+        'DOM.getDocument',
+        'Page.captureScreenshot',
+        'Page.navigate',
+        'Runtime.enable',
+      ],
+      events: [
+        'Inspector.targetCrashed',
+        'Page.documentOpened',
+        'Page.frameAttached',
+        'Page.frameDetached',
+        'Page.frameNavigated',
+        'Page.frameStartedNavigating',
+        'Page.navigatedWithinDocument',
+        'Target.detachedFromTarget',
+        'Target.targetCrashed',
+        'Target.targetInfoChanged',
+      ],
+    },
+    'coverage_evidence_test.rs': {
+      sent: [
+        'Debugger.getScriptSource',
+        'Debugger.setSkipAllPauses',
+        'Profiler.takePreciseCoverage',
+        'CSS.stopRuleUsageTracking',
+        'Runtime.addBinding',
+        'Page.addScriptToEvaluateOnNewDocument',
+      ],
+      events: [
+        'Page.frameNavigated',
+        'Page.documentOpened',
+        'Network.loadingFailed',
+        'Network.requestWillBeSent',
+        'Runtime.consoleAPICalled',
+        'Runtime.executionContextCreated',
+        'Debugger.scriptParsed',
+        'CSS.styleSheetAdded',
+      ],
+    },
+    'coverage_case_b_test.rs': {
+      sent: [
+        'Target.attachToTarget',
+        'Runtime.enable',
+        'Profiler.enable',
+        'Profiler.startPreciseCoverage',
+        'Profiler.takePreciseCoverage',
+        'Profiler.getBestEffortCoverage',
+        'Debugger.enable',
+        'Debugger.getScriptSource',
+        'Debugger.resume',
+        'DOM.enable',
+        'CSS.enable',
+        'CSS.getStyleSheetText',
+        'CSS.startRuleUsageTracking',
+        'CSS.stopRuleUsageTracking',
+      ],
+      events: [
+        'CSS.styleSheetAdded',
+        'Debugger.scriptParsed',
+        'Debugger.paused',
+        'Debugger.resumed',
+        'Network.requestWillBeSent',
+        'Network.responseReceived',
+        'Network.responseReceivedExtraInfo',
+        'Page.frameNavigated',
+        'Page.frameStartedNavigating',
+        'Runtime.executionContextCreated',
+        'Runtime.executionContextsCleared',
+      ],
+    },
     'coverage_test.rs': {
       sent: [
         'DOM.enable',
@@ -444,17 +526,21 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'CSS.getStyleSheetText',
         'CSS.startRuleUsageTracking',
         'CSS.stopRuleUsageTracking',
+        'Page.getResourceContent',
+        'Page.searchInResource',
       ],
       events: [
         'CSS.styleSheetAdded',
         'Debugger.scriptParsed',
         'Debugger.scriptFailedToParse',
         'Network.requestWillBeSent',
+        'Network.responseReceived',
         'Network.responseReceivedExtraInfo',
         'Profiler.consoleProfileFinished',
         'Profiler.consoleProfileStarted',
         'Profiler.preciseCoverageDeltaUpdate',
         'Page.frameNavigated',
+        'Page.navigatedWithinDocument',
         'Runtime.executionContextsCleared',
       ],
     },
@@ -646,6 +732,7 @@ test('every Rust CLI and client method has an explicit content policy', async ()
     },
     'sealed_test.rs': {
       sent: [
+        'Target.attachToTarget',
         'Performance.enable',
         'Audits.enable',
         'CSS.enable',
@@ -668,6 +755,10 @@ test('every Rust CLI and client method has an explicit content policy', async ()
         'Runtime.enable',
         'Log.enable',
         'Network.enable',
+        'Network.setCacheDisabled',
+        'Network.overrideNetworkState',
+        'Network.emulateNetworkConditionsByRule',
+        'Network.emulateNetworkConditions',
         'Page.captureScreenshot',
         'DOM.describeNode',
       ],

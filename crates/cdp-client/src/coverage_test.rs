@@ -1,7 +1,7 @@
 const COVERAGE_URL: &str = "https://example.test/file.js";
 
 fn coverage_sheet(s: &str, id: &str, frame: &str) -> Value {
-    json!({"method":"CSS.styleSheetAdded","sessionId":s,"params":{"header":{"frameId":frame,"styleSheetId":id,"sourceURL":COVERAGE_URL,"origin":"regular"}}})
+    json!({"method":"CSS.styleSheetAdded","sessionId":s,"params":{"header":{"frameId":frame,"styleSheetId":id,"sourceURL":COVERAGE_URL,"origin":"regular","isInline":false}}})
 }
 
 fn coverage_profiles(s: &str) -> [Value; 2] {
@@ -479,4 +479,228 @@ fn coverage_mixed_page_withholds_same_process_child_and_stale_accumulated_entrie
     cdp.absorb(subscription_script(&s, "child", COVERAGE_URL));
     cdp.absorb(coverage_sheet(&s, "child", "T"));
     coverage_sample(&mut cdp, &s, "current");
+}
+
+fn coverage_network_event(session: &str, id: &str, kind: &str, frame: &str, loader: &str, url: &str, status: Option<u16>) -> Value {
+    let mut params = json!({"requestId":id,"type":kind,"frameId":frame,"loaderId":loader});
+    let method = if let Some(status) = status {
+        params["response"] = json!({"url":url,"status":status,"headers":{}});
+        "Network.responseReceived"
+    } else {
+        params["request"] = json!({"url":url,"method":"GET","headers":{}});
+        "Network.requestWillBeSent"
+    };
+    json!({"method":method,"sessionId":session,"params":params})
+}
+
+fn coverage_network(cdp: &mut Cdp, session: &str, id: &str, kind: &str, frame: &str, loader: &str, url: &str, response: bool) {
+    cdp.absorb(coverage_network_event(session, id, kind, frame, loader, url, response.then_some(200)));
+}
+
+fn coverage_load(cdp: &mut Cdp, kind: &str, loader: &str, url: &str) {
+    let observer = cdp.guards["T"].clone();
+    for response in [false, true] {
+        coverage_network(cdp, &observer, &format!("{loader}-{kind}-{url}"), kind, "T", loader, url, response);
+    }
+}
+
+fn coverage_fetched_source(cdp: &mut Cdp, kind: &str, evidence: &str, url: &str) {
+    let observer = cdp.guards["T"].clone();
+    match evidence {
+        "request" => coverage_network(cdp, &observer, "R", kind, "T", "L0", url, false),
+        "complete" | "repeated" => coverage_load(cdp, kind, "L0", url),
+        "other-loader" => coverage_load(cdp, kind, "L9", url),
+        "redirect" => {
+            let start = "https://example.test/start";
+            coverage_network(cdp, &observer, "hop", kind, "T", "L0", start, false);
+            cdp.absorb(json!({"method":"Network.requestWillBeSent","sessionId":observer,"params":{"requestId":"hop","type":kind,"frameId":"T","loaderId":"L0",
+                "redirectResponse":{"url":start,"status":302,"headers":{"Location":url}},"request":{"url":url,"method":"GET"}}}));
+            coverage_network(cdp, &observer, "hop", kind, "T", "L0", url, true);
+        }
+        _ => {}
+    }
+    if evidence == "repeated" {
+        for response in [false, true] { coverage_network(cdp, &observer, "again", kind, "T", "L0", url, response); }
+    }
+}
+
+const COVERAGE_EVIDENCE: [&str; 6] = ["none", "request", "complete", "redirect", "repeated", "other-loader"];
+
+#[test]
+fn fetched_sources_stay_published_readable_and_sampled_whatever_the_request_log() {
+    for kind in ["Script", "Stylesheet"] {
+        for evidence in COVERAGE_EVIDENCE {
+            let (mut cdp, _, s) = coverage_seed();
+            coverage_setup(&mut cdp, &s);
+            let url = "https://example.test/fetched";
+            coverage_fetched_source(&mut cdp, kind, evidence, url);
+            let (event, method, key) = if kind == "Script" {
+                let mut event = subscription_script(&s, "current", COVERAGE_URL);
+                event["params"]["embedderName"] = json!(url);
+                (event, "Debugger.getScriptSource", "scriptId")
+            } else {
+                let mut event = coverage_sheet(&s, "current", "T");
+                event["params"]["header"]["sourceURL"] = json!(url);
+                (event, "CSS.getStyleSheetText", "styleSheetId")
+            };
+            let mark = cdp.events.len();
+            cdp.absorb(event.clone());
+            assert!(cdp.events[mark..].contains(&event), "{kind} {evidence} publication");
+            assert!(cdp.call(method, json!({key:"current"}), Some(&s)).is_ok(), "{kind} {evidence} read");
+            let (pull, field) = if kind == "Script" { ("Profiler.takePreciseCoverage", "result") } else { ("CSS.stopRuleUsageTracking", "ruleUsage") };
+            let sample = cdp.call(pull, json!({}), Some(&s)).unwrap();
+            assert!(sample[field].as_array().unwrap().iter().any(|r| r[key] == "current"), "{kind} {evidence} sample");
+        }
+    }
+}
+
+#[test]
+fn coverage_reload_retires_the_old_loaders_sources() {
+    let (mut cdp, state, s) = coverage_seed();
+    coverage_setup(&mut cdp, &s);
+    let read = |cdp: &mut Cdp, method: &str, key: &str, id: &str| cdp.call(method, json!({key:id}), Some(&s));
+    let guard = cdp.guards["T"].clone();
+    let frame = json!({"id":"T","loaderId":"NEW","url":"https://example.test/","securityOrigin":"https://example.test"});
+    state.borrow_mut().frame = PopupFrame::Frame(frame.clone());
+    cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":guard,"params":{"frame":frame}}));
+    cdp.absorb(json!({"method":"Runtime.executionContextsCleared","sessionId":s,"params":{}}));
+    subscription_context(&mut cdp, &s, "after-reload", "", "https://example.test");
+    for (kind, method, key) in [("Script","Debugger.getScriptSource","scriptId"),("Stylesheet","CSS.getStyleSheetText","styleSheetId")] {
+        assert!(read(&mut cdp, method, key, "replay").is_err());
+        let event = if kind == "Script" { subscription_script(&s, "current", COVERAGE_URL) } else { coverage_sheet(&s, "current", "T") };
+        let mark = cdp.events.len();
+        cdp.absorb(event.clone());
+        assert!(cdp.events[mark..].contains(&event));
+        assert!(read(&mut cdp, method, key, "current").is_ok());
+    }
+    coverage_sample(&mut cdp, &s, "current");
+}
+
+#[test]
+fn inspector_and_injected_sheets_stay_published_readable_and_sampled_like_other_css_origins() {
+    for inline in [false, true] {
+        for (origin, public) in [(None, true), (Some(json!(7)), false), (Some(json!("inspector")), true), (Some(json!("injected")), true),
+            (Some(json!("regular")), true), (Some(json!("user-agent")), true)] {
+            let (mut cdp, _, s) = coverage_seed();
+            coverage_setup(&mut cdp, &s);
+            let mut sheet = coverage_sheet(&s, "current", "T");
+            let h = sheet["params"]["header"].as_object_mut().unwrap();
+            h.insert("isInline".into(), json!(inline));
+            match &origin { Some(value) => h.insert("origin".into(), value.clone()), None => h.remove("origin") };
+            let mark = cdp.events.len();
+            cdp.absorb(sheet.clone());
+            let published = cdp.events[mark..].contains(&sheet);
+            let read = cdp.call("CSS.getStyleSheetText", json!({"styleSheetId":"current"}), Some(&s)).is_ok();
+            let sample = cdp.call("CSS.stopRuleUsageTracking", json!({}), Some(&s)).unwrap();
+            let used = sample["ruleUsage"].as_array().unwrap().iter().any(|r| r["styleSheetId"] == "current");
+            assert_eq!((published, read, used), (public, public, public), "{inline} {origin:?}");
+        }
+    }
+}
+
+#[test]
+fn a_document_url_script_keeps_working_through_history_changes_and_later_matching_requests() {
+    let (mut cdp, state, s) = coverage_seed();
+    coverage_setup(&mut cdp, &s);
+    let guard = cdp.guards["T"].clone();
+    let original = "https://example.test/document";
+    let history = "https://example.test/later";
+    coverage_network(&mut cdp, &guard, "L1", "Document", "T", "L1", original, false);
+    let mut frame = json!({"id":"T","loaderId":"L1","url":original,"urlFragment":"#first","securityOrigin":"https://example.test"});
+    state.borrow_mut().frame = PopupFrame::Frame(frame.clone());
+    cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":guard,"params":{"frame":frame,"type":"Navigation"}}));
+    cdp.absorb(json!({"method":"Runtime.executionContextsCleared","sessionId":s,"params":{}}));
+    subscription_context(&mut cdp, &s, "new-world", "", "https://example.test");
+    let mut script = subscription_script(&s, "current", COVERAGE_URL);
+    script["params"]["embedderName"] = json!(original);
+    cdp.absorb(script.clone());
+    let read = |cdp: &mut Cdp, id: &str| cdp.call("Debugger.getScriptSource", json!({"scriptId":id}), Some(&s)).is_ok();
+    let sampled = |cdp: &mut Cdp, id: &str| cdp.call("Profiler.takePreciseCoverage", json!({}), Some(&s)).unwrap()["result"].as_array().unwrap().iter().any(|r| r["scriptId"] == id);
+    assert!(cdp.events.contains(&script) && read(&mut cdp, "current") && sampled(&mut cdp, "current"));
+    frame["url"] = json!(history);
+    frame.as_object_mut().unwrap().remove("urlFragment");
+    state.borrow_mut().frame = PopupFrame::Frame(frame);
+    cdp.absorb(json!({"method":"Page.navigatedWithinDocument","sessionId":guard,"params":{"frameId":"T","url":history,"navigationType":"historyApi"}}));
+    assert!(read(&mut cdp, "current") && sampled(&mut cdp, "current"));
+    let mut other = subscription_script(&s, "history-only", history);
+    other["params"]["embedderName"] = json!(history);
+    let mark = cdp.events.len();
+    cdp.absorb(other.clone());
+    assert!(cdp.events[mark..].contains(&other));
+    coverage_network(&mut cdp, &guard, "pending", "Script", "T", "L1", original, false);
+    assert!(read(&mut cdp, "current") && sampled(&mut cdp, "current"));
+    let mut later = subscription_script(&s, "after-request", original);
+    later["params"]["embedderName"] = json!(original);
+    let mark = cdp.events.len();
+    cdp.absorb(later.clone());
+    assert!(cdp.events[mark..].contains(&later) && read(&mut cdp, "after-request"));
+}
+
+#[test]
+fn resource_url_reads_do_not_depend_on_source_publication() {
+    let (mut cdp, _, s) = coverage_seed();
+    coverage_setup(&mut cdp, &s);
+    let script_url = "https://example.test/only-script.js";
+    let sheet_url = "https://example.test/only-sheet.css";
+    coverage_load(&mut cdp, "Script", "L0", script_url);
+    coverage_load(&mut cdp, "Stylesheet", "L0", sheet_url);
+    cdp.absorb(subscription_script(&s, "one-script", script_url));
+    let mut sheet = coverage_sheet(&s, "one-sheet", "T");
+    sheet["params"]["header"]["sourceURL"] = json!(sheet_url);
+    cdp.absorb(sheet);
+    assert_eq!(cdp.call("Debugger.getScriptSource", json!({"scriptId":"one-script"}), Some(&s)).unwrap()["scriptSource"], "ordinary source");
+    assert_eq!(cdp.call("CSS.getStyleSheetText", json!({"styleSheetId":"one-sheet"}), Some(&s)).unwrap()["text"], "ordinary sheet");
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let peer = std::mem::replace(&mut cdp.ws, Box::new(Pending { inbox: VecDeque::new(), answer: |_| vec![] }));
+    cdp.ws = Box::new(SubscriptionWire { peer, drop_next_resume_reply:false, sent:sent.clone(), inbox:VecDeque::new() });
+    for url in [script_url, sheet_url, "https://example.test/image.png", "https://example.test/unpublished.js", POPUP_SEVEN] {
+        for (method, params) in [
+            ("Page.getResourceContent", json!({"frameId":"T","url":url})),
+            ("Page.searchInResource", json!({"frameId":"T","url":url,"query":"ordinary"})),
+        ] {
+            let from = sent.borrow().len();
+            let result = cdp.call(method, params.clone(), Some(&s));
+            let forwarded = sent.borrow()[from..].iter().any(|c| c["method"] == method && c["params"]["url"] == url);
+            if url == POPUP_SEVEN {
+                assert!(result.unwrap_err().starts_with("slicc: refused:") && !forwarded, "{method} {url}");
+            } else {
+                assert!(result.is_ok() && forwarded, "{method} {url}");
+            }
+        }
+    }
+}
+
+#[test]
+fn stylesheets_in_an_opaque_data_child_are_published_while_its_scripts_stay_withheld() {
+    for url in ["data:text/html,child", "about:srcdoc", "about:blank"] {
+        let placeable = url.starts_with("data:");
+        let (mut cdp, state, s) = coverage_seed();
+        coverage_setup(&mut cdp, &s);
+        let guard = cdp.guards["T"].clone();
+        let child = json!({"id":"C","parentId":"T","loaderId":"LC","url":url,"securityOrigin":"://"});
+        let root = json!({"id":"T","loaderId":"L0","url":"https://example.test/","securityOrigin":"https://example.test"});
+        state.borrow_mut().frame = PopupFrame::Tree(json!({"frameTree":{"frame":root,"childFrames":[{"frame":child}]}}));
+        cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":guard,"params":{"frame":child}}));
+        cdp.absorb(json!({"method":"Runtime.executionContextCreated","sessionId":s,"params":{"context":{"id":9,"uniqueId":"opaque-child","origin":"null","auxData":{"isDefault":true,"frameId":"C"}}}}));
+        let sheet = coverage_sheet(&s, "current", "C");
+        let mut script = subscription_script(&s, "current", COVERAGE_URL);
+        script["params"]["executionContextId"] = json!(9);
+        let mark = cdp.events.len();
+        cdp.absorb(sheet.clone());
+        cdp.absorb(script.clone());
+        assert!(!cdp.events[mark..].contains(&script), "{url}");
+        assert!(cdp.call("Debugger.getScriptSource", json!({"scriptId":"current"}), Some(&s)).is_err(), "{url}");
+        if !placeable {
+            assert!(!cdp.events[mark..].contains(&sheet), "{url}");
+            assert_eq!(cdp.verify_page_scope_state(Some(&s)).err().as_deref(), Some(super::UNPLACEABLE), "{url}");
+            continue;
+        }
+        assert!(cdp.events[mark..].contains(&sheet), "{url}");
+        assert_eq!(cdp.call("CSS.getStyleSheetText", json!({"styleSheetId":"current"}), Some(&s)).unwrap()["text"], "ordinary sheet", "{url}");
+        let usage = cdp.call("CSS.stopRuleUsageTracking", json!({}), Some(&s)).unwrap();
+        assert!(usage["ruleUsage"].as_array().unwrap().iter().any(|r| r["styleSheetId"] == "current"), "{url}");
+        let facts = cdp.source_facts.borrow();
+        let proof = &facts.iter().rev().find(|f| f["method"] == "CSS.styleSheetAdded").unwrap()["proof"];
+        assert_eq!(proof["opaqueDocuments"]["C"]["loaderId"], "LC", "{url}");
+    }
 }
