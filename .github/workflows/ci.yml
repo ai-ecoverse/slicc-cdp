@@ -29,6 +29,10 @@ jobs:
         npm run lint
         # renovate: datasource=crate depName=cargo-semver-checks
         SEMVER_CHECKS=0.52.0 node scripts/public-api.mjs
+        export PATH="$HOME/.cargo/bin:$PATH"
+        rustup toolchain install
+        npm run build:wasm
+        npm run check:wasm-size
       test-glob: test/integration/*.test.mjs
       test-model: select
       test-model-always: |
@@ -45,6 +49,7 @@ jobs:
         test/integration/release-checksums.test.mjs
         test/integration/snapshot-shadow-refs.test.mjs
         test/integration/test-model.test.mjs
+        test/integration/wasm-size.test.mjs
         test/integration/workflows.test.mjs
       windows-test: |
         rustup toolchain install

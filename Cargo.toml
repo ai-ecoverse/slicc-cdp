@@ -1,3 +1,10 @@
 [workspace]
 resolver = "2"
 members = ["crates/cdp-client", "crates/discovery", "crates/playwright-cli", "crates/curlwright"]
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

@@ -20,13 +20,17 @@ const ci = readFileSync(path.join(root, '.github/workflows/ci.yml'), 'utf8');
 const lint = ci.match(/\n {6}lint: \|\n((?: {8}.*\n)+)/)?.[1] ?? '';
 const commits = (...messages) => messages.map((message, at) => ({ hash: `${at}`, message }));
 
-test('the lint input runs the repo lint, then the public API check at a pinned cargo-semver-checks', () => {
+test('the lint input runs the repo lint, the public API check at a pinned cargo-semver-checks, then the wasm build and its size check', () => {
   assert.equal(
     lint,
     [
       '        npm run lint',
       '        # renovate: datasource=crate depName=cargo-semver-checks',
       '        SEMVER_CHECKS=0.52.0 node scripts/public-api.mjs',
+      '        export PATH="$HOME/.cargo/bin:$PATH"',
+      '        rustup toolchain install',
+      '        npm run build:wasm',
+      '        npm run check:wasm-size',
       '',
     ].join('\n')
   );
