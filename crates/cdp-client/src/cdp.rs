@@ -7986,6 +7986,7 @@ mod tests {
     include!("response_cookie_test.rs");
     include!("sign_in_origins_test.rs");
     include!("popup_error_attach_test.rs");
+    include!("navigation_away_test.rs");
     include!("sealed_test.rs");
     include!("seal_boundary_test.rs");
     include!("sealed_recovery_test.rs");

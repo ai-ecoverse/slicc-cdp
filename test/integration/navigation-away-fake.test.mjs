@@ -930,3 +930,247 @@ for (const transport of ['native', 'kernel']) {
     }
   });
 }
+
+const sealedOrigin = 'https://seven.sliccy.ai';
+const sealedStart = {
+  frameTree: {
+    frame: {
+      id: 'top',
+      loaderId: 'L1',
+      url: sealedOrigin,
+      unreachableUrl: sealedOrigin,
+      securityOrigin: '',
+    },
+  },
+};
+const sealedFrame = (edit) => {
+  const tree = structuredClone(sealedStart);
+  edit(tree);
+  return tree;
+};
+
+async function sealedSetup(transport, { tree = sealedStart, commit = 'ordinary' } = {}) {
+  let committed = false;
+  const backend = await fakeCdp({
+    attachEvents: true,
+    intercept(message, send) {
+      if (message.method === 'Page.getFrameTree' && !committed) {
+        send({ id: message.id, sessionId: message.sessionId, result: tree });
+        return true;
+      }
+      if (message.method !== 'Page.navigate') return false;
+      if (commit === 'ack') {
+        send({
+          id: message.id,
+          sessionId: message.sessionId,
+          result: { frameId: 'top', loaderId: 'NEW' },
+        });
+        return true;
+      }
+      committed = true;
+      const frame = {
+        id: 'top',
+        loaderId: 'NEW',
+        url: message.params.url,
+        securityOrigin: new URL(message.params.url).origin,
+      };
+      Object.assign(backend.targets[0], { url: message.params.url, frame, loaderId: 'NEW' });
+      delete backend.targets[0].history;
+      send({
+        id: message.id,
+        sessionId: message.sessionId,
+        result: { frameId: 'top', loaderId: 'NEW' },
+      });
+      send({
+        sessionId: message.sessionId,
+        method: 'Page.frameNavigated',
+        params: { frame, type: 'Navigation' },
+      });
+      send({ sessionId: message.sessionId, method: 'Page.loadEventFired', params: {} });
+      return true;
+    },
+  });
+  backend.targets.push({
+    targetId: 'TAB',
+    url: sealedOrigin,
+    history: { currentIndex: 0, entries: [{ id: 1, url: sealedOrigin, title: '' }] },
+  });
+  const runner =
+    transport === 'native'
+      ? nativeRunner(binary('playwright-cli'), binary('curlwright'), backend.url)
+      : await kernelRunner(
+          path.join(wasm, 'playwright-cli.wasm'),
+          path.join(wasm, 'curlwright.wasm'),
+          backend.url
+        );
+  const cwd = await runner.fresh();
+  return { backend, runner, cwd };
+}
+
+for (const transport of ['native', 'kernel']) {
+  test(`navigate away recovers from the published sealed start without a pause (${transport})`, {
+    timeout: 120_000,
+  }, async () => {
+    const { backend, runner, cwd } = await sealedSetup(transport);
+    const pw = (args) => runner.playwright([...args, '--tab', 'TAB'], cwd);
+    try {
+      const result = await pw(['goto', ordinary]);
+      assert.equal(result.code, 0, result.stderr);
+      clean(result);
+      const navigations = backend.calls.filter((call) => call.method === 'Page.navigate');
+      assert.equal(navigations.length, 1);
+      assert.deepEqual(navigations[0].params, { url: ordinary });
+      const session = navigations[0].sessionId;
+      assert.deepEqual(
+        backend.calls.filter((call) => call.sessionId === session).map((call) => call.method),
+        ['Page.getFrameTree', 'Page.enable', 'Page.navigate']
+      );
+      const detached = backend.calls.findIndex(
+        (call) => call.method === 'Target.detachFromTarget' && call.params.sessionId === session
+      );
+      assert.ok(detached > 0);
+      assert.ok(!backend.calls.slice(0, detached).some((call) => call.method.startsWith('Fetch.')));
+      unobserved(backend.calls.slice(0, detached));
+      const content = await pw(['eval', 'document.body.textContent']);
+      assert.equal(content.code, 0, content.stderr);
+      assert.match(content.stdout, /fake-eval/);
+      clean(content);
+    } finally {
+      await runner.close();
+      await backend.close();
+    }
+  });
+
+  for (const [miss, tree] of [
+    [
+      'disagreeing pair',
+      sealedFrame((t) => {
+        t.frameTree.frame.unreachableUrl = 'https://vault.sliccy.ai';
+      }),
+    ],
+    [
+      'path pair',
+      sealedFrame((t) => {
+        t.frameTree.frame.url = `${sealedOrigin}/private`;
+        t.frameTree.frame.unreachableUrl = `${sealedOrigin}/private`;
+      }),
+    ],
+    [
+      'error spelling origin',
+      sealedFrame((t) => {
+        t.frameTree.frame.securityOrigin = '://';
+      }),
+    ],
+    [
+      'live origin',
+      sealedFrame((t) => {
+        t.frameTree.frame.securityOrigin = sealedOrigin;
+      }),
+    ],
+    [
+      'unprotected origin',
+      sealedFrame((t) => {
+        t.frameTree.frame.url = 'https://ordinary.example';
+        t.frameTree.frame.unreachableUrl = 'https://ordinary.example';
+      }),
+    ],
+    [
+      'extra field',
+      sealedFrame((t) => {
+        t.frameTree.frame.name = 'AWAY_SECRET';
+      }),
+    ],
+    [
+      'descendant',
+      sealedFrame((t) => {
+        t.frameTree.childFrames = [
+          {
+            frame: {
+              id: 'child',
+              parentId: 'top',
+              loaderId: 'C1',
+              url: 'about:blank',
+              securityOrigin: '://',
+            },
+          },
+        ];
+      }),
+    ],
+    [
+      'outer field',
+      sealedFrame((t) => {
+        t.other = true;
+      }),
+    ],
+  ]) {
+    test(`navigate away refuses a sealed start near miss ${miss} (${transport})`, {
+      timeout: 60_000,
+    }, async () => {
+      const { backend, runner, cwd } = await sealedSetup(transport, { tree });
+      try {
+        const result = await runner.playwright(['goto', ordinary, '--tab', 'TAB'], cwd);
+        assert.notEqual(result.code, 0);
+        assert.equal(result.stderr, stopped('target'));
+        clean(result);
+        assert.ok(
+          !backend.calls.some((call) =>
+            ['Page.enable', 'Page.navigate', 'Fetch.enable'].includes(call.method)
+          )
+        );
+      } finally {
+        await runner.close();
+        await backend.close();
+      }
+    });
+  }
+
+  test(`navigate away from a sealed start refuses an acknowledged navigation without a commit (${transport})`, {
+    timeout: 90_000,
+  }, async () => {
+    const { backend, runner, cwd } = await sealedSetup(transport, { commit: 'ack' });
+    try {
+      const result = await runner.playwright(['goto', ordinary, '--tab', 'TAB'], cwd);
+      assert.notEqual(result.code, 0);
+      assert.equal(result.stdout, '');
+      clean(result);
+      assert.equal(backend.calls.filter((call) => call.method === 'Page.navigate').length, 1);
+      assert.ok(!backend.calls.some((call) => call.method.startsWith('Fetch.')));
+      const content = await runner.playwright(
+        ['eval', 'document.body.textContent', '--tab', 'TAB'],
+        cwd
+      );
+      assert.notEqual(content.code, 0);
+      clean(content);
+    } finally {
+      await runner.close();
+      await backend.close();
+    }
+  });
+
+  test(`navigate away keeps a raw error start on the direct path without a pause (${transport})`, {
+    timeout: 60_000,
+  }, async () => {
+    const { backend, runner, cwd } = await setup(transport, {
+      gate: 'direct',
+      intercept(message, send) {
+        if (message.method !== 'Page.navigate') return false;
+        const frame = committedFrame();
+        Object.assign(backend.targets[0], { url: ordinary, frame });
+        delete backend.targets[0].history;
+        finish(send, message);
+        return true;
+      },
+    });
+    try {
+      const result = await runner.playwright(['goto', ordinary, '--tab', 'T'], cwd);
+      assert.notEqual(result.code, 0);
+      clean(result);
+      const navigate = backend.calls.findIndex((call) => call.method === 'Page.navigate');
+      assert.ok(navigate > 0);
+      assert.ok(backend.calls.slice(0, navigate).some((call) => call.method === 'Fetch.enable'));
+    } finally {
+      await runner.close();
+      await backend.close();
+    }
+  });
+}

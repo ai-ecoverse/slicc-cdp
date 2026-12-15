@@ -82,6 +82,11 @@ impl Cdp {
         let navigated = (|| {
             let delegated = match self.raw_exchange("Page.getFrameTree", json!({}), Some(&session), DOCUMENT_CHECK, false) {
                 Ok(tree) if tree == json!({"frameTree":{"frame":{"id":"0","url":"chrome-error://chromewebdata/","securityOrigin":"://"}}}) => true,
+                Ok(tree) if self.away_sealed_start(target, &session, &tree) => {
+                    let loader = tree.pointer("/frameTree/frame/loaderId").and_then(Value::as_str).unwrap_or("").to_string();
+                    self.away_sessions.get_mut(&session).unwrap().old_loaders.insert(loader);
+                    true
+                }
                 Ok(tree) => {
                     let root = tree.get("frameTree").ok_or_else(|| self.away_failure())?;
                     if root.pointer("/frame/parentId").is_some() || !self.away_error_tree(root) { return Err(self.away_failure()) }
@@ -161,6 +166,26 @@ impl Cdp {
     }
 
     fn away_failure(&self) -> String { format!("{}\n", self.guard.refusal()) }
+
+    fn away_sealed_start(&self, target: &str, session: &str, tree: &Value) -> bool {
+        let only = |value: &Value, keys: &[&str]| value.as_object().is_some_and(|object| object.keys().all(|key| keys.contains(&key.as_str())));
+        let node = &tree["frameTree"];
+        let frame = &node["frame"];
+        let text = |key: &str| frame.get(key).and_then(Value::as_str);
+        let fields = ["id", "loaderId", "url", "unreachableUrl", "securityOrigin"];
+        if !only(tree, &["frameTree"]) || !only(node, &["frame", "childFrames"])
+            || node.get("childFrames").is_some_and(|children| children.as_array().is_none_or(|children| !children.is_empty()))
+            || !only(frame, &fields) || fields.iter().any(|key| text(*key).is_none()) { return false }
+        let (id, loader, url) = (text("id").unwrap(), text("loaderId").unwrap(), text("url").unwrap());
+        let origin = url::Url::parse(url).map(|parsed| parsed.origin().ascii_serialization()).unwrap_or_default();
+        let reported = self.targets.get(target).and_then(|info| info.get("url")).and_then(Value::as_str).unwrap_or("");
+        super::frame_text_known(id) && super::frame_text_known(loader) && text("securityOrigin") == Some("")
+            && super::frame_text_known(&origin) && url == origin && text("unreachableUrl") == Some(url) && self.guard.url(url)
+            && url::Url::parse(reported).is_ok_and(|parsed| parsed.origin().ascii_serialization() == origin)
+            && self.session_target(session).is_none_or(|owner| owner == target)
+            && self.documents.get(target).is_none_or(|doc| doc.frame_id == id && (doc.loader_id.is_empty() || doc.loader_id == loader))
+            && self.document_versions.iter().all(|((owner, frame), known)| owner != target || frame != id || known == loader)
+    }
 
     fn away_error_tree(&self, node: &Value) -> bool {
         let Some(frame) = node.get("frame") else { return false };
