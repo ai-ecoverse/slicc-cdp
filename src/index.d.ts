@@ -79,6 +79,7 @@ export declare function installBrowser(options?: {
   withDeps?: boolean;
   force?: boolean;
   fetch?: typeof fetch;
+  sleep?: (ms: number) => Promise<void>;
   log?: (line: string) => void;
 }): Promise<InstalledBrowser & { installed: boolean }>;
 
