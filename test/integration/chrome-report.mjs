@@ -87,6 +87,7 @@ export const CHROME_FILES = new Set(
     'snapshot-golden',
     'snapshot-oopif-chrome',
     'storage-chrome',
+    'wasm-timing-chrome',
   ].map((name) => path.join(directory, `${name}.test.mjs`))
 );
 
