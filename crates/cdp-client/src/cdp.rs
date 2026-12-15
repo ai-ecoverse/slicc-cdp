@@ -2099,6 +2099,9 @@ impl Cdp {
                             let url = self.targets.get(&target).and_then(|info| info.get("url")).and_then(Value::as_str).unwrap_or("");
                             return Err(format!("{}\n", self.guard.refusal_for_url(url)));
                         }
+                        if self.targets.get(&target).and_then(|info| info.get("type")).and_then(Value::as_str) == Some("browser") {
+                            return Err(self.unverified());
+                        }
                     } else if self.target_protected(&target, false)? {
                         let url = self.targets.get(&target).and_then(|info| info.get("url")).and_then(Value::as_str).unwrap_or("");
                         return Err(format!("{}\n", self.guard.refusal_for_url(url)));

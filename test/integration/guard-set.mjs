@@ -11,6 +11,7 @@ import { beaconRecord, beaconRow } from './beacon-record.mjs';
 import { launchBrowser, rawSocket } from './browser.mjs';
 import { requireChrome } from './chrome-policy.mjs';
 import { acquire, cleanup, cleanupGrace, deadline, normalizeError } from './cleanup.mjs';
+import { commandScopeReplay } from './command-scope-replay.mjs';
 import {
   requireAttribution,
   withDocumentAttribution,
@@ -446,6 +447,7 @@ export async function runPartition(t, id) {
         remaining()
       );
       requireRedirectRegistration(fixture);
+      fixture.openCommandScopeReplay = commandScopeReplay;
       const targets = origins(fixture);
       const beacons = beaconRecord(targets);
       const execution = await run(selected, {
