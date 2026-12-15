@@ -2940,12 +2940,16 @@ impl Cdp {
     fn worker_creator_ordinary(&self, info: &Value) -> bool {
         let creators: Vec<&str> = ["parentId", "parentFrameId", "openerId", "openerFrameId"].iter()
             .filter_map(|key| info.get(*key).and_then(Value::as_str)).filter(|id| !id.is_empty()).collect();
-        !creators.is_empty() && creators.iter().all(|id| self.targets.get(id).is_some_and(|creator| {
-            matches!(creator.get("type").and_then(Value::as_str), Some("page" | "iframe"))
-                && creator.get("url").and_then(Value::as_str).and_then(|url| url::Url::parse(url).ok()).is_some_and(|url| matches!(url.scheme(), "http" | "https"))
+        let web = |text: &str| url::Url::parse(text).ok().is_some_and(|url| matches!(url.scheme(), "http" | "https"));
+        !creators.is_empty() && creators.iter().all(|id| match self.targets.get(*id) {
+            Some(creator) => matches!(creator.get("type").and_then(Value::as_str), Some("page" | "iframe"))
+                && creator.get("url").and_then(Value::as_str).is_some_and(web)
                 && !self.info_protected(creator) && !self.discovery_redacted(creator) && !self.hidden_iframe(creator)
-                && !self.error_iframe_hidden(creator) && !self.is_protected_target(id)
-        }))
+                && !self.error_iframe_hidden(creator) && !self.is_protected_target(id),
+            None => !self.frame_protected(id) && !self.protected_targets.contains(*id)
+                && self.frames.get(*id).is_some_and(|known| known.len() >= 2 && web(&known[0]) && web(&known[1])
+                    && known.iter().all(|text| !self.guard.url(text))),
+        })
     }
 
     fn hidden_worker(&self, info: &Value) -> bool {
