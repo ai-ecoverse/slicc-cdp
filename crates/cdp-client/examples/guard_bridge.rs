@@ -85,6 +85,19 @@ fn superseded(cdp: &Cdp, pending: &Pending) -> bool {
     })
 }
 
+fn navigation_in_flight(cdp: &Cdp, pending: &Pending) -> bool {
+    let mut started = false;
+    for event in cdp.events()[pending.from..].iter().filter(|event| event["sessionId"] == pending.session) {
+        let frame = event["params"]["frameId"] == pending.document.frame || event["params"]["frame"]["id"] == pending.document.frame;
+        match event["method"].as_str() {
+            Some("Page.frameStartedNavigating") if frame => started = true,
+            Some("Page.frameNavigated" | "Page.frameStoppedLoading" | "Page.navigatedWithinDocument") if frame => started = false,
+            _ => {}
+        }
+    }
+    started
+}
+
 fn document_changed(cdp: &mut Cdp, pending: &Pending) -> bool {
     superseded(cdp, pending) || cdp.call_for("Page.getFrameTree", json!({}), Some(&pending.session), Duration::from_secs(2))
         .ok().and_then(|tree| frame_identity(&tree, Some(&pending.document.frame)))
@@ -117,7 +130,10 @@ fn poll(cdp: &mut Cdp, pending: &Pending) -> Option<Result<Value, String>> {
                 }
             } else if document_changed(cdp, pending) { return Some(Err(SUPERSEDED.to_string())) }
         }
-        Err(message) => return Some(Err(if document_changed(cdp, pending) { SUPERSEDED.to_string() } else { message })),
+        Err(_) if document_changed(cdp, pending) => return Some(Err(SUPERSEDED.to_string())),
+        Err(message) if message == cdp_client::cdp::UNVERIFIED && navigation_in_flight(cdp, pending)
+            && pending.started.elapsed() <= Duration::from_secs(30) => return None,
+        Err(message) => return Some(Err(message)),
     }
     (pending.started.elapsed() > Duration::from_secs(30)).then(|| Err("bridge evaluation timeout".into()))
 }
