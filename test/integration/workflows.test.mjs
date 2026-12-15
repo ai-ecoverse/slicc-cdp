@@ -101,7 +101,7 @@ test('semantic-release publishes to npm from the trusted ci.yml, with provenance
   assert.equal(pkg.fledgling.workflow, 'ci.yml');
   assert.equal(pkg.fledgling.repo, 'ai-ecoverse/slicc-cdp');
   assert.equal(pkg.publishConfig.provenance, true);
-  assert.equal(pkg.scripts.prepublishOnly, 'npm run build:wasm');
+  assert.equal(pkg.scripts.prepublishOnly, 'npm run build:wasm && npm run check:wasm-size');
   const release = JSON.parse(await read('.releaserc.json'));
   assert.deepEqual(release.branches, ['main']);
   assert.ok(release.plugins.includes('@semantic-release/npm'));
