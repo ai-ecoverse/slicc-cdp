@@ -456,6 +456,7 @@ export async function runPartition(t, id) {
         targets,
         catalog,
         capabilities: runCapabilities,
+        plannedTransport: 'cdp',
         variant: Object.keys(set.variants),
         parallel,
         clientFactory: async ({ slot, variant, detachDelay, vector }) => {
@@ -505,6 +506,7 @@ export async function runPartition(t, id) {
             );
             restoreClients.set(`${vector.id}/${target}/${variant}`, made.client.messages);
             restoreLedgers.set(`${vector.id}/${target}/${variant}`, made.forwardLedger);
+            made.unguarded.ws = browser.wsUrl;
             startup.markRowStarted();
             return made;
           }
@@ -635,6 +637,7 @@ export async function runPartition(t, id) {
               }
             };
           }
+          unguarded.ws = browser.wsUrl;
           startup.markRowStarted();
           return {
             client,
