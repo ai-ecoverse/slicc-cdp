@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import os, { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -25,7 +25,7 @@ const COMMANDS = {
   'eval innerText.length': ['eval', 'document.body.innerText.length'],
   'eval innerText': ['eval', 'document.body.innerText'],
 };
-const scratch = { dir: undefined };
+const scratch = { dir: undefined, error: undefined };
 const images = {};
 
 async function image(arm, playwright, curlwright, source) {
@@ -43,13 +43,14 @@ async function image(arm, playwright, curlwright, source) {
 async function packed(arm, version) {
   const dir = path.join(scratch.dir, arm);
   await mkdir(dir);
-  const { stdout } = await run(
-    'npm',
-    ['pack', `@ai-ecoverse/slicc-cdp@${version}`, '--pack-destination', dir, '--json'],
-    { cwd: dir, timeout: 300000, maxBuffer: 16 * 1024 * 1024 }
-  );
-  const [{ filename }] = JSON.parse(stdout);
-  await run('tar', ['-xzf', path.join(dir, filename), '-C', dir], { timeout: 120000 });
+  await run('npm', ['pack', `@ai-ecoverse/slicc-cdp@${version}`, '--pack-destination', dir], {
+    cwd: dir,
+    timeout: 300000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const tarballs = (await readdir(dir)).filter((name) => name.endsWith('.tgz'));
+  assert.equal(tarballs.length, 1, `npm pack ${version} wrote ${tarballs.join(', ')}`);
+  await run('tar', ['-xzf', path.join(dir, tarballs[0]), '-C', dir], { timeout: 120000 });
   const pkg = JSON.parse(await readFile(path.join(dir, 'package/package.json'), 'utf8'));
   assert.equal(pkg.version, version);
   return image(
@@ -94,12 +95,16 @@ before(
   async () => {
     if (chromeSkipReason()) return;
     scratch.dir = await mkdtemp(path.join(tmpdir(), 'slicc-cdp-wasm-timing-'));
-    for (const [arm, version] of Object.entries(PACKED)) {
-      progress(`packing ${version} for arm ${arm}`);
-      images[arm] = await packed(arm, version);
+    try {
+      for (const [arm, version] of Object.entries(PACKED)) {
+        progress(`packing ${version} for arm ${arm}`);
+        images[arm] = await packed(arm, version);
+      }
+      progress('building the tree with cargo --release for wasm32-wasip1');
+      images.C = await plainRelease(images.B.curlwright);
+    } catch (error) {
+      scratch.error = error;
     }
-    progress('building the tree with cargo --release for wasm32-wasip1');
-    images.C = await plainRelease(images.B.curlwright);
   },
   { timeout: 1500000 }
 );
@@ -208,6 +213,7 @@ chromeTest(
   'Chrome: the shipped wasm images against a plain release build, timed through the kernel on a large page',
   { timeout: 590000 },
   async (t) => {
+    if (scratch.error) throw scratch.error;
     for (const arm of ARMS) assert.ok(images[arm], `arm ${arm} has no image`);
     const page = await site();
     t.after(() => page.close());
