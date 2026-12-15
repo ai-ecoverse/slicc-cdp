@@ -17,7 +17,20 @@ import { progress } from './watchdog.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const run = promisify(execFile);
 const PACKED = { A: '2.16.1', B: '2.16.3' };
-const ARMS = ['A', 'B', 'C'];
+const ARMS = ['A', 'B', 'C', 'D', 'E'];
+const BUILT = {
+  C: { profile: 'release', overrides: [], label: 'cargo --release (opt-level 3)' },
+  D: {
+    profile: 'wasm-release',
+    overrides: ['profile.wasm-release.opt-level=3', 'profile.wasm-release.lto=false'],
+    label: 'wasm-release with opt-level 3, no LTO, codegen-units 1, strip symbols',
+  },
+  E: {
+    profile: 'wasm-release',
+    overrides: ['profile.wasm-release.opt-level=3', 'profile.wasm-release.lto="fat"'],
+    label: 'wasm-release with opt-level 3, fat LTO, codegen-units 1, strip symbols',
+  },
+};
 const WARMUP = 2;
 const ROUNDS = 7;
 const COMMANDS = {
@@ -61,15 +74,18 @@ async function packed(arm, version) {
   );
 }
 
-async function plainRelease(curlwright) {
-  const target = path.join(scratch.dir, 'target');
+async function built(arm, curlwright) {
+  const { profile, overrides, label } = BUILT[arm];
+  const target = path.join(scratch.dir, `target-${arm}`);
   const started = Date.now();
   await run(
     'cargo',
     [
       'build',
       '--locked',
-      '--release',
+      '--profile',
+      profile,
+      ...overrides.flatMap((value) => ['--config', value]),
       '--target',
       'wasm32-wasip1',
       '-p',
@@ -79,15 +95,15 @@ async function plainRelease(curlwright) {
       '--target-dir',
       target,
     ],
-    { cwd: root, timeout: 1200000, maxBuffer: 64 * 1024 * 1024 }
+    { cwd: root, timeout: 900000, maxBuffer: 64 * 1024 * 1024 }
   );
   const seconds = ((Date.now() - started) / 1000).toFixed(0);
   const { stdout } = await run('git', ['rev-parse', '--short=12', 'HEAD'], { cwd: root });
   return image(
-    'C',
-    path.join(target, 'wasm32-wasip1/release/playwright-cli.wasm'),
+    arm,
+    path.join(target, `wasm32-wasip1/${profile}/playwright-cli.wasm`),
     curlwright,
-    `tree ${stdout.trim()}, cargo --release (opt-level 3), built in ${seconds}s`
+    `tree ${stdout.trim()}, ${label}, built in ${seconds}s`
   );
 }
 
@@ -100,8 +116,10 @@ before(
         progress(`packing ${version} for arm ${arm}`);
         images[arm] = await packed(arm, version);
       }
-      progress('building the tree with cargo --release for wasm32-wasip1');
-      images.C = await plainRelease(images.B.curlwright);
+      for (const arm of Object.keys(BUILT)) {
+        progress(`building arm ${arm}: ${BUILT[arm].label}`);
+        images[arm] = await built(arm, images.B.curlwright);
+      }
     } catch (error) {
       scratch.error = error;
     }
@@ -199,11 +217,26 @@ test('the timing fixture is deterministic, under 500 kB, with thousands of eleme
 test('the timing table reports min, median and max per arm and the ratios of the medians', () => {
   assert.deepEqual(stats([5, 1, 3]), { n: 3, min: 1, median: 3, max: 5 });
   assert.deepEqual(stats([4, 1, 3, 2]), { n: 4, min: 1, median: 2.5, max: 4 });
-  const table = timingTable(['snapshot'], ARMS, {
+  const table = timingTable(['snapshot'], ['A', 'B', 'C'], {
     A: { snapshot: [10, 20, 30] },
     B: { snapshot: [20, 40, 60] },
     C: { snapshot: [16, 32, 48] },
   });
+  const five = timingTable(['snapshot'], ARMS, {
+    A: { snapshot: [10] },
+    B: { snapshot: [20] },
+    C: { snapshot: [16] },
+    D: { snapshot: [16] },
+    E: { snapshot: [8] },
+  });
+  assert.match(
+    five,
+    /\| command \| B\/A median \| B\/C median \| C\/A median \| D\/C median \| D\/B median \| E\/C median \| E\/B median \| E\/D median \|/
+  );
+  assert.match(
+    five,
+    /\| snapshot \| 2\.000 \| 1\.250 \| 1\.600 \| 1\.000 \| 0\.800 \| 0\.500 \| 0\.400 \| 0\.500 \|/
+  );
   assert.match(table, /\| snapshot \| A \| 3 \| 10\.0 \| 20\.0 \| 30\.0 \|/);
   assert.match(table, /\| snapshot \| B \| 3 \| 20\.0 \| 40\.0 \| 60\.0 \|/);
   assert.match(table, /\| snapshot \| 2\.000 \| 1\.250 \| 1\.600 \|/);

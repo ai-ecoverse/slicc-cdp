@@ -173,6 +173,17 @@ function ratio(top, bottom) {
   return bottom > 0 ? (top / bottom).toFixed(3) : 'n/a';
 }
 
+const RATIOS = [
+  ['B', 'A'],
+  ['B', 'C'],
+  ['C', 'A'],
+  ['D', 'C'],
+  ['D', 'B'],
+  ['E', 'C'],
+  ['E', 'B'],
+  ['E', 'D'],
+];
+
 export function timingTable(commands, arms, samples) {
   const lines = [
     '| command | arm | n | min ms | median ms | max ms |',
@@ -189,14 +200,17 @@ export function timingTable(commands, arms, samples) {
       );
     }
   }
+  const pairs = RATIOS.filter(([top, bottom]) => arms.includes(top) && arms.includes(bottom));
   lines.push(
     '',
-    '| command | B/A median | B/C median | C/A median |',
-    '| --- | ---: | ---: | ---: |'
+    `| command | ${pairs.map(([top, bottom]) => `${top}/${bottom} median`).join(' | ')} |`,
+    `| --- | ${pairs.map(() => '---:').join(' | ')} |`
   );
   for (const command of commands) {
-    const { A, B, C } = medians[command];
-    lines.push(`| ${command} | ${ratio(B, A)} | ${ratio(B, C)} | ${ratio(C, A)} |`);
+    const row = pairs.map(([top, bottom]) =>
+      ratio(medians[command][top], medians[command][bottom])
+    );
+    lines.push(`| ${command} | ${row.join(' | ')} |`);
   }
   return lines.join('\n');
 }
