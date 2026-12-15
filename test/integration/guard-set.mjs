@@ -13,6 +13,7 @@ import { requireChrome } from './chrome-policy.mjs';
 import { acquire, cleanup, cleanupGrace, deadline, normalizeError } from './cleanup.mjs';
 import { commandScopeReplay } from './command-scope-replay.mjs';
 import {
+  guardProbes,
   requireAttribution,
   withDocumentAttribution,
   withDocumentPolicy,
@@ -374,7 +375,7 @@ function table(results) {
 
 export async function runPartition(t, id) {
   requireChrome();
-  requireAttribution();
+  requireAttribution(guardProbes);
   const selectedTargets = partitions[id];
   assert.ok(selectedTargets, 'guard partition must be declared');
   const only = process.env.SLICC_GUARD_VECTOR;

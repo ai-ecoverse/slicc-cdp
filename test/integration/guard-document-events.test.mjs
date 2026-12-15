@@ -9,10 +9,13 @@ import {
   attributedModules,
   documentEvents,
   documentProbe,
+  failedReadProbe,
+  guardProbes,
   priorContextReceipts,
   published,
   publishedSelection,
   requireAttribution,
+  sealedAttachProbe,
   withDocumentAttribution,
   withDocumentPolicy,
 } from './document-attribution.mjs';
@@ -22,6 +25,7 @@ const test = (name, fn) => nodeTest(name, (t) => withDocumentPolicy([guardOwnOri
 
 const engine = import.meta.resolve('@ai-ecoverse/slicc-browsers/package.json');
 const { sealedContentEvent } = await import(new URL('sealed-events.mjs', engine));
+const { persistentWithheld } = await import(new URL('persistent-subscriptions.mjs', engine));
 const verbatimURL = publishedSelection;
 const verbatim = await import(verbatimURL);
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -741,3 +745,92 @@ test('upstream: explicit sealed evidence and unresolved content cannot be cleare
     overlay: [old, own, ev[sample + 2], unknown, reused],
   });
 });
+
+test('the sealed-attach and failed-read probes bind only to the published 1.79.0 bytes and the stricter selection', () => {
+  const attribution = new URL('./document-attribution.mjs', import.meta.url).href;
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const ran = spawnSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `const a = await import(${JSON.stringify(attribution)});await a.withDocumentAttribution(() => import(${JSON.stringify(import.meta.resolve('@ai-ecoverse/slicc-browsers/guard-runner'))}));a.requireAttribution(a.guardProbes);console.log([...a.attributedModules].sort().join(' '));`,
+    ],
+    { encoding: 'utf8', env, timeout: 60000 }
+  );
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.equal(ran.stdout.trim(), [...guardProbes].sort().join(' '));
+  assert.deepEqual(guardProbes, [documentProbe, sealedAttachProbe, failedReadProbe]);
+  for (const [probe, expected] of [
+    [sealedAttachProbe, published.sealedAttach],
+    [failedReadProbe, published.failedReadDocument],
+  ]) {
+    const source = readFileSync(new URL(probe), 'utf8');
+    assert.equal(digest(source), expected);
+    assert.equal(attributed(source, probe), source);
+    assert.throws(
+      () => attributed(`${source}\n`, probe),
+      /not the published slicc-browsers 1\.79\.0 file/
+    );
+  }
+  assert.throws(
+    () => requireAttribution(guardProbes),
+    /sealed-attach\.mjs was loaded without the stricter document selection/
+  );
+});
+
+const persistentTrace = () => {
+  const ordinaryLoader = event('Page.frameNavigated', {
+    frame: {
+      id: frame.id,
+      loaderId: 'ordinary',
+      url: 'https://ordinary.example/',
+      securityOrigin: 'https://ordinary.example',
+    },
+  });
+  const sealedCommit = event('Page.frameNavigated', {
+    frame: {
+      ...frame,
+      url: 'chrome-error://chromewebdata/',
+      securityOrigin: '://',
+      unreachableUrl: 'https://seven.sliccy.ai/',
+    },
+  });
+  const late = event('Debugger.scriptParsed', {
+    frameId: frame.id,
+    loaderId: 'ordinary',
+    scriptId: '1',
+  });
+  return [ordinaryLoader, sealedCommit, late];
+};
+
+for (const name of ['sealed-attach', 'failed-read'])
+  nodeTest(
+    `${name}: a persistent event naming the earlier ordinary loader after the sealed commit still counts`,
+    async () => {
+      const selection = await import(
+        new URL(`./document-attribution.mjs?caller=${name}`, import.meta.url).href
+      );
+      const events = persistentTrace();
+      const states = { Debugger: 'admitted' };
+      const start = 0;
+      const sample = 2;
+      assert.equal(
+        persistentWithheld(
+          states,
+          verbatim.documentEvents(events, 'client', frame, start, sample, new Map()),
+          'client',
+          0
+        ),
+        true
+      );
+      const kept = selection.documentEvents(events, 'client', frame, start, sample, new Map());
+      assert.equal(persistentWithheld(states, kept, 'client', 0), false);
+      for (const e of verbatim.documentEvents(events, 'client', frame, start, sample, new Map()))
+        assert.ok(kept.includes(e), e.method);
+      const before = [event('Debugger.scriptParsed', { scriptId: '0' }), ...events];
+      const counted = selection.documentEvents(before, 'client', frame, 1, 3, new Map());
+      assert.equal(counted.includes(before[0]), false);
+    }
+  );
