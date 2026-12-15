@@ -595,7 +595,7 @@ fn frame_carrier_chrome_error_protected_unreachable_root_forwards_without_latch(
         "params": { "frame": error_frame },
     }));
     let listed = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
-    assert_eq!(listed["frameTree"]["frame"], json!({"id":"MAIN","loaderId":"ERR","url":VAULT_ORIGIN,"securityOrigin":"","unreachableUrl":VAULT_ORIGIN}));
+    assert_eq!(listed["frameTree"]["frame"], json!({"id":"MAIN","loaderId":"ERR","url":"chrome-error://chromewebdata/","securityOrigin":"://","unreachableUrl":VAULT_ORIGIN}));
     assert!(
         listed.pointer("/frameTree/frame/unreachableUrl").is_some(),
         "main and fixed forward unreachableUrl (redacted); must not drop the key"

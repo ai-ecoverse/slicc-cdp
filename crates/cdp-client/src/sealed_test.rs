@@ -55,7 +55,7 @@ fn locked_tree_reads_project_the_measured_root_and_each_descendant() {
             let result = cdp.call(method, json!({}), Some("S")).unwrap();
             let tree = &result["frameTree"];
             let mut expected = json!({"id":"MAIN","loaderId":"L0","url":ORDINARY_ORIGIN,"securityOrigin":""});
-            if sealed { expected["url"] = json!(VAULT_ORIGIN); expected["unreachableUrl"] = json!(VAULT_ORIGIN); }
+            if sealed { expected["url"] = json!(POPUP_ERROR); expected["securityOrigin"] = json!("://"); expected["unreachableUrl"] = json!(VAULT_ORIGIN); }
             assert_eq!(tree["frame"], expected);
             assert_eq!(tree["childFrames"][1]["frame"], json!({"id":"PROT","parentId":"MAIN","loaderId":"PROT","url":VAULT_ORIGIN,"securityOrigin":VAULT_ORIGIN}));
             let plain = &tree["childFrames"][0];
@@ -236,7 +236,8 @@ fn locked_setup(lock: &str) {
         assert!(cdp.events()[mark..].iter().all(|e| !e.to_string().contains("burst-fixture")), "{method}");
     }
     let tree = cdp.call("Page.getFrameTree", json!({}), Some(session)).unwrap();
-    assert_eq!(tree["frameTree"]["frame"]["securityOrigin"], "");
+    assert_eq!(tree["frameTree"]["frame"]["securityOrigin"], if lock == "sealed" { "://" } else { "" });
+    if lock == "sealed" { assert_eq!(tree["frameTree"]["frame"]["url"], POPUP_ERROR); }
     for method in ["Accessibility.nodesUpdated", "Debugger.scriptParsed", "Runtime.bindingCalled", "DOM.documentUpdated", "Media.playerEventsAdded", "Runtime.executionContextsCleared", "Log.entryAdded"] {
         let mark = cdp.events().len();
         cdp.absorb(json!({"sessionId":session,"method":method,"params":{"payload":"sample"}}));
@@ -265,6 +266,44 @@ fn locked_setup(lock: &str) {
         cdp.absorb(json!({"sessionId":session,"method":"Log.entryAdded","params":{"entry":{"text":"restored"}}}));
         assert!(cdp.events()[mark..].iter().all(|e| e["method"] != "Log.entryAdded" && !e.to_string().contains(POPUP_SEVEN)));
         assert!(cdp.call("Runtime.evaluate", json!({"expression":"document.title"}), Some(session)).is_err());
+    }
+}
+
+#[test]
+fn sealed_tab_refuses_the_four_network_settings_as_a_seven_target_without_forwarding() {
+    let listed = slicc_browsers::catalog().protected_origins.sealed_allowed.unwrap_or_default();
+    assert!(crate::protected::SEALED_NETWORK_REFUSED.iter().all(|method| listed.iter().any(|allowed| allowed == method)));
+    let info = own_info("https://example.test/", "ordinary");
+    let state = own_state(info.clone(), PopupFrame::Frame(json!({"id":"T","loaderId":"L0","url":info["url"],"securityOrigin":"https://example.test"})));
+    let mut cdp = own_client_from(state.clone(), &info);
+    let attached = cdp.call("Target.attachToTarget", json!({"targetId":"T","flatten":true}), None).unwrap();
+    let session = attached["sessionId"].as_str().unwrap().to_string();
+    let guard = cdp.guards["T"].clone();
+    let frame = own_error_frame("L1", POPUP_SEVEN);
+    state.borrow_mut().frame = PopupFrame::Frame(frame.clone());
+    cdp.absorb(json!({"sessionId":guard,"method":"Page.frameNavigated","params":{"frame":frame}}));
+    assert!(cdp.document_locked(&session));
+    struct Record { peer: Box<dyn Transport>, sent: std::rc::Rc<std::cell::RefCell<Vec<String>>> }
+    impl Transport for Record {
+        fn send_text(&mut self, text: &str) -> Result<(), String> {
+            let call: Value = serde_json::from_str(text).unwrap();
+            self.sent.borrow_mut().push(call["method"].as_str().unwrap_or("").to_string());
+            self.peer.send_text(text)
+        }
+        fn recv_text(&mut self, deadline: Instant) -> Result<Option<String>, String> { self.peer.recv_text(deadline) }
+    }
+    let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let peer = std::mem::replace(&mut cdp.ws, Box::new(Pending { inbox:VecDeque::new(), answer:|_| vec![] }));
+    cdp.ws = Box::new(Record { peer, sent: sent.clone() });
+    let rates = json!({"offline":true,"latency":0,"downloadThroughput":-1,"uploadThroughput":-1});
+    for (method, params) in [
+        ("Network.setCacheDisabled", json!({"cacheDisabled":true})),
+        ("Network.emulateNetworkConditions", rates.clone()),
+        ("Network.overrideNetworkState", rates),
+        ("Network.emulateNetworkConditionsByRule", json!({"matchedNetworkConditions":[{"urlPattern":"","latency":0,"downloadThroughput":-1,"uploadThroughput":-1,"offline":true}]})),
+    ] {
+        assert_eq!(cdp.call(method, params, Some(&session)).unwrap_err(), "slicc: refused: target is on seven's origin\n", "{method}");
+        assert!(sent.borrow().iter().all(|sent| sent != method), "{method}");
     }
 }
 

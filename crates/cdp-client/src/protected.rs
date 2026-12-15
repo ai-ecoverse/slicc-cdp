@@ -39,6 +39,13 @@ static DEFAULT: LazyLock<Protected> = LazyLock::new(|| {
 });
 const INVALID_RULES: &str = "slicc: refused: invalid protection rules";
 
+pub(crate) const SEALED_NETWORK_REFUSED: [&str; 4] = [
+    "Network.setCacheDisabled",
+    "Network.emulateNetworkConditions",
+    "Network.overrideNetworkState",
+    "Network.emulateNetworkConditionsByRule",
+];
+
 pub fn refusal() -> &'static str {
     DEFAULT.refusal()
 }
@@ -205,7 +212,8 @@ impl Protected {
     }
 
     pub(crate) fn sealed_allowed(&self, method: &str) -> bool {
-        self.engine.is_some() && self.rules.sealed_allowed.iter().flatten().any(|allowed| method == allowed)
+        self.engine.is_some() && !SEALED_NETWORK_REFUSED.contains(&method)
+            && self.rules.sealed_allowed.iter().flatten().any(|allowed| method == allowed)
     }
 
     pub(crate) fn lock_setup(&self, method: &str) -> bool {

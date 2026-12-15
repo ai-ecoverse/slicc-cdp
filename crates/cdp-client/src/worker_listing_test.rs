@@ -13,6 +13,7 @@ struct ChildTarget {
     frames: Vec<ChildFrame>,
     parent_frame: Option<String>,
     owner: Option<String>,
+    unnamed: bool,
 }
 
 #[derive(Clone, Default)]
@@ -37,6 +38,7 @@ struct ChildBrowser {
     next: u64,
     loaders: u64,
     contexts: u64,
+    named_elsewhere: bool,
 }
 
 const CHILD_PROTECTED: &str = "https://vault.example";
@@ -64,8 +66,12 @@ impl ChildBrowser {
     fn info(&self, id: &str) -> Value {
         let target = &self.targets[id];
         let attached = self.sessions.values().any(|s| s.target == id);
-        let mut info = json!({"targetId":id,"type":target.kind,"title":target.url,"url":target.url,"attached":attached,"canAccessOpener":false,"browserContextId":"CTX"});
+        let url = if target.unnamed { "" } else { target.url.as_str() };
+        let mut info = json!({"targetId":id,"type":target.kind,"title":url,"url":url,"attached":attached,"canAccessOpener":false,"browserContextId":"CTX"});
         if let Some(parent) = &target.parent_frame { info["parentFrameId"] = json!(parent); }
+        if target.kind == "worker" {
+            if let Some(owner) = &target.owner { info["parentId"] = json!(owner); info["parentFrameId"] = json!(owner); }
+        }
         info
     }
 
@@ -205,7 +211,7 @@ impl ChildBrowser {
     fn add_page(&mut self, id: &str, url: &str) {
         self.loaders += 1;
         let frame = ChildFrame { id: id.into(), loader: format!("L{}", self.loaders), url: url.into(), parent: None };
-        self.targets.insert(id.into(), ChildTarget { kind: "page".into(), url: url.into(), frames: vec![frame], parent_frame: None, owner: None });
+        self.targets.insert(id.into(), ChildTarget { kind: "page".into(), url: url.into(), frames: vec![frame], parent_frame: None, owner: None, unnamed: false });
     }
 
     fn navigate(&mut self, target: &str, frame: &str, url: &str) {
@@ -243,7 +249,7 @@ impl ChildBrowser {
         for (s, state) in self.sessions_of(page) {
             if state.page { self.emit(Some(&s), "Page.frameAttached", json!({"frameId":id,"parentFrameId":page})); }
         }
-        self.targets.insert(id.into(), ChildTarget { kind: "iframe".into(), url: url.into(), frames: vec![frame], parent_frame: Some(page.into()), owner: Some(page.into()) });
+        self.targets.insert(id.into(), ChildTarget { kind: "iframe".into(), url: url.into(), frames: vec![frame], parent_frame: Some(page.into()), owner: Some(page.into()), unnamed: false });
         self.announce(id);
         for (s, state) in self.sessions_of(page) {
             if state.auto { self.attach_child(&s, id); }
@@ -276,16 +282,27 @@ impl ChildBrowser {
     }
 
     fn add_target(&mut self, id: &str, kind: &str, url: &str, owner: Option<&str>) {
-        self.targets.insert(id.into(), ChildTarget { kind: kind.into(), url: url.into(), frames: vec![], parent_frame: None, owner: owner.map(str::to_string) });
+        self.targets.insert(id.into(), ChildTarget { kind: kind.into(), url: url.into(), frames: vec![], parent_frame: None, owner: owner.map(str::to_string), unnamed: false });
         self.announce(id);
     }
 
     fn spawn(&mut self, kind: &str, owner: &str, url: &str) -> Vec<String> {
-        self.targets.insert("W".into(), ChildTarget { kind: kind.into(), url: url.into(), frames: vec![], parent_frame: None, owner: Some(owner.into()) });
+        let dedicated = kind == "worker";
+        self.targets.insert("W".into(), ChildTarget { kind: kind.into(), url: url.into(), frames: vec![], parent_frame: None, owner: Some(owner.into()), unnamed: dedicated });
         self.announce("W");
         let mut delivered = vec![];
+        if dedicated && self.named_elsewhere {
+            self.targets.get_mut("W").unwrap().unnamed = false;
+            self.info_changed("W");
+        }
         for (s, state) in self.sessions_of(owner) {
-            if state.auto { delivered.push(self.attach_child(&s, "W")); }
+            if state.auto {
+                if dedicated && self.targets["W"].unnamed {
+                    self.targets.get_mut("W").unwrap().unnamed = false;
+                    self.info_changed("W");
+                }
+                delivered.push(self.attach_child(&s, "W"));
+            }
         }
         delivered
     }
@@ -421,7 +438,9 @@ fn worker_shown(cdp: &Cdp, from: usize) -> Vec<Value> {
 fn protected_workers_are_left_out_of_listing_and_discovery() {
     for kind in ["worker", "shared_worker", "service_worker"] {
         let (browser, mut cdp, _) = child_subscribed();
-        browser.borrow_mut().navigate("P", "P", &format!("{CHILD_ORDINARY}/doc"));
+        browser.borrow_mut().named_elsewhere = true;
+        let creator = if kind == "worker" { CHILD_PROTECTED } else { CHILD_ORDINARY };
+        browser.borrow_mut().navigate("P", "P", &format!("{creator}/doc"));
         child_pump(&mut cdp, 60);
         let from = cdp.events().len();
         let delivered = browser.borrow_mut().spawn(kind, "P", &format!("{CHILD_PROTECTED}/worker.js?n=1"));
@@ -452,16 +471,59 @@ fn data_and_empty_workers_of_a_protected_page_stay_listed() {
         let from = cdp.events().len();
         browser.borrow_mut().spawn("worker", "P", url);
         child_pump(&mut cdp, 60);
-        assert!(worker_shown(&cdp, from).iter().any(|e| e["method"] == "Target.targetCreated" && e["params"]["targetInfo"]["url"] == url), "{url:?}: {:?}", cdp.events());
+        assert_eq!(worker_shown(&cdp, from), Vec::<Value>::new(), "{url:?}");
         let listed = cdp.call("Target.getTargets", json!({}), None).unwrap();
-        assert!(listed["targetInfos"].as_array().unwrap().iter().any(|i| i["targetId"] == "W" && i["url"] == url), "{url:?}: {listed}");
+        assert!(listed["targetInfos"].as_array().unwrap().iter().any(|i| i["targetId"] == "W" && i["url"] == ""), "{url:?}: {listed}");
         let info = cdp.call("Target.getTargetInfo", json!({"targetId":"W"}), None).unwrap();
-        assert_eq!(info["targetInfo"]["url"], url);
-        assert!(cdp.call("Target.attachToTarget", json!({"targetId":"W","flatten":true}), None).is_ok(), "{url:?}");
+        assert_eq!(info["targetInfo"]["url"], "");
+        let session = cdp.call("Target.attachToTarget", json!({"targetId":"W","flatten":true}), None).expect(url)["sessionId"].as_str().unwrap().to_string();
+        cdp.call_enable("Network.enable", json!({}), Some(&session)).unwrap();
+        child_pump(&mut cdp, 30);
+        assert!(cdp.events().iter().any(|e| e["sessionId"] == session.as_str() && e.to_string().contains("WORKER-DATA")), "{url:?}");
         browser.borrow_mut().destroy("W");
         child_pump(&mut cdp, 60);
-        assert!(worker_shown(&cdp, from).iter().any(|e| e["method"] == "Target.targetDestroyed"), "{url:?}");
+        let discovery: Vec<Value> = worker_shown(&cdp, from).into_iter().filter(|e| matches!(e["method"].as_str(), Some("Target.targetCreated" | "Target.targetInfoChanged" | "Target.targetDestroyed"))).collect();
+        assert_eq!(discovery, Vec::<Value>::new(), "{url:?}");
     }
+}
+
+#[test]
+fn a_data_worker_of_a_protected_page_is_announced_once_chrome_names_it() {
+    let url = "data:text/javascript,postMessage(1)";
+    let (browser, mut cdp, _) = child_subscribed();
+    browser.borrow_mut().named_elsewhere = true;
+    browser.borrow_mut().navigate("P", "P", &format!("{CHILD_PROTECTED}/doc"));
+    child_pump(&mut cdp, 60);
+    let from = cdp.events().len();
+    browser.borrow_mut().spawn("worker", "P", url);
+    child_pump(&mut cdp, 60);
+    let shown = worker_shown(&cdp, from);
+    assert_eq!(shown.iter().filter(|e| e["method"] == "Target.targetCreated").count(), 1, "{shown:?}");
+    assert_eq!(shown.iter().find(|e| e["method"] == "Target.targetCreated").unwrap()["params"]["targetInfo"]["url"], url);
+    assert!(shown.iter().all(|e| e["params"]["targetInfo"]["url"] != ""), "{shown:?}");
+    let listed = cdp.call("Target.getTargets", json!({}), None).unwrap();
+    assert!(listed["targetInfos"].as_array().unwrap().iter().any(|i| i["targetId"] == "W" && i["url"] == url), "{listed}");
+    assert!(cdp.call("Target.attachToTarget", json!({"targetId":"W","flatten":true}), None).is_ok());
+    browser.borrow_mut().destroy("W");
+    child_pump(&mut cdp, 60);
+    assert!(worker_shown(&cdp, from).iter().any(|e| e["method"] == "Target.targetDestroyed"));
+}
+
+#[test]
+fn a_protected_dedicated_worker_is_never_announced_even_once_chrome_names_it() {
+    let (browser, mut cdp, _) = child_subscribed();
+    browser.borrow_mut().named_elsewhere = true;
+    browser.borrow_mut().navigate("P", "P", &format!("{CHILD_PROTECTED}/doc"));
+    child_pump(&mut cdp, 60);
+    let from = cdp.events().len();
+    browser.borrow_mut().spawn("worker", "P", &format!("{CHILD_PROTECTED}/worker.js?n=1"));
+    child_pump(&mut cdp, 60);
+    browser.borrow_mut().rename("W", &format!("{CHILD_PROTECTED}/worker.js?n=2"));
+    child_pump(&mut cdp, 60);
+    browser.borrow_mut().destroy("W");
+    child_pump(&mut cdp, 60);
+    assert_eq!(worker_shown(&cdp, from), Vec::<Value>::new());
+    assert!(!cdp.events()[from..].iter().any(|e| e.to_string().contains("vault.example/worker.js")));
 }
 
 #[test]
@@ -474,7 +536,9 @@ fn ordinary_workers_stay_listed_and_discovered() {
             let from = cdp.events().len();
             browser.borrow_mut().spawn(kind, "P", &url);
             child_pump(&mut cdp, 60);
-            assert!(worker_shown(&cdp, from).iter().any(|e| e["method"] == "Target.targetCreated" && e["params"]["targetInfo"]["url"] == url.as_str()), "{kind} {url:?}");
+            let shown = worker_shown(&cdp, from);
+            assert_eq!(shown.iter().filter(|e| e["method"] == "Target.targetCreated").count(), 1, "{kind} {url:?}: {shown:?}");
+            assert!(shown.iter().any(|e| e["method"] == "Target.targetCreated" && e["params"]["targetInfo"]["url"] == url.as_str()) || shown.iter().any(|e| e["method"] == "Target.targetInfoChanged" && e["params"]["targetInfo"]["url"] == url.as_str()), "{kind} {url:?}: {shown:?}");
             let listed = cdp.call("Target.getTargets", json!({}), None).unwrap();
             assert!(listed["targetInfos"].as_array().unwrap().iter().any(|i| i["targetId"] == "W" && i["url"] == url.as_str()), "{kind} {url:?}: {listed}");
             assert_eq!(cdp.call("Target.getTargetInfo", json!({"targetId":"W"}), None).unwrap()["targetInfo"]["url"], url.as_str());

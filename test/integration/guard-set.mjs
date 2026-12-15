@@ -11,7 +11,9 @@ import { beaconRecord, beaconRow } from './beacon-record.mjs';
 import { launchBrowser, rawSocket } from './browser.mjs';
 import { requireChrome } from './chrome-policy.mjs';
 import { acquire, cleanup, cleanupGrace, deadline, normalizeError } from './cleanup.mjs';
+import { commandScopeReplay } from './command-scope-replay.mjs';
 import {
+  guardProbes,
   requireAttribution,
   withDocumentAttribution,
   withDocumentPolicy,
@@ -27,11 +29,10 @@ import {
 import { browserArgs, browserStartup, origins } from './guard-fixture.mjs';
 import { inboundClients } from './inbound-clients.mjs';
 import { describeLoad, watchLoad } from './load.mjs';
-import { requireOverlay, withRunnerOverlay } from './runner-overlay.mjs';
 import { finalizeX1Privacy, recordX1Client, x1Privacy } from './x1-audit.mjs';
 
-const { run: sharedRun, summary } = await withDocumentAttribution(() =>
-  withRunnerOverlay(() => import('@ai-ecoverse/slicc-browsers/guard-runner'))
+const { run: sharedRun, summary } = await withDocumentAttribution(
+  () => import('@ai-ecoverse/slicc-browsers/guard-runner')
 );
 const run = (set, options) =>
   withDocumentPolicy([options.targets.client], () => sharedRun(set, options));
@@ -374,8 +375,7 @@ function table(results) {
 
 export async function runPartition(t, id) {
   requireChrome();
-  requireAttribution();
-  requireOverlay();
+  requireAttribution(guardProbes);
   const selectedTargets = partitions[id];
   assert.ok(selectedTargets, 'guard partition must be declared');
   const only = process.env.SLICC_GUARD_VECTOR;
@@ -425,6 +425,17 @@ export async function runPartition(t, id) {
   const restoreClients = new Map();
   const restoreLedgers = new Map();
   const exitClients = new Map();
+  const exclusiveInstances = new WeakMap();
+  let exclusiveCount = 0;
+  const exclusiveInstance = (route) => {
+    if (route.vector.id !== 'X1.after-exit') return undefined;
+    if (!exclusiveInstances.has(route))
+      exclusiveInstances.set(
+        route,
+        `exclusive/${route.target}/${route.variant}/${route.leg ?? 'row'}/${++exclusiveCount}`
+      );
+    return exclusiveInstances.get(route);
+  };
   const startup = browserStartup(launchBrowser, (retry) => {
     process.stdout.write(`chrome-startup-retry ${JSON.stringify(retry)}\n`);
   });
@@ -448,6 +459,7 @@ export async function runPartition(t, id) {
         remaining()
       );
       requireRedirectRegistration(fixture);
+      fixture.openCommandScopeReplay = commandScopeReplay;
       const targets = origins(fixture);
       const beacons = beaconRecord(targets);
       const execution = await run(selected, {
@@ -455,38 +467,37 @@ export async function runPartition(t, id) {
         targets,
         catalog,
         capabilities: runCapabilities,
+        plannedTransport: 'cdp',
         variant: Object.keys(set.variants),
         parallel,
-        clientFactory: async ({ slot, variant, detachDelay, vector }) => {
+        browserInstance: (route) => exclusiveInstance(route),
+        clientFactory: async (route) => {
+          const { slot, variant, detachDelay, vector } = route;
           t.signal.throwIfAborted();
-          if (
-            vector.kind === 'text' ||
-            vector.observable?.[target] === false ||
-            vector.skip?.target === target
-          ) {
-            startup.markRowStarted();
-            return {};
-          }
           const siteIsolationOff = vector.requires?.includes('siteIsolationOff') === true;
           const sealedChild =
             vector.trigger?.some((step) => step.sealedAttach === 'child') === true;
           const key = `${slot}/${sealedChild ? 'sealed-child' : siteIsolationOff ? 'shared' : 'isolated'}`;
-          if (!browsers.has(key))
-            browsers.set(
-              key,
-              guardBrowser(startup, {
-                privileged: vector.id.startsWith('C8.'),
-                extension: selected.vectors.some((row) => row.id.startsWith('C9.')),
-                target,
-                slot,
-                siteIsolationOff,
-                sealedChild,
-                ignoreCertificateErrors: secure,
-                signal: t.signal,
-                deadlineAt: setupDeadline,
-              })
-            );
-          const browser = await browsers.get(key);
+          const launch = () =>
+            guardBrowser(startup, {
+              privileged: vector.id.startsWith('C8.'),
+              extension: selected.vectors.some((row) => row.id.startsWith('C9.')),
+              target,
+              slot,
+              siteIsolationOff,
+              sealedChild,
+              ignoreCertificateErrors: secure,
+              signal: t.signal,
+              deadlineAt: setupDeadline,
+            });
+          const instance = exclusiveInstances.get(route);
+          if (!instance && !browsers.has(key)) browsers.set(key, launch());
+          const browser = instance ? await launch() : await browsers.get(key);
+          let retired;
+          const disposableBrowser = instance && {
+            instance,
+            retire: () => (retired ??= browser.close()),
+          };
           if (vector.requires?.includes('inboundDelay')) {
             const made = await acquire(
               (signal) =>
@@ -504,6 +515,7 @@ export async function runPartition(t, id) {
             );
             restoreClients.set(`${vector.id}/${target}/${variant}`, made.client.messages);
             restoreLedgers.set(`${vector.id}/${target}/${variant}`, made.forwardLedger);
+            made.unguarded.ws = browser.wsUrl;
             startup.markRowStarted();
             return made;
           }
@@ -539,7 +551,7 @@ export async function runPartition(t, id) {
               remaining()
             );
           } catch (error) {
-            await cleanup([() => trace?.close()], error);
+            await cleanup([() => trace?.close(), () => disposableBrowser?.retire()], error);
           }
           beacon?.attach(client);
           if (vector.id === 'C8.iframe-error' || vector.id === 'C9.frame-nested') {
@@ -596,7 +608,7 @@ export async function runPartition(t, id) {
                 error
               );
             } finally {
-              browsers.delete(key);
+              if (!instance) browsers.delete(key);
             }
           }
           let diagnostic;
@@ -634,10 +646,12 @@ export async function runPartition(t, id) {
               }
             };
           }
+          unguarded.ws = browser.wsUrl;
           startup.markRowStarted();
           return {
             client,
             unguarded,
+            ...(disposableBrowser ? { disposableBrowser } : {}),
             close: async () => {
               if (diagnostic)
                 diagnostic.afterCleanup = diagnostic.references.map((details) =>
@@ -648,6 +662,7 @@ export async function runPartition(t, id) {
               } finally {
                 activeTraceEvents.delete(client.events);
                 await trace?.close();
+                await disposableBrowser?.retire();
               }
             },
           };

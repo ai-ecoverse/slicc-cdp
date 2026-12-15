@@ -149,7 +149,7 @@ async function measure(t, wsUrl, setup, host, destination, kind) {
       `worker session ${JSON.stringify({ ...header, listed: !!listed, announcedEmpty: announcements.some((e) => e.params.targetInfo.url === '') })}`
     );
     assert.ok(listed, `${kind} is listed on the guarded connection`);
-    if (kind === 'worker') assert.ok(announcements.some((e) => e.params.targetInfo.url === ''));
+    if (kind === 'worker') assert.deepEqual(announcements, []);
     const attached = await outcome(
       client.send('Target.attachToTarget', { targetId: listed.targetId, flatten: true })
     );

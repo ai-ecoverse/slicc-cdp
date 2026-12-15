@@ -27,6 +27,7 @@ for (const transport of ['native', 'wasi']) {
     'original-refusal',
     'protected-poll',
     'protected-poll-error',
+    'paused-navigation',
   ]) {
     test(`guard promise bridge ${transport}: ${mode}`, { timeout: 60000 }, async () => {
       let backend;
@@ -35,8 +36,42 @@ for (const transport of ['native', 'wasi']) {
       let polls = 0;
       let changed = false;
       const messages = [];
+      const held = [];
       backend = await fakeCdp({
         intercept: (message, send) => {
+          if (mode === 'paused-navigation' && started && message.method === 'Page.getFrameTree') {
+            if (!changed) {
+              changed = true;
+              send({
+                method: 'Page.frameStartedNavigating',
+                sessionId: session,
+                params: {
+                  frameId: 'TAB',
+                  url: frame('L2').url,
+                  loaderId: 'L2',
+                  navigationType: 'differentDocument',
+                },
+              });
+              setTimeout(() => {
+                backend.targets[0].frame = frame('L2');
+                send({
+                  method: 'Page.frameNavigated',
+                  sessionId: session,
+                  params: { frame: backend.targets[0].frame },
+                });
+                for (const pending of held.splice(0))
+                  send({
+                    id: pending.id,
+                    sessionId: pending.sessionId,
+                    result: { frameTree: { frame: backend.targets[0].frame } },
+                  });
+              }, 6000);
+            }
+            if (!backend.targets[0].frame.loaderId.endsWith('2')) {
+              held.push(message);
+              return true;
+            }
+          }
           if (
             mode === 'original-refusal' &&
             session &&
@@ -144,6 +179,13 @@ for (const transport of ['native', 'wasi']) {
           assert.equal(polls, 2);
           const evaluations = backend.calls.filter((call) => call.method === 'Runtime.evaluate');
           assert(evaluations.every((call) => call.params.uniqueContextId === 'default:TAB:L1'));
+        } else if (mode === 'paused-navigation') {
+          await assert.rejects(outcome, (error) => {
+            assert.equal(error.message, 'bridge evaluation navigated or superseded');
+            return true;
+          });
+          assert(messages.some((message) => message.diagnostic?.phase === 'superseded'));
+          assert(!messages.some((message) => message.diagnostic?.phase === 'poll'));
         } else if (['navigation', 'quiet-navigation', 'poll-navigation'].includes(mode)) {
           await assert.rejects(outcome, (error) => {
             assert.equal(error.message, 'bridge evaluation navigated or superseded');

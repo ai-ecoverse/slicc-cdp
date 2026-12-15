@@ -3,71 +3,67 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { engine as guardEngine } from '@ai-ecoverse/slicc-browsers/engine';
-import * as verbatim from './document-events.mjs';
 
 const packageURL = import.meta.resolve('@ai-ecoverse/slicc-browsers/package.json');
-const selection = new URL('./document-events.mjs', import.meta.url);
 
 export const documentProbe = new URL('protected-error-page.mjs', packageURL).href;
+export const sealedAttachProbe = new URL('sealed-attach.mjs', packageURL).href;
+export const failedReadProbe = new URL('failed-read-document.mjs', packageURL).href;
+export const publishedSelection = new URL('document-events.mjs', packageURL).href;
 
 export const published = Object.freeze({
-  version: '1.60.2',
-  protectedErrorPage: 'cd616781072f77d96e09d2eb0dca39fb23b250821ec2b9892af6c12ccbb7db16',
+  version: '1.80.0',
+  protectedErrorPage: '26a81a1282e72503467af0ff6ff06e69ea80af52b7113aed8d3e3fd3f1fd9809',
+  sealedAttach: '0ad11707bb4599815bac1897383cc2942e41aa47132b2287e28df3d4169329d9',
+  failedReadDocument: '7aa859334469c5306d5014e8adcb958400f665d204d216eb68e0effd52350e0d',
+  documentEvents: '8c591dd483fb1e72bdae56fc7fb080258c2da3fd4f58958d7a42597f9262425d',
 });
 
-export const upstream = Object.freeze({
-  tag: 'v1.61.0',
-  commit: '282d60d0b427fc09d2e40699e35f7e8047e135b6',
-  documentEvents: '8c591dd483fb1e72bdae56fc7fb080258c2da3fd4f58958d7a42597f9262425d',
-  protectedErrorPage: '26a81a1282e72503467af0ff6ff06e69ea80af52b7113aed8d3e3fd3f1fd9809',
-});
+const probes = new Map([
+  [documentProbe, { name: 'protected-error-page.mjs', digest: published.protectedErrorPage }],
+  [
+    sealedAttachProbe,
+    { name: 'sealed-attach.mjs', digest: published.sealedAttach, caller: 'sealed-attach' },
+  ],
+  [
+    failedReadProbe,
+    {
+      name: 'failed-read-document.mjs',
+      digest: published.failedReadDocument,
+      caller: 'failed-read',
+    },
+  ],
+]);
+export const guardProbes = Object.freeze([...probes.keys()]);
+const caller = new URL(import.meta.url).searchParams.get('caller');
+const selectionURL = (probe) => {
+  const tag = probes.get(probe).caller;
+  const url = new URL(import.meta.url);
+  url.search = tag ? `?caller=${tag}` : '';
+  return url.href;
+};
+
+const verbatim = await import(publishedSelection);
 
 export const attributedModules = new Set();
 const boundSelections = new Set();
 
-const hunks = [
-  [
-    "import { protectedRefusal } from './extension-frame.mjs';\n",
-    "import { documentEvents, priorContextReceipts } from './document-events.mjs';\nimport { protectedRefusal } from './extension-frame.mjs';\n",
-  ],
-  [
-    'const contentWithheld = (client, session, start) =>\n  !client.events.slice(start).some((e) => e.sessionId === session && sealedContentEvent(e.method));\n',
-    'const contentWithheld = (events) => !events.some((e) => sealedContentEvent(e.method));\n',
-  ],
-  [
-    "  const commit = client.events.findIndex(\n    (e, i) =>\n      i >= start &&\n      e.sessionId === session &&\n      e.method === 'Page.frameNavigated' &&\n      e.params.frame.loaderId === frame.loaderId\n  );\n  const since = commit < 0 ? observedCommit : commit + 1;\n",
-    '  const prior = priorContextReceipts(reader.events, observer, frame);\n  const events = () => documentEvents(client.events, session, frame, start, observedCommit, prior);\n',
-  ],
-  [
-    '    withheld: () => contentWithheld(client, session, since),\n    persistentWithheld: () => persistentWithheld(states, client.events, session, since),\n',
-    '    withheld: () => contentWithheld(events()),\n    persistentWithheld: () => persistentWithheld(states, events(), session, 0),\n',
-  ],
-  [
-    '    result.preEnabledEventsWithheld &&= contentWithheld(client, session, reloadStart);\n',
-    '    result.preEnabledEventsWithheld &&= contentWithheld(\n      documentEvents(client.events, session, await frame(), reloadStart, reloadStart)\n    );\n',
-  ],
-];
-
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
-export function attributed(source) {
+export function attributed(source, probe = documentProbe) {
+  const { name, digest: expected } = probes.get(probe);
   const installed = JSON.parse(readFileSync(new URL(packageURL), 'utf8')).version;
   if (installed !== published.version)
     throw new Error(
-      `the ${upstream.tag} document attribution overlay applies only to slicc-browsers ${published.version}, not ${installed}: drop it when the engine moves`
+      `the stricter document selection is checked against slicc-browsers ${published.version}, not ${installed}: recheck it when the engine moves`
     );
-  if (digest(source) !== published.protectedErrorPage)
+  if (digest(source) !== expected)
+    throw new Error(`${name} is not the published slicc-browsers ${published.version} file`);
+  if (digest(readFileSync(new URL(publishedSelection))) !== published.documentEvents)
     throw new Error(
-      `protected-error-page.mjs is not the published slicc-browsers ${published.version} file`
+      `document-events.mjs is not the published slicc-browsers ${published.version} file`
     );
-  if (digest(readFileSync(selection)) !== upstream.documentEvents)
-    throw new Error(`document-events.mjs is not the slicc-browsers ${upstream.tag} file`);
-  const patched = hunks.reduce((text, [from, to]) => text.replace(from, () => to), source);
-  if (digest(patched) !== upstream.protectedErrorPage)
-    throw new Error(
-      `the attributed protected-error-page.mjs is not the slicc-browsers ${upstream.tag} file`
-    );
-  return patched;
+  return source;
 }
 
 const created = 'Runtime.executionContextCreated';
@@ -229,8 +225,22 @@ function sealedCommit(events, session, frame, start) {
   return commit;
 }
 
+function releasedCount(events, session, frame, start, sample) {
+  if (caller === 'sealed-attach')
+    return events.slice(sample).filter((e) => e.sessionId === session);
+  const seen = events.slice(start).filter((e) => e.sessionId === session);
+  const commit = seen.findIndex(
+    (e) => e.method === 'Page.frameNavigated' && e.params.frame.loaderId === frame.loaderId
+  );
+  return seen.slice(commit + 1);
+}
+
 export function documentEvents(events, session, frame, start, sample, prior) {
   const counted = new Set(verbatim.documentEvents(events, session, frame, start, sample, prior));
+  if (caller) {
+    for (const e of releasedCount(events, session, frame, start, sample)) counted.add(e);
+    return events.filter((e) => counted.has(e));
+  }
   const known = prior && realms.get(prior);
   const scope = {
     session,
@@ -254,33 +264,34 @@ export function watchSelections(events, watcher) {
   watchers.set(events, watcher);
 }
 
-export function requireAttribution() {
-  if (!attributedModules.has(documentProbe) || !boundSelections.has(documentProbe))
-    throw new Error(
-      `${documentProbe} was loaded without the ${upstream.tag} document attribution: load the guard runner through withDocumentAttribution before anything imports it`
-    );
+export function requireAttribution(required = [documentProbe]) {
+  for (const probe of required)
+    if (!attributedModules.has(probe) || !boundSelections.has(probe))
+      throw new Error(
+        `${probe} was loaded without the stricter document selection: load the guard runner through withDocumentAttribution before anything imports it`
+      );
 }
 
 export async function withDocumentAttribution(load) {
   const hook = registerHooks({
     resolve(specifier, context, next) {
-      if (context.parentURL !== documentProbe || specifier !== './document-events.mjs')
+      if (!probes.has(context.parentURL) || specifier !== './document-events.mjs')
         return next(specifier, context);
-      const resolved = next(import.meta.url, context);
-      if (resolved.url !== import.meta.url)
-        throw new Error(
-          `the document selection resolved to ${resolved.url}, not ${import.meta.url}`
-        );
-      boundSelections.add(documentProbe);
+      const wanted = selectionURL(context.parentURL);
+      const resolved = next(wanted, context);
+      if (resolved.url !== wanted)
+        throw new Error(`the document selection resolved to ${resolved.url}, not ${wanted}`);
+      boundSelections.add(context.parentURL);
       return resolved;
     },
     load(url, context, next) {
       const loaded = next(url, context);
-      if (url !== documentProbe) return loaded;
+      if (!probes.has(url)) return loaded;
       const source = attributed(
         typeof loaded.source === 'string'
           ? loaded.source
-          : Buffer.from(loaded.source).toString('utf8')
+          : Buffer.from(loaded.source).toString('utf8'),
+        url
       );
       attributedModules.add(url);
       return { ...loaded, source };
