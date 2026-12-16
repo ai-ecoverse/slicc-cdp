@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 const FORMAT: u64 = 1;
 const SLICE: Duration = Duration::from_millis(200);
+const HINT: Duration = Duration::from_secs(2);
+const WAITING: &str = "teleport: waiting for a tab on stdin; pass --no-from to capture this tab instead\n";
 const TERMINAL: &str = "teleport: a tab carries session cookies and is not written to a terminal; redirect stdout or pass --force\n";
 const COMPLETED: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Teleport completed</title></head><body style=\"font-family:system-ui,sans-serif;margin:4rem auto;max-width:28rem;text-align:center\"><h1>Teleport completed</h1><p>This tab continues in another browser. You can close it.</p></body></html>";
 
@@ -155,19 +157,59 @@ fn read_stdin(guessed: bool) -> Result<String, String> {
             let read = io::stdin().read_to_string(&mut text).map(|_| text);
             let _ = tx.send(read);
         });
-        let read = match rx.recv_timeout(Duration::from_secs(2)) {
+        let read = match rx.recv_timeout(HINT) {
             Ok(read) => read,
             Err(_) => {
-                eprintln!("teleport: waiting for a tab on stdin; pass --no-from to capture this tab instead");
+                eprint!("{WAITING}");
                 rx.recv().map_err(|_| "teleport: stdin closed\n".to_string())?
             }
         };
         return read.map_err(|err| format!("teleport: stdin: {err}\n"));
     }
+    #[cfg(target_os = "wasi")]
+    if guessed {
+        return read_guessed_wasi();
+    }
     let _ = guessed;
     let mut text = String::new();
     io::stdin().read_to_string(&mut text).map_err(|err| format!("teleport: stdin: {err}\n"))?;
     Ok(text)
+}
+
+#[cfg(target_os = "wasi")]
+fn read_guessed_wasi() -> Result<String, String> {
+    #[link(wasm_import_module = "wasi_snapshot_preview1")]
+    unsafe extern "C" {
+        fn fd_fdstat_set_flags(fd: u32, flags: u32) -> u32;
+    }
+    if unsafe { fd_fdstat_set_flags(0, 4) } != 0 {
+        eprint!("{WAITING}");
+        let mut text = String::new();
+        io::stdin().read_to_string(&mut text).map_err(|err| format!("teleport: stdin: {err}\n"))?;
+        return Ok(text);
+    }
+    let hint_at = Instant::now() + HINT;
+    let mut hinted = false;
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 8192];
+    let result = loop {
+        match io::stdin().read(&mut chunk) {
+            Ok(0) => break Ok(()),
+            Ok(length) => bytes.extend_from_slice(&chunk[..length]),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if !hinted && Instant::now() >= hint_at {
+                    hinted = true;
+                    eprint!("{WAITING}");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => break Err(format!("teleport: stdin: {error}\n")),
+        }
+    };
+    unsafe { fd_fdstat_set_flags(0, 0) };
+    result?;
+    String::from_utf8(bytes).map_err(|_| "teleport: stdin is not UTF-8\n".to_string())
 }
 
 #[cfg(unix)]
