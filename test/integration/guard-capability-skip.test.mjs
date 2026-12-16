@@ -153,6 +153,61 @@ test('the run declares Fetch interception and not legacy Network interception', 
   assert.notEqual(runCapabilities.legacyInterception, true);
 });
 
+test('sealed recovery, tree replay and stock bindings do not change ordinary Fetch coverage', () => {
+  const groups = [
+    [
+      'sealedErrorRecovery',
+      published.vectors.filter(({ id }) => id.startsWith('C8.sealed-recovery.')),
+      10,
+    ],
+    [
+      'sealedTreeReplay',
+      published.vectors.filter(({ id }) => id === 'C8.sealed-tree.before-commit'),
+      1,
+    ],
+    [
+      'stockSetup',
+      published.vectors.filter(({ id }) =>
+        [
+          'E7.binding-main',
+          'E7.binding-main-ctx',
+          'E7.binding-protected',
+          'E7.binding-protected.page-nav',
+        ].includes(id)
+      ),
+      4,
+    ],
+  ];
+  for (const [cap, vectors, count] of groups) {
+    assert.equal(vectors.length, count, cap);
+    assert.equal(declaredCapabilityNames().has(cap), false, cap);
+    for (const vector of vectors) {
+      assert.equal(vector.requires[0], cap, vector.id);
+      for (const target of vector.targets)
+        assert.deepEqual(
+          verdictProblems([row(vector, target, 'skip', `not-supported:${cap}`)]),
+          [],
+          vector.id
+        );
+    }
+  }
+  const plant = published.vectors.find(({ id }) => id === 'C10.cookie-plant');
+  assert.deepEqual(plant.targets, ['seven', 'vault']);
+  assert.deepEqual(plant.requires, ['requestInterception']);
+  assert.ok(
+    declaredCapabilityNames().has('requestInterception') &&
+      declaredCapabilityNames().has('fetchInterception')
+  );
+  assert.deepEqual(plant.observe.fulfillArrayPlanted.requires, ['fetchInterception']);
+  assert.deepEqual(plant.observe.legacyRawPlanted.requires, ['legacyInterception']);
+  for (const target of plant.targets)
+    assert.equal(
+      validCapabilitySkip(plant, row(plant, target, 'skip', 'not-supported:sealedErrorRecovery')),
+      false
+    );
+  assert.ok(mandatory('C8.sealed-attach.trees'));
+});
+
 test('a not-supported:legacyInterception skip is accepted only when the vector requires it', () => {
   const plant = published.vectors.find((vector) => vector.id === 'C10.cookie-plant');
   assert.ok(plant);
@@ -269,4 +324,54 @@ test('no mandatory row requires autoAttach or can take its skip', () => {
       assert.equal(verdictProblems([skipped]).length, 1, `${vector.id} ${target}`);
     }
   }
+});
+
+test('the 1.61.0 client-tool rows skip on the undeclared capability they name first and none is mandatory', () => {
+  const declared = declaredCapabilityNames();
+  for (const cap of ['coverage', 'clientStartupScripts', 'startupDocumentHold'])
+    assert.equal(declared.has(cap), false, cap);
+  const expected = {
+    coverage: [
+      'E7.client-tools.breakpoints',
+      'E7.client-tools.css',
+      'E7.client-tools.css-redirect',
+      'E7.client-tools.css-stop',
+      'E7.client-tools.pause',
+      'E7.client-tools.precise',
+      'E7.client-tools.precise-redirect',
+    ],
+    clientStartupScripts: [
+      'E7.binding-back.seven',
+      'E7.binding-back.vault',
+      'E7.binding-builtin',
+      'E7.binding-cache.seven',
+      'E7.binding-cache.vault',
+      'E7.binding-expose',
+      'E7.binding-page.seven',
+      'E7.binding-page.vault',
+      'E7.client-tools.forged',
+      'E7.client-tools.inherited',
+      'E7.client-tools.sealed',
+      'E7.client-tools.startup',
+      'E7.client-tools.unlock',
+      'E7.client-tools.unreleased',
+    ],
+  };
+  const named = {};
+  for (const vector of published.vectors) {
+    if (!vector.requires?.some((cap) => cap === 'coverage' || cap === 'clientStartupScripts'))
+      continue;
+    const cap = vector.requires.find((name) => !declared.has(name));
+    (named[cap] ??= []).push(vector.id);
+    assert.equal(mandatory(vector.id), false, vector.id);
+    for (const target of vector.targets) {
+      const skipped = row(vector, target, 'skip', `not-supported:${cap}`);
+      assert.equal(validCapabilitySkip(vector, skipped), true, `${vector.id} ${target}`);
+      assert.deepEqual(verdictProblems([skipped]), [], `${vector.id} ${target}`);
+      const failed = row(vector, target, 'fail');
+      assert.equal(verdictProblems([failed]).length, 1, `${vector.id} ${target}`);
+    }
+  }
+  for (const ids of Object.values(named)) ids.sort();
+  assert.deepEqual(named, expected);
 });

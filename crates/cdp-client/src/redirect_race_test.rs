@@ -16,7 +16,7 @@ fn ordinary_css_and_resource_reads_remain_readable_but_unpublished_debugger_sour
     cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"F","loaderId":"L","url":"https://example.test/","securityOrigin":"https://example.test"}}}));
     cdp.absorb(json!({"method":"Runtime.executionContextCreated","sessionId":"S","params":{"context":{"id":1,"origin":"https://example.test","auxData":{"isDefault":true}}}}));
     cdp.absorb(json!({"method":"Debugger.scriptParsed","sessionId":"S","params":{"scriptId":"JS","url":"https://example.test/source","executionContextId":1}}));
-    cdp.absorb(json!({"method":"CSS.styleSheetAdded","sessionId":"S","params":{"header":{"styleSheetId":"CSS","frameId":"F","sourceURL":"https://example.test/source"}}}));
+    cdp.absorb(json!({"method":"CSS.styleSheetAdded","sessionId":"S","params":{"header":{"styleSheetId":"CSS","frameId":"F","sourceURL":"https://example.test/source","isInline":false}}}));
     assert!(cdp.call("Debugger.getScriptSource", json!({"scriptId":"JS"}), Some("S")).is_err());
     for (method, params) in [
         ("CSS.getStyleSheetText", json!({"styleSheetId":"CSS"})),

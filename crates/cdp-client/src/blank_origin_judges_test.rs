@@ -204,3 +204,136 @@ fn a_created_blank_whose_default_context_proof_alone_holds_a_protected_origin_re
         opened
     });
 }
+
+struct OwnedBlankCoverageWire {
+    peer: Box<dyn Transport>,
+    inbox: VecDeque<String>,
+    sent: std::rc::Rc<std::cell::RefCell<Vec<Value>>>,
+}
+
+impl Transport for OwnedBlankCoverageWire {
+    fn send_text(&mut self, text: &str) -> Result<(), String> {
+        let call: Value = serde_json::from_str(text).unwrap();
+        self.sent.borrow_mut().push(call.clone());
+        let result = match call["method"].as_str().unwrap_or("") {
+            "Profiler.startPreciseCoverage" => json!({"timestamp":1.0}),
+            "Profiler.takePreciseCoverage" => json!({"timestamp":1.5,"result":[]}),
+            "Profiler.getBestEffortCoverage" => json!({"result":[]}),
+            "CSS.stopRuleUsageTracking" => json!({"ruleUsage":[]}),
+            "Debugger.enable" => json!({"debuggerId":"D"}),
+            "Debugger.getScriptSource" => json!({"scriptSource":"void 0"}),
+            "CSS.getStyleSheetText" => json!({"text":"p{}"}),
+            _ => return self.peer.send_text(text),
+        };
+        let mut reply = json!({"id":call["id"],"result":result});
+        if let Some(session) = call.get("sessionId") { reply["sessionId"] = session.clone(); }
+        self.inbox.push_back(reply.to_string());
+        Ok(())
+    }
+
+    fn recv_text(&mut self, deadline: Instant) -> Result<Option<String>, String> {
+        match self.inbox.pop_front() {
+            Some(reply) => Ok(Some(reply)),
+            None => self.peer.recv_text(deadline),
+        }
+    }
+}
+
+const OWNED_BLANK_COVERAGE_AS_RELEASED: [(&str, &str); 6] = [
+    ("published", "Debugger.scriptParsed CSS.styleSheetAdded"),
+    ("Debugger.getScriptSource", r#"forwarded {"scriptSource":"void 0"}"#),
+    ("CSS.getStyleSheetText", r#"forwarded {"text":"p{}"}"#),
+    ("Profiler.takePreciseCoverage", r#"forwarded {"result":[],"timestamp":1.5}"#),
+    ("CSS.stopRuleUsageTracking", r#"forwarded {"ruleUsage":[]}"#),
+    ("Profiler.getBestEffortCoverage", r#"forwarded {"result":[]}"#),
+];
+
+fn owned_blank_coverage(tree_origin: &str, context_origin: &str) -> (Vec<(String, String)>, Vec<Value>) {
+    let mut page = LoneOriginPage::created(tree_origin, context_origin);
+    let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let peer = std::mem::replace(&mut page.cdp.ws, Box::new(Pending { inbox: VecDeque::new(), answer: |_| vec![] }));
+    page.cdp.ws = Box::new(OwnedBlankCoverageWire { peer, inbox: VecDeque::new(), sent: sent.clone() });
+    let s = page.session.clone();
+    for (method, params) in [
+        ("Runtime.enable", json!({})),
+        ("Debugger.enable", json!({})),
+        ("Profiler.enable", json!({})),
+        ("Profiler.startPreciseCoverage", json!({"callCount":true,"detailed":true})),
+        ("DOM.enable", json!({})),
+        ("CSS.enable", json!({})),
+        ("CSS.startRuleUsageTracking", json!({})),
+    ] {
+        page.cdp.call(method, params, Some(&s)).unwrap_or_else(|e| panic!("{method}: {e}"));
+    }
+    let script = json!({"method":"Debugger.scriptParsed","sessionId":s,"params":{"scriptId":"inline-script","url":"","embedderName":"","executionContextId":1,"startLine":0,"startColumn":0,"endLine":0,"endColumn":6,"hash":"h","executionContextAuxData":{"frameId":"T","isDefault":true,"type":"default"}}});
+    let sheet = json!({"method":"CSS.styleSheetAdded","sessionId":s,"params":{"header":{"styleSheetId":"inline-sheet","frameId":"T","sourceURL":"","origin":"regular","title":"","disabled":false,"isInline":true,"isMutable":false,"isConstructed":false,"startLine":0,"startColumn":0,"length":3,"endLine":0,"endColumn":3}}});
+    let mark = page.cdp.events.len();
+    page.deliver(vec![script.clone(), sheet.clone()]);
+    let published: Vec<&str> = [&script, &sheet].into_iter().filter(|e| page.cdp.events[mark..].contains(e)).map(|e| e["method"].as_str().unwrap()).collect();
+    let mut out = vec![("published".to_string(), published.join(" "))];
+    for (method, params) in [
+        ("Debugger.getScriptSource", json!({"scriptId":"inline-script"})),
+        ("CSS.getStyleSheetText", json!({"styleSheetId":"inline-sheet"})),
+        ("Profiler.takePreciseCoverage", json!({})),
+        ("CSS.stopRuleUsageTracking", json!({})),
+        ("Profiler.getBestEffortCoverage", json!({})),
+    ] {
+        let from = sent.borrow().len();
+        let reply = page.cdp.call(method, params, Some(&s));
+        let forwarded = sent.borrow()[from..].iter().any(|c| c["method"] == method && c["sessionId"] == json!(s));
+        out.push((method.to_string(), match reply {
+            Ok(value) if forwarded => format!("forwarded {value}"),
+            Err(error) if !forwarded => format!("refused {}", error.trim_end()),
+            other => panic!("{method}: forwarded={forwarded} {other:?}"),
+        }));
+    }
+    let proofs = page.cdp.source_facts.borrow().iter().map(|f| f["proof"].clone()).collect();
+    (out, proofs)
+}
+
+#[test]
+fn owned_opaque_blank_coverage_matches_the_released_transcript_and_carries_the_blank_receipt() {
+    let released: Vec<(String, String)> = OWNED_BLANK_COVERAGE_AS_RELEASED.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    assert_eq!(owned_blank_coverage(LONE_ORIGIN_ORDINARY, LONE_ORIGIN_ORDINARY).0, released);
+    let (opaque, proofs) = owned_blank_coverage(LONE_ORIGIN_OPAQUE, "null");
+    assert_eq!(opaque, released);
+    assert!(!proofs.is_empty());
+    for proof in proofs {
+        let receipt = &proof["ownedBlank"];
+        assert_eq!((&receipt["frameId"], &receipt["loaderId"]), (&json!("T"), &json!("L1")), "{proof}");
+        assert_eq!((&receipt["sessionId"], &receipt["revision"]), (&proof["sessionId"], &proof["revision"]), "{proof}");
+        assert!(proof.get("opaqueDocuments").is_none(), "{proof}");
+    }
+}
+
+fn owned_blank_label_script(second_default: bool) -> (String, Value, String) {
+    let mut page = LoneOriginPage::created(LONE_ORIGIN_OPAQUE, "null");
+    let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let peer = std::mem::replace(&mut page.cdp.ws, Box::new(Pending { inbox: VecDeque::new(), answer: |_| vec![] }));
+    page.cdp.ws = Box::new(OwnedBlankCoverageWire { peer, inbox: VecDeque::new(), sent });
+    let s = page.session.clone();
+    for method in ["Runtime.enable", "Debugger.enable"] {
+        page.cdp.call(method, json!({}), Some(&s)).unwrap_or_else(|e| panic!("{method}: {e}"));
+    }
+    if second_default {
+        page.deliver(vec![json!({"method":"Runtime.executionContextCreated","sessionId":s,"params":{"context":{"id":2,"uniqueId":"second-default","origin":"null","name":"",
+            "auxData":{"frameId":"T","isDefault":true,"type":"default"}}}})]);
+    }
+    let script = json!({"method":"Debugger.scriptParsed","sessionId":s,"params":{"scriptId":"label-script","url":"https://example.test/label.js","executionContextId":1,
+        "startLine":0,"startColumn":0,"endLine":0,"endColumn":6,"hash":"h","executionContextAuxData":{"frameId":"T","isDefault":true,"type":"default"}}});
+    let mark = page.cdp.events.len();
+    page.deliver(vec![script.clone()]);
+    let shown = if page.cdp.events[mark..].contains(&script) { "published" } else { "withheld" };
+    let proof = page.cdp.source_facts.borrow().last().map(|f| f["proof"]["ownedBlank"].clone()).unwrap_or(Value::Null);
+    (shown.to_string(), proof, s)
+}
+
+#[test]
+fn a_label_named_script_in_an_owned_blank_needs_the_receipt_to_name_its_one_default_world() {
+    let (shown, receipt, session) = owned_blank_label_script(false);
+    assert_eq!(shown, "published");
+    assert_eq!(receipt["uniqueId"], json!(format!("ctx-{session}")));
+    let (shown, receipt, _) = owned_blank_label_script(true);
+    assert_eq!(shown, "withheld");
+    assert!(receipt.get("uniqueId").is_none(), "{receipt}");
+}
