@@ -27,10 +27,10 @@ const S: bool = true;
 const B: bool = false;
 
 static SPECS: &[Spec] = &[
-    spec("open", &["url"], false, &[("foreground", B), ("fg", B), ("runtime", S), ("teleport-start", S), ("teleport-return", S), ("timeout", S), ("teleport-runtime", S), ("browser", S), ("headed", B), ("profile", S)], true, RefMode::None),
-    spec("tab-new", &["url"], false, &[("foreground", B), ("fg", B), ("runtime", S), ("teleport-start", S), ("teleport-return", S), ("timeout", S), ("teleport-runtime", S), ("browser", S), ("headed", B), ("profile", S)], true, RefMode::None),
+    spec("open", &["url"], false, &[("foreground", B), ("fg", B), ("runtime", S), ("timeout", S), ("browser", S), ("headed", B), ("profile", S)], true, RefMode::None),
+    spec("tab-new", &["url"], false, &[("foreground", B), ("fg", B), ("runtime", S), ("timeout", S), ("browser", S), ("headed", B), ("profile", S)], true, RefMode::None),
     spec("close", &[], false, &[("tab", S)], true, RefMode::None),
-    spec("goto", &["url"], false, &[("tab", S), ("teleport-start", S), ("teleport-return", S), ("timeout", S), ("teleport-runtime", S)], true, RefMode::None),
+    spec("goto", &["url"], false, &[("tab", S), ("timeout", S)], true, RefMode::None),
     spec("type", &["text"], true, &[("tab", S), ("submit", B)], true, RefMode::None),
     spec("click", &["target", "button"], false, &[("tab", S), ("modifiers", S)], true, RefMode::Element),
     spec("fill", &["target", "text"], true, &[("tab", S), ("submit", B)], true, RefMode::Element),
@@ -98,8 +98,8 @@ static SPECS: &[Spec] = &[
     spec("eval-attach", &["file"], false, &[("tab", S), ("host", S), ("match", S), ("world", S), ("early", B), ("frames", S)], true, RefMode::None),
     spec("eval-detach", &["attachmentId"], false, &[], true, RefMode::None),
     spec("eval-file", &["path"], false, &[("tab", S), ("frame", S), ("attachment", S), ("loader", S), ("output", S), ("filename", S)], true, RefMode::None),
-    spec("navigate", &["url"], false, &[("tab", S), ("teleport-start", S), ("teleport-return", S), ("timeout", S), ("teleport-runtime", S)], true, RefMode::None),
-    spec("teleport", &[], false, &[("tab", S), ("start", S), ("return", S), ("teleport-start", S), ("teleport-return", S), ("timeout", S), ("runtime", S), ("off", B), ("list", B)], false, RefMode::None),
+    spec("navigate", &["url"], false, &[("tab", S), ("timeout", S)], true, RefMode::None),
+    spec("teleport", &[], false, &[("tab", S), ("from", S), ("no-from", B), ("start", S), ("return", S), ("cookies", S), ("no-cookies", S), ("timeout", S), ("force", B)], true, RefMode::None),
     spec("fetch", &["url"], false, &[("tab", S), ("method", S)], true, RefMode::None),
     spec("frames", &[], false, &[("tab", S)], true, RefMode::None),
     spec("recording-start", &[], false, &[("tab", S)], true, RefMode::None),

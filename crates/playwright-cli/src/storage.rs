@@ -17,12 +17,12 @@ const WEB: &[&str] = &[
     "localstorage-list", "localstorage-get", "localstorage-set", "localstorage-delete", "localstorage-clear",
     "sessionstorage-list", "sessionstorage-get", "sessionstorage-set", "sessionstorage-delete", "sessionstorage-clear",
 ];
-const COVERAGE: &str = "__pwCoverage.";
+pub(crate) const COVERAGE: &str = "__pwCoverage.";
 const WORLD: &str = "slicc-storage";
 const MAX_EXPIRES: f64 = 253402300799.0;
-const BLANK_DOCUMENT: &str = "<html></html>";
+pub(crate) const BLANK_DOCUMENT: &str = "<html></html>";
 
-const WEB_SCRIPT: &str = r#"(request) => {
+pub(crate) const WEB_SCRIPT: &str = r#"(request) => {
   const origin = location.origin;
   if (origin !== request.expected)
     return { origin };
@@ -126,7 +126,7 @@ fn web(cdp: &mut Cdp, state: &mut Session, invocation: &Invocation, command: &st
     })
 }
 
-fn evaluate(cdp: &mut Cdp, session: &str, expression: &str) -> Result<Value, String> {
+pub(crate) fn evaluate(cdp: &mut Cdp, session: &str, expression: &str) -> Result<Value, String> {
     let tree = cdp.call("Page.getFrameTree", json!({}), Some(session))?;
     let frame = tree.pointer("/frameTree/frame/id").and_then(Value::as_str).map(str::to_string);
     let frame = frame.ok_or_else(|| cdp.unverified())?;
@@ -144,7 +144,7 @@ fn evaluate(cdp: &mut Cdp, session: &str, expression: &str) -> Result<Value, Str
     Ok(result.pointer("/result/value").cloned().unwrap_or(Value::Null))
 }
 
-fn admitted(guard: &Protected, result: Value, expected: Option<&str>) -> Result<Value, String> {
+pub(crate) fn admitted(guard: &Protected, result: Value, expected: Option<&str>) -> Result<Value, String> {
     let origin = result.get("origin").and_then(Value::as_str).unwrap_or("");
     if web_origin(guard, origin).as_deref() != Some(origin) || expected.is_some_and(|expected| expected != origin) {
         return Err(refusal(guard, origin));
@@ -152,17 +152,17 @@ fn admitted(guard: &Protected, result: Value, expected: Option<&str>) -> Result<
     Ok(result)
 }
 
-fn refusal(guard: &Protected, origin: &str) -> String {
+pub(crate) fn refusal(guard: &Protected, origin: &str) -> String {
     format!("{}\n", guard.refusal_for_url(origin))
 }
 
-fn web_origin(guard: &Protected, text: &str) -> Option<String> {
+pub(crate) fn web_origin(guard: &Protected, text: &str) -> Option<String> {
     let url = url::Url::parse(text).ok().filter(|url| matches!(url.scheme(), "http" | "https"))?;
     let origin = url.origin().ascii_serialization();
     (origin != "null" && !guard.url(text) && !guard.url(&origin)).then_some(origin)
 }
 
-fn items(result: &Value) -> Vec<(String, String)> {
+pub(crate) fn items(result: &Value) -> Vec<(String, String)> {
     result.get("items").and_then(Value::as_array).into_iter().flatten().filter_map(|item| {
         Some((item.get("name")?.as_str()?.to_string(), item.get("value")?.as_str()?.to_string()))
     }).collect()
@@ -219,7 +219,7 @@ fn collect(cdp: &mut Cdp, target: &str, origin: &str) -> Result<Vec<(String, Str
     Ok(items(&result).into_iter().filter(|(name, _)| !name.starts_with(COVERAGE)).collect())
 }
 
-fn playwright_cookie(cookie: &Value) -> Json {
+pub(crate) fn playwright_cookie(cookie: &Value) -> Json {
     let string = |key: &str| text(cookie.get(key).and_then(Value::as_str).unwrap_or(""));
     let truth = |key: &str| Json::Raw(cookie.get(key).and_then(Value::as_bool).unwrap_or(false).to_string());
     let mut fields = vec![
@@ -349,7 +349,7 @@ fn restore(cdp: &mut Cdp, session: &str, plan: &Plan) -> Result<(), String> {
     Ok(())
 }
 
-fn invalid(message: &str) -> String {
+pub(crate) fn invalid(message: &str) -> String {
     format!("Error: Error setting storage state:\n{message}\n")
 }
 
@@ -385,7 +385,7 @@ fn plan(guard: &Protected, state: &Value) -> Result<Plan, String> {
     Ok(Plan { cookies, origins })
 }
 
-fn list<'a>(value: Option<&'a Value>, at: &str) -> Result<&'a [Value], String> {
+pub(crate) fn list<'a>(value: Option<&'a Value>, at: &str) -> Result<&'a [Value], String> {
     match value {
         None | Some(Value::Null) => Ok(&[]),
         Some(Value::Array(items)) => Ok(items),
@@ -393,7 +393,7 @@ fn list<'a>(value: Option<&'a Value>, at: &str) -> Result<&'a [Value], String> {
     }
 }
 
-fn cookie_params(guard: &Protected, cookie: &Value, at: &str) -> Result<Value, String> {
+pub(crate) fn cookie_params(guard: &Protected, cookie: &Value, at: &str) -> Result<Value, String> {
     let string = |key: &str| match cookie.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Ok(Some(text.clone())),
@@ -471,18 +471,18 @@ fn cookie_params(guard: &Protected, cookie: &Value, at: &str) -> Result<Value, S
     Ok(params)
 }
 
-fn text(value: &str) -> Json {
+pub(crate) fn text(value: &str) -> Json {
     Json::Raw(Value::String(value.to_string()).to_string())
 }
 
-enum Json {
+pub(crate) enum Json {
     Raw(String),
     Array(Vec<Json>),
     Object(Vec<(&'static str, Json)>),
 }
 
 impl Json {
-    fn pretty(&self) -> String {
+    pub(crate) fn pretty(&self) -> String {
         let mut out = String::new();
         self.write(&mut out, 0);
         out

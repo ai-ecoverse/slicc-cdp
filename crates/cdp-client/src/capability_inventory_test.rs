@@ -15,7 +15,7 @@ fn production_cdp_methods_have_a_lifetime_classification() {
         "Fetch.continueRequest", "Fetch.continueResponse", "Fetch.continueWithAuth", "Fetch.failRequest",
         "Fetch.fulfillRequest", "Fetch.getResponseBody", "Network.getRequestPostData", "Network.getResponseBody",
     ]);
-    let origin = set(&["Network.deleteCookies", "Network.getAllCookies", "Network.setCookie"]);
+    let origin = set(&["Network.deleteCookies", "Network.getAllCookies", "Network.getCookies", "Network.setCookie"]);
     let target = set(&[
         "Target.activateTarget", "Target.attachToTarget", "Target.closeTarget", "Target.createTarget",
         "Target.detachFromTarget", "Target.getTargetInfo", "Target.getTargets", "Target.getBrowserContexts",

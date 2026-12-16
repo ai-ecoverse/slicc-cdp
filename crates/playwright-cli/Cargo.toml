@@ -23,6 +23,7 @@ path = "src/main.rs"
 cdp-client = { package = "slicc-cdp-client", path = "../cdp-client", version = "0.0.0", features = ["playwright-tab-commands"] }
 discovery = { package = "slicc-discovery", path = "../discovery", version = "0.0.0" }
 image = { version = "0.25.8", default-features = false, features = ["png"] }
+regex-lite = "0.1.9"
 serde_json = "1"
 slicc-browsers = { version = "=1.81.0", features = ["serde"] }
 url = "2.5"

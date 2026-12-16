@@ -88,6 +88,7 @@ export const CHROME_FILES = new Set(
     'snapshot-golden',
     'snapshot-oopif-chrome',
     'storage-chrome',
+    'teleport-pipeline',
   ].map((name) => path.join(directory, `${name}.test.mjs`))
 );
 

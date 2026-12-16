@@ -1182,7 +1182,7 @@ mod tests {
         }
 
         #[test]
-        fn navigate_refuses_teleport_flags() {
+        fn navigate_has_no_teleport_flags() {
             let root = std::env::temp_dir().join(format!("slicc-nav-teleport-{}", std::process::id()));
             std::fs::create_dir_all(&root).unwrap();
             let peer = Peer::start(SliccReply::Silent, true);
@@ -1191,7 +1191,7 @@ mod tests {
                     run(&root, peer.port, &["navigate", flag, "http://example.com/"])
                 };
                 assert_eq!(output.code, 1, "{flag}");
-                assert!(output.stderr.contains("not implemented yet"), "{flag}: {}", output.stderr);
+                assert!(output.stderr.starts_with("Unknown option: --teleport-"), "{flag}: {}", output.stderr);
             }
             let _ = std::fs::remove_dir_all(&root);
         }
