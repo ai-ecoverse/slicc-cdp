@@ -235,6 +235,7 @@ fn run_picked(invocation: &Invocation, env_url: Option<&str>, picked: &mut Picke
         "dialog-accept" => cmd_dialog(&mut cdp, &mut state, invocation, true),
         "dialog-dismiss" => cmd_dialog(&mut cdp, &mut state, invocation, false),
         "dialog-hold" => crate::dialog_holder::hold(&mut cdp, &mut state, invocation),
+        "teleport" => crate::teleport::run(&mut cdp, &mut state, invocation),
         _ if crate::page_tools::is_command(command) => crate::page_tools::run(&mut cdp, &mut state, invocation, &mut report),
         _ => Output::err(format!("playwright-cli {command}: not implemented yet\n")),
     };
@@ -332,13 +333,10 @@ fn saved_provenance(
 }
 
 fn deferred_flag(invocation: &Invocation) -> Option<String> {
-    for name in [
-        "discover",
-        "teleport-start",
-        "teleport-return",
-        "timeout",
-        "teleport-runtime",
-    ] {
+    if invocation.command.as_deref() == Some("teleport") {
+        return None;
+    }
+    for name in ["discover", "timeout"] {
         if invocation.flags.contains_key(name) {
             let command = invocation.command.as_deref().unwrap_or("playwright-cli");
             return Some(format!(

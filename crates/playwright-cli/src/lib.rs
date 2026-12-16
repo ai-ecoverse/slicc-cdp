@@ -35,6 +35,7 @@ mod session;
 mod snapshot;
 mod spec;
 mod storage;
+mod teleport;
 mod trace;
 mod upgrade;
 mod holder_input;
@@ -78,9 +79,12 @@ pub fn execute_in(
             return Output::err(format!("playwright-cli: {message}\n"));
         }
     }
+    let carries_tab = invocation.command.as_deref() == Some("teleport");
     let mut output = run_invocation(invocation, cdp_env);
     if reads_config {
-        output.stdout = cdp_client::url_params::apply(&output.stdout);
+        if !carries_tab {
+            output.stdout = cdp_client::url_params::apply(&output.stdout);
+        }
         output.stderr = cdp_client::url_params::apply(&output.stderr);
     }
     output
@@ -142,6 +146,11 @@ fn run_invocation(invocation: args::Invocation, cdp_env: Option<&str>) -> Output
     }
     if route::is_route_command(&command) {
         return route::run(&invocation, cdp_env);
+    }
+    if command == "teleport" {
+        if let Err(message) = teleport::prepare(&invocation) {
+            return Output::err(message);
+        }
     }
     if command == "network-state-set" {
         return page_tools::network_state_set(&invocation, cdp_env);

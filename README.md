@@ -37,7 +37,7 @@ The snapshot gives interactive elements references. If a link is marked `e2`, ru
 | Act on elements | `click <ref>`, `fill <ref> <text>`, `type <text>`, `press <key>`, `hover`, `select`, `check`, `upload` |
 | Tabs | `tab-list`, `tab-new <url>`, `tab-select <index>`, `tab-close <index>` |
 | Network | `requests`, `response-body`, `route`, `unroute`, `har-start <file>`, `har-stop`, `record [url]` |
-| Storage | `cookie-list`, `cookie-set`, `localstorage-get`, `state-save`, `state-load` |
+| Storage | `cookie-list`, `cookie-set`, `localstorage-get`, `state-save`, `state-load`, `teleport` |
 
 Most commands take `--tab <id>` to pick a tab. `--intent <text>`, or `SLICC_INTENT`, says what an action is for and shows in SLICC's recent actions; `curlwright` accepts it too.
 
@@ -62,6 +62,23 @@ playwright-cli record https://example.test --filter '!https://tracker.example' -
 ```
 
 A recording has no lifetime limit by default and its memory grows with what it records, so for long sessions set `--receive-limit-mib <n>` or stop and restart it. `playwright-cli har-start --help` has the exact limits.
+
+### Teleporting a tab
+
+`teleport` writes a tab's URL, cookies, localStorage and sessionStorage to stdout as JSON, and loads such a tab into a new tab (or `--tab`) when it gets one on stdin or from `--from <file>`. When stdin is a pipe or a file it is read as a tab; pass `--no-from` to capture instead, or `--from -` to say so explicitly. It only takes the cookies sent to the tab's URL; `--cookies '*.example.com'` and `--no-cookies secret.example.com` choose others, and both repeat. A tab holds session cookies, so it is not written to a terminal without `--force`.
+
+```sh
+playwright-cli teleport > tab1.tab
+cat tab1.tab | playwright-cli --cdp http://127.0.0.1:9333 teleport
+```
+
+`--start <regex>` waits for the tab to navigate to a matching URL, such as a sign-in page, captures it there, aborts the navigation and leaves a teleport completed page. On the other side, `--return <regex>` loads the tab, lets a person sign in, and captures it again when it reaches the matching URL, so the result loads back into the first browser. `playwright-cli` never moves a tab itself, so the transport is whatever the shell offers:
+
+```sh
+playwright-cli teleport --start '^https://login\.example\.com/' \
+  | ssh laptop playwright-cli teleport --from - --return '^https://app\.example\.com/callback' \
+  | playwright-cli teleport --from - --tab "$TAB"
+```
 
 ## What stays out of reach
 
