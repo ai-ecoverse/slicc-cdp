@@ -31,6 +31,8 @@ mod projected_trees;
 mod document_order;
 #[path = "navigation_away.rs"]
 mod navigation_away;
+#[path = "navigation_answer.rs"]
+mod navigation_answer;
 #[path = "issued.rs"]
 mod issued;
 #[path = "targets.rs"]
@@ -295,6 +297,7 @@ pub struct Cdp {
     away_target: Option<String>,
     away_sessions: BTreeMap<String, navigation_away::Away>,
     away_operation: Option<navigation_away::Operation>,
+    navigation_wait: Option<navigation_answer::Wait>,
     navigations: BTreeMap<i64, Navigation>,
     events: Vec<Value>,
     dialog_sessions: BTreeSet<String>,
@@ -560,6 +563,7 @@ impl Cdp {
             away_target: None,
             away_sessions: BTreeMap::new(),
             away_operation: None,
+            navigation_wait: None,
             navigations: BTreeMap::new(),
             events: Vec::new(),
             dialog_sessions: BTreeSet::new(),
@@ -5267,11 +5271,13 @@ impl Cdp {
         self.fail_seen_network(&json!({"sessionId":paused.session_id,"params":{"networkId":paused.network_id,"requestId":paused.request_id}}));
         self.settle(&paused.session_id, &paused.request_id);
         if paused.resource_type == "Document" {
-            let _ = self.send(
+            if let Ok(id) = self.send(
                 "Fetch.failRequest",
                 json!({ "requestId": paused.request_id, "errorReason": "BlockedByClient" }),
                 Some(&paused.session_id),
-            );
+            ) {
+                self.note_navigation_answer(id, &paused.session_id, &paused.request_id, "Fetch.failRequest");
+            }
         } else {
             self.continue_plain(&paused.session_id, &paused.request_id);
         }
@@ -5279,11 +5285,13 @@ impl Cdp {
 
     fn continue_plain(&mut self, session_id: &str, request_id: &str) {
         self.settle(session_id, request_id);
-        let _ = self.send(
+        if let Ok(id) = self.send(
             "Fetch.continueRequest",
             json!({ "requestId": request_id }),
             Some(session_id),
-        );
+        ) {
+            self.note_navigation_answer(id, session_id, request_id, "Fetch.continueRequest");
+        }
     }
 
     fn content_refused(&self, method: &str, params: &Value, session: &str) -> bool {
@@ -6704,6 +6712,15 @@ impl Cdp {
     }
 
     fn raw_envelope(&mut self, method: &str, id: i64, session_id: Option<&str>, timeout: Duration, pinned: bool) -> Result<Value, String> {
+        let Some(outer) = (method == "Page.navigate").then(|| self.begin_navigation_wait(session_id)).flatten() else {
+            return self.raw_envelope_loop(method, id, session_id, timeout, pinned, false);
+        };
+        let result = self.raw_envelope_loop(method, id, session_id, timeout, pinned, true);
+        self.navigation_wait = outer;
+        result
+    }
+
+    fn raw_envelope_loop(&mut self, method: &str, id: i64, session_id: Option<&str>, timeout: Duration, pinned: bool, navigation: bool) -> Result<Value, String> {
         let deadline = Instant::now() + timeout;
         let was_blocked = session_id.is_some_and(|session| self.blocked.contains(session));
         loop {
@@ -6730,6 +6747,9 @@ impl Cdp {
                 == Some("Target.detachedFromTarget")
                 && value.pointer("/params/sessionId").and_then(|v| v.as_str()) == session_id;
             self.absorb(value);
+            if navigation {
+                if let Some(message) = self.navigation_refused() { return Err(message) }
+            }
             if self.renderer_crashed(session_id, None) { return Err(RENDERER_CRASHED.to_string()) }
             if let Some(session) = session_id {
                 if detached || (!pinned && !was_blocked && self.blocked.contains(session)) {
@@ -7031,6 +7051,7 @@ impl Cdp {
                 return;
             }
             self.detach_reply(id, &value);
+            self.navigation_answer_reply(id, &value);
             if self.waiting_calls.contains(&id) {
                 self.call_replies.insert(id, value.clone());
             }
@@ -7054,6 +7075,7 @@ impl Cdp {
             return;
         }
         if matches!(value["method"].as_str(), Some("Runtime.bindingCalled" | "Profiler.preciseCoverageDeltaUpdate")) { return }
+        self.navigation_evidence(&value);
         if let Some(id) = value.pointer("/params/frameId").and_then(Value::as_str) { self.targets.seen(id); }
         if matches!(value["method"].as_str(), Some("ServiceWorker.workerVersionUpdated" | "ServiceWorker.workerRegistrationUpdated")) { self.observe_worker_versions(&value); }
         match value["method"].as_str() {
@@ -7107,6 +7129,7 @@ impl Cdp {
             let Some(mut paused) = Paused::from_event(&value) else {
                 return;
             };
+            self.bind_navigation_pause(&paused);
             if self.sealed_session(&paused.session_id) || self.sealed_pause(&paused) {
                 self.sealed_requests.insert(paused.request_id.clone());
                 self.sealed_requests.extend(paused.network_id.iter().cloned());
@@ -7987,6 +8010,7 @@ mod tests {
     include!("sign_in_origins_test.rs");
     include!("popup_error_attach_test.rs");
     include!("navigation_away_test.rs");
+    include!("navigation_answer_test.rs");
     include!("sealed_test.rs");
     include!("seal_boundary_test.rs");
     include!("sealed_recovery_test.rs");
