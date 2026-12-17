@@ -406,11 +406,13 @@ fn frame_carrier_ordinary_page_with_protected_child_returns_without_latch() {
     let (mut cdp, state) = measured_carrier_cdp(tree);
     let listed = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
     assert_eq!(state.borrow().client_reads, 2);
+    assert_eq!(listed.pointer("/frameTree/frame/name").and_then(Value::as_str), Some("main"));
+    assert_eq!(listed.pointer("/frameTree/frame/url").and_then(Value::as_str), Some(ORDINARY));
     assert_eq!(
         listed
             .pointer("/frameTree/childFrames/0/frame/name")
             .and_then(Value::as_str),
-        None
+        Some("playwright-frame")
     );
     assert_eq!(
         listed
@@ -525,7 +527,7 @@ fn frame_carrier_get_frame_tree_protected_origin_ordinary_url_child_scrubs_in_pl
         listed
             .pointer("/frameTree/frame/name")
             .and_then(Value::as_str),
-        None
+        Some("main")
     );
     assert_eq!(
         listed
@@ -533,6 +535,7 @@ fn frame_carrier_get_frame_tree_protected_origin_ordinary_url_child_scrubs_in_pl
             .and_then(Value::as_str),
         None
     );
+    assert_eq!(listed.pointer("/frameTree/childFrames/0/frame/url").and_then(Value::as_str), Some(VAULT_ORIGIN));
     assert!(!listed.to_string().contains(CARRIER_MARK));
     assert!(!cdp.is_protected_target("T"));
     assert!(!cdp.session_blocked("S"));
@@ -855,10 +858,11 @@ fn frame_carrier_unclassified_frames_keep_their_names_with_a_single_read() {
 }
 
 #[test]
-fn frame_carrier_nested_protected_frames_each_get_a_placeholder_and_cannot_name_their_children() {
+fn frame_carrier_nested_protected_frames_each_get_a_placeholder_and_their_ordinary_children_keep_their_names() {
     let nested = "https://seven.sliccy.ai/os/NESTED_SECRET_PATH";
     let mut tree = json!({
         "frame": frame("MAIN", ORDINARY, ORDINARY_ORIGIN, "main", "L0"),
+        "resources": [],
         "childFrames": [{
             "frame": frame("PROT", VAULT, VAULT_ORIGIN, CARRIER_MARK, "L1"),
             "resources": [{ "url": "https://vault.sliccy.ai/own.js", "type": "Script", "mimeType": "text/javascript" }],
@@ -888,9 +892,10 @@ fn frame_carrier_nested_protected_frames_each_get_a_placeholder_and_cannot_name_
         assert!(nested.pointer("/frame/name").is_none(), "{method}");
         assert_eq!(
             listed.pointer("/frameTree/childFrames/0/childFrames/0/frame/name").and_then(Value::as_str),
-            None,
+            Some("grand-name"),
             "{method}"
         );
+        assert_eq!(listed.pointer("/frameTree/childFrames/0/frame/url").and_then(Value::as_str), Some(VAULT_ORIGIN), "{method}");
         assert!(!cdp.is_protected_target("T"));
     }
 }
@@ -985,9 +990,9 @@ fn frame_carrier_a_frame_whose_loader_matched_default_context_reports_a_protecte
     let listed = cdp.call("Page.getFrameTree", json!({}), Some("S")).unwrap();
     let text = listed.to_string();
     assert!(!text.contains("SRCDOC_SECRET_NAME"), "{text}");
-    assert!(listed["frameTree"]["frame"].get("name").is_none());
+    assert_eq!(listed["frameTree"]["frame"]["name"], "main");
     assert!(text.contains("\"OLD\"") && text.contains("\"NONE\""), "{text}");
-    assert!(!text.contains("old-name") && !text.contains("none-name"), "{text}");
+    assert!(text.contains("old-name") && text.contains("none-name"), "{text}");
     assert!(!cdp.is_protected_target("T"));
 
     let (mut cdp, _) = carrier_cdp(json!({ "frame": { "id": "MAIN", "loaderId": "L0", "url": "about:blank", "securityOrigin": "", "name": "ROOT_SECRET_NAME", "mimeType": "text/html" } }));
