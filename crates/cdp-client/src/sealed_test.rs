@@ -26,7 +26,7 @@ fn sealed_after_restore_is_attachable_listed_and_closable() {
 #[test]
 fn locked_tree_reads_project_the_measured_root_and_each_descendant() {
     for sealed in [true, false] {
-        let mut root = frame("MAIN", ORDINARY, ORDINARY_ORIGIN, CARRIER_MARK, "L0");
+        let mut root = frame("MAIN", ORDINARY, ORDINARY_ORIGIN, "root-name", "L0");
         if sealed {
             root["url"] = json!(POPUP_ERROR);
             root["securityOrigin"] = json!("://");
@@ -41,7 +41,7 @@ fn locked_tree_reads_project_the_measured_root_and_each_descendant() {
         let mut resources = vec![public.clone()];
         for kind in ["Document", "Image", "Script", "Other"] { resources.push(json!({"type":kind,"url":VAULT})); }
         let tree = json!({"frame":root,"resources":[public],"childFrames":[
-            {"frame":child("PLAIN", "MAIN", ORDINARY, ORDINARY_ORIGIN, CARRIER_MARK),"resources":resources,
+            {"frame":child("PLAIN", "MAIN", ORDINARY, ORDINARY_ORIGIN, "plain-name"),"resources":resources,
              "childFrames":[{"frame":child("GRAND", "PLAIN", ORDINARY, ORDINARY_ORIGIN, "ordinary name"),"resources":[]}]},
             {"frame":child("PROT", "MAIN", VAULT, VAULT_ORIGIN, CARRIER_MARK),"resources":[public]}]});
         let (mut cdp, state) = measured_carrier_cdp(tree.clone());
@@ -54,17 +54,17 @@ fn locked_tree_reads_project_the_measured_root_and_each_descendant() {
             assert_eq!(state.borrow().tree_serves, before);
             let result = cdp.call(method, json!({}), Some("S")).unwrap();
             let tree = &result["frameTree"];
-            let mut expected = json!({"id":"MAIN","loaderId":"L0","url":ORDINARY_ORIGIN,"securityOrigin":""});
-            if sealed { expected["url"] = json!(POPUP_ERROR); expected["securityOrigin"] = json!("://"); expected["unreachableUrl"] = json!(VAULT_ORIGIN); }
+            let mut expected = json!({"id":"MAIN","loaderId":"L0","url":ORDINARY,"securityOrigin":ORDINARY_ORIGIN,"mimeType":"text/html","name":"root-name"});
+            if sealed { expected = json!({"id":"MAIN","loaderId":"L0","url":POPUP_ERROR,"securityOrigin":"://","unreachableUrl":VAULT_ORIGIN}); }
             assert_eq!(tree["frame"], expected);
             assert_eq!(tree["childFrames"][1]["frame"], json!({"id":"PROT","parentId":"MAIN","loaderId":"PROT","url":VAULT_ORIGIN,"securityOrigin":VAULT_ORIGIN}));
             let plain = &tree["childFrames"][0];
             assert_eq!(plain["frame"]["url"], ORDINARY);
-            assert!(plain["frame"].get("name").is_none());
+            assert_eq!(plain["frame"].get("name"), (!sealed).then(|| json!("plain-name")).as_ref());
             assert_eq!(plain["childFrames"][0]["frame"]["name"], "ordinary name");
             assert!(!result.to_string().contains(CARRIER_MARK));
             if method == "Page.getResourceTree" {
-                assert_eq!(tree["resources"], json!([]));
+                assert_eq!(tree["resources"], if sealed { json!([]) } else { json!([public]) });
                 assert_eq!(tree["childFrames"][1]["resources"], json!([]));
                 assert_eq!(plain["resources"], json!([public]));
             }
@@ -236,8 +236,13 @@ fn locked_setup(lock: &str) {
         assert!(cdp.events()[mark..].iter().all(|e| !e.to_string().contains("burst-fixture")), "{method}");
     }
     let tree = cdp.call("Page.getFrameTree", json!({}), Some(session)).unwrap();
-    assert_eq!(tree["frameTree"]["frame"]["securityOrigin"], if lock == "sealed" { "://" } else { "" });
-    if lock == "sealed" { assert_eq!(tree["frameTree"]["frame"]["url"], POPUP_ERROR); }
+    let (url, origin) = match lock {
+        "sealed" => (POPUP_ERROR, "://"),
+        "history" => ("data:text/html,ordinary", "null"),
+        "unplaceable" => ("https://example.test/", "null"),
+        _ => ("https://example.test/", "https://example.test"),
+    };
+    assert_eq!((tree["frameTree"]["frame"]["url"].as_str(), tree["frameTree"]["frame"]["securityOrigin"].as_str()), (Some(url), Some(origin)), "{lock}");
     if lock == "sealed" {
         for (method, params) in [
             ("Network.setCacheDisabled", json!({"cacheDisabled":true})),

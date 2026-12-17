@@ -257,7 +257,7 @@ test('frames keeps the error page address for a sealed error child of an ordinar
   });
   assert.equal(
     stdout,
-    `Frame IDs (use with --frame, never --tab):\n  [main] frameId=TAB1 - http://ordinary.example\n  [child] frameId=CHILD parentFrameId=TAB1 - ${ERROR_PAGE}\n`
+    `Frame IDs (use with --frame, never --tab):\n  [main] frameId=TAB1 - http://ordinary.example/doc\n  [child] frameId=CHILD parentFrameId=TAB1 - ${ERROR_PAGE}\n`
   );
 });
 

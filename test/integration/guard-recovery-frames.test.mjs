@@ -62,9 +62,13 @@ for (const [metadata, securityOrigin, loaderId] of [
       } else {
         const { frameTree } = await read;
         if (securityOrigin) {
-          assert.equal(frameTree.frame.securityOrigin, '');
+          assert.equal(frameTree.frame.url, ordinary);
+          assert.equal(frameTree.frame.securityOrigin, 'https://example.test');
           assert.equal(frameTree.childFrames[0].frame.url, securityOrigin);
-          assert.doesNotMatch(JSON.stringify(frameTree), /example\.test\/child/);
+          assert.doesNotMatch(
+            JSON.stringify(frameTree),
+            /example\.test\/child|protected\.test\/failed/
+          );
         }
       }
       const before = backend.calls.length;

@@ -580,7 +580,7 @@ fn matrix_cells() -> Vec<(String, String)> {
     cells
 }
 
-const MATRIX_ORIGIN_MAIN_DIGEST: &str = "051f5d5bc8e1aa98e8ba550d79ab2214ca77fcd8ca3bcd9b49d982200a266a44";
+const MATRIX_ORIGIN_MAIN_DIGEST: &str = "c690227fa16ba6dae0f1d48273071775475842a86e35d8cad8106ce8a1ff6a77";
 
 fn engine_forced_refusal(fixture: &str, event: &str, start: &str, method: &str) -> bool {
     event == "client reply without failed URL" && !(fixture == "ordinary failure, sealed child" && start == "failed attach read")

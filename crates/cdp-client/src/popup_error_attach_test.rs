@@ -1457,7 +1457,7 @@ fn an_ordinary_iframe_named_like_a_protected_host_keeps_its_frame_name() {
 }
 
 #[test]
-fn a_locked_root_does_not_disclose_the_names_it_gave_either_iframe() {
+fn a_locked_ordinary_root_shows_its_own_frame_and_the_name_of_its_ordinary_iframe_but_not_of_its_protected_one() {
     let start = own_info("https://example.test/start", "start");
     let tree = json!({
         "frameTree": {
@@ -1477,8 +1477,11 @@ fn a_locked_root_does_not_disclose_the_names_it_gave_either_iframe() {
     let plain = children.iter().find(|node| node.pointer("/frame/id") == Some(&json!("PLAIN"))).expect("plain");
     let protected = children.iter().find(|node| node.pointer("/frame/id") == Some(&json!("PROT"))).expect("protected");
     assert_eq!(plain["frame"]["url"], "https://example.test/plain");
-    assert!(plain.pointer("/frame/name").is_none());
+    assert_eq!(plain.pointer("/frame/name"), Some(&json!("plain-frame")));
+    assert_eq!(listed.pointer("/frameTree/frame/url"), Some(&json!("https://example.test/start")));
+    assert_eq!(listed.pointer("/frameTree/frame/securityOrigin"), Some(&json!("https://example.test")));
     assert!(protected.pointer("/frame/name").is_none());
+    assert_eq!(protected.pointer("/frame/url"), Some(&json!("https://seven.sliccy.ai")));
     assert!(!listed.to_string().contains("STALE_PROOF_MARKER"), "{listed}");
     assert!(!cdp.is_protected_target("T"));
     assert!(!cdp.session_blocked(&live));
