@@ -605,19 +605,18 @@ fn cmd_snapshot(
     };
     report.tab(&target);
     report.begin(cdp);
-    let session = match browser::watch_content(cdp, state, &target) {
-        Ok(session) => session,
-        Err(message) => return Output::err(message),
-    };
-    let built = build_snapshot(cdp, &session, invocation);
-    let watched = browser::watch_detach(cdp, state, &target, &session);
-    let (header, body, refs) = match built {
+    let captured = cdp.capture_snapshot(&target, |cdp| {
+        let session = browser::watch_content(cdp, state, &target)?;
+        let built = build_snapshot(cdp, &session, invocation);
+        let watched = browser::watch_detach(cdp, state, &target, &session);
+        let built = built?;
+        watched?;
+        Ok(built)
+    });
+    let ((header, body, refs), unsettled) = match captured {
         Ok(value) => value,
         Err(message) => return Output::err(message),
     };
-    if let Err(message) = watched {
-        return Output::err(message);
-    }
     state.current = Some(target.clone());
     state.snapshots.insert(target, refs);
     let mut lines = header;
@@ -630,7 +629,11 @@ fn cmd_snapshot(
     } else {
         lines.extend(["```yaml".to_string(), body, "```".to_string()]);
     }
-    Output::ok(format!("{}\n", lines.join("\n")))
+    let mut output = Output::ok(format!("{}\n", lines.join("\n")));
+    if unsettled {
+        output.stderr.push_str("The page navigated during capture. This snapshot and its refs may be out of date.\n");
+    }
+    output
 }
 
 type Built = (Vec<String>, String, BTreeMap<String, RefRec>);
