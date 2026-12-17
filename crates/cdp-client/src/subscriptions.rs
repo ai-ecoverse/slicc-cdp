@@ -254,10 +254,10 @@ impl Cdp {
         if event["method"] == "Profiler.consoleProfileFinished" {
             return event.pointer_mut("/params/profile").is_some_and(|p| self.project_cpu_profile(session, state, through, p, true).is_ok());
         }
-        let p = &event["params"];
         if event["method"] == "CSS.styleSheetAdded" {
-            return self.coverage_event_placed(session, "CSS.styleSheetAdded", p, state);
+            return self.coverage_sheet_placed(session, event, state);
         }
+        let p = &event["params"];
         let Some(sub) = self.subscriptions.get(session) else { return false };
         let context = unique.and_then(|u| self.subscription_world(session, u, state));
         let script = |id: &str| self.coverage_readable(session, &(coverage::Kind::Script, id.into()), state, through);

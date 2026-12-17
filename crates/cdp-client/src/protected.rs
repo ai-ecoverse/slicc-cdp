@@ -1,4 +1,4 @@
-use slicc_browsers::engine::{DocumentClass, Engine, ReadFrameFacts, TargetFacts};
+use slicc_browsers::engine::{DocumentClass, Engine, ReadFrameFacts, Role, TargetFacts};
 use slicc_browsers::{Catalog, ProtectedOrigins, ProtectedZone, CATALOG};
 use std::collections::HashSet;
 use std::fmt;
@@ -130,6 +130,13 @@ impl Protected {
 
     pub fn url(&self, text: &str) -> bool {
         self.guards(|e| e.url(text))
+    }
+
+    pub fn sheet_withheld(&self, text: &str) -> bool {
+        self.guards(|e| {
+            let class = e.url_class(text);
+            class.protected && !matches!(class.role, Role::Seven | Role::Slicc | Role::Extra)
+        })
     }
 
     pub fn resource_key(&self, text: &str) -> Option<String> {

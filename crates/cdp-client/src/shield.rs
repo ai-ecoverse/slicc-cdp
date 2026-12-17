@@ -384,6 +384,190 @@ pub fn redact_text(guard: &Protected, text: &str) -> (String, bool) {
     }
 }
 
+const NEUTRAL: [&str; 3] = ["https://a.ordinary.invalid/", "https://b.ordinary.invalid/", "http://a.ordinary.invalid/"];
+
+pub fn sheet_reference(guard: &Protected, value: &str) -> (bool, String) {
+    let [a, b, plain] = NEUTRAL.map(|n| url::Url::parse(n).ok().and_then(|n| n.join(value).ok()));
+    let (Some(a), Some(b)) = (a, b) else { return (guard.url_read_only(value), String::new()) };
+    let candidates: Vec<url::Url> = match url::Url::parse(value) {
+        Ok(url) => vec![url],
+        Err(_) if a.host_str() == b.host_str() => [Some(a), plain].into_iter().flatten().collect(),
+        Err(_) => Vec::new(),
+    };
+    let hit = candidates.iter().find(|url| guard.url_read_only(url.as_str()));
+    let Some(url) = hit.or(candidates.first()) else { return (false, String::new()) };
+    (hit.is_some(), guard.engine().and_then(|e| e.url_class(url.as_str()).origin).unwrap_or_default())
+}
+
+pub fn cut_sheet_fields(guard: &Protected, map: &mut serde_json::Map<String, Value>, all: bool, marked: &dyn Fn(&str) -> bool) {
+    for (key, value) in map.iter_mut() {
+        let Some(text) = value.as_str().filter(|_| key.to_ascii_lowercase().ends_with("url")) else { continue };
+        let (protected, origin) = sheet_reference(guard, text);
+        if all || protected || marked(text) {
+            *value = Value::String(if key == "sourceMapURL" { String::new() } else { origin });
+        }
+    }
+}
+
+fn css_normalized(text: &str) -> String {
+    let mut decoded = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            decoded.push(ch);
+            continue;
+        }
+        let mut hex = String::new();
+        while hex.len() < 6 && chars.peek().is_some_and(char::is_ascii_hexdigit) { hex.push(chars.next().unwrap_or_default()); }
+        if !hex.is_empty() {
+            if chars.peek().is_some_and(|ch| ch.is_whitespace()) { chars.next(); }
+            decoded.push(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32).filter(|ch| *ch != '\0').unwrap_or('\u{fffd}'));
+        } else if let Some(next) = chars.next() {
+            if next != '\n' { decoded.push(next); }
+        } else {
+            decoded.push('\\');
+        }
+    }
+    let mut out = String::with_capacity(decoded.len());
+    let mut rest = decoded.as_str();
+    while let Some(ch) = rest.chars().next() {
+        if rest.starts_with("//") && !out.ends_with('/') && !css_scheme_before(&out) {
+            out.push_str("https://");
+            rest = &rest[2..];
+            continue;
+        }
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+fn css_scheme_before(text: &str) -> bool {
+    let Some(head) = text.strip_suffix(':') else { return false };
+    let scheme = &head[head.trim_end_matches(|ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')).len()..];
+    scheme.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic())
+}
+
+fn css_found(guard: &Protected, text: &str) -> bool {
+    redact_text(guard, text).1 || redact_text(guard, &css_normalized(text)).1
+}
+
+fn css_run(guard: &Protected, run: &str) -> Option<String> {
+    let (redacted, found) = redact_text(guard, run);
+    if found { return Some(redacted) }
+    let (redacted, found) = redact_text(guard, &css_normalized(run));
+    found.then(|| css_safe(&redacted))
+}
+
+fn css_safe(text: &str) -> String {
+    text.chars().filter(|ch| !matches!(ch, '"' | '\'' | '\\' | '(' | ')' | '\n' | '\r')).collect()
+}
+
+fn redact_css_plain(guard: &Protected, text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut start = None;
+    for (at, ch) in text.char_indices().chain([(text.len(), ' ')]) {
+        if !text_boundary(ch) {
+            start.get_or_insert(at);
+            continue;
+        }
+        if let Some(from) = start.take() {
+            let run = &text[from..at];
+            out.push_str(&css_run(guard, run).unwrap_or_else(|| run.to_string()));
+        }
+        if at < text.len() { out.push(ch); }
+    }
+    out
+}
+
+pub fn redact_css(guard: &Protected, text: &str) -> String {
+    if !css_found(guard, text) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut plain = 0;
+    let mut index = 0;
+    while index < text.len() {
+        let Some((body, end)) = css_token(text, index) else {
+            index += text[index..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        };
+        let trailing = text[plain..index].char_indices().rev().find(|(_, ch)| text_boundary(*ch)).map_or(plain, |(at, ch)| plain + at + ch.len_utf8());
+        if trailing < index && css_found(guard, &text[trailing..index]) {
+            let stop = text[index..].char_indices().find_map(|(at, ch)| text_boundary(ch).then_some(index + at)).unwrap_or(text.len());
+            if stop > index {
+                out.push_str(&redact_css_plain(guard, &text[plain..stop]));
+                plain = stop;
+                index = stop;
+                continue;
+            }
+        }
+        out.push_str(&redact_css_plain(guard, &text[plain..index]));
+        out.push_str(&text[index..body.0]);
+        out.push_str(&redact_css_token(guard, &text[body.0..body.1]));
+        out.push_str(&text[body.1..end]);
+        plain = end;
+        index = end;
+    }
+    out.push_str(&redact_css_plain(guard, &text[plain..]));
+    out
+}
+
+fn css_token(text: &str, at: usize) -> Option<((usize, usize), usize)> {
+    let bytes = text.as_bytes();
+    let escaped_scan = |from: usize, stop: &dyn Fn(u8) -> bool| {
+        let mut index = from;
+        while index < bytes.len() {
+            if bytes[index] == b'\\' { index += 2; continue }
+            if stop(bytes[index]) { return Some(index) }
+            index += 1;
+        }
+        None
+    };
+    if text[at..].starts_with("/*") {
+        let end = text[at + 2..].find("*/").map(|found| at + 2 + found);
+        return Some(match end { Some(end) => ((at + 2, end), end + 2), None => ((at + 2, text.len()), text.len()) });
+    }
+    if matches!(bytes[at], b'"' | b'\'') {
+        let quote = bytes[at];
+        return Some(match escaped_scan(at + 1, &|byte| byte == quote || matches!(byte, b'\n' | b'\r' | 0x0c)) {
+            Some(end) if bytes[end] == quote => ((at + 1, end), end + 1),
+            Some(end) => ((at + 1, end), end),
+            None => ((at + 1, text.len()), text.len()),
+        });
+    }
+    let named = text.get(at..at + 4).is_some_and(|name| name.eq_ignore_ascii_case("url("));
+    let previous = text[..at].chars().next_back();
+    if !named || previous.is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '\\') || !ch.is_ascii()) {
+        return None;
+    }
+    let first = text[at + 4..].find(|ch: char| !ch.is_whitespace()).map(|found| at + 4 + found);
+    if first.is_none_or(|first| matches!(bytes[first], b'"' | b'\'')) {
+        return None;
+    }
+    Some(match escaped_scan(at + 4, &|byte| byte == b')') {
+        Some(end) => ((at + 4, end), end + 1),
+        None => ((at + 4, text.len()), text.len()),
+    })
+}
+
+fn redact_css_token(guard: &Protected, body: &str) -> String {
+    let mut start = None;
+    for (at, ch) in body.char_indices().chain([(body.len(), ' ')]) {
+        if !text_boundary(ch) {
+            start.get_or_insert(at);
+            continue;
+        }
+        if let Some(from) = start.take() {
+            let (redacted, found) = redact_text(guard, &body[from..at]);
+            if found { return format!("{}{redacted}", &body[..from]) }
+        }
+    }
+    let (redacted, found) = redact_text(guard, &css_normalized(body));
+    if found { return css_safe(&redacted) }
+    body.to_string()
+}
+
 fn text_boundary(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'')
 }
@@ -554,6 +738,15 @@ pub fn scheme_less_protected(guard: &Protected, value: &Value) -> bool {
                 })
         }
         _ => false,
+    }
+}
+
+pub fn redact_css_strings(guard: &Protected, value: &mut Value) {
+    match value {
+        Value::String(text) => *text = redact_css(guard, text),
+        Value::Array(items) => items.iter_mut().for_each(|item| redact_css_strings(guard, item)),
+        Value::Object(map) => map.values_mut().for_each(|item| redact_css_strings(guard, item)),
+        _ => {}
     }
 }
 
@@ -787,12 +980,12 @@ fn loaded_urls_in(guard: &Protected, value: &Value, scope: LoadedScope, label: D
             }
             if matches!(scope, LoadedScope::StyleSheetHeader) {
                 if label.is_some() {
-                    if key == "sourceURL" && value["isInline"] == true { return !item.is_string() }
+                    if key == "sourceURL" && (value["isInline"] == true || value["hasSourceURL"] == true) { return !item.is_string() }
                     if key == "sourceMapURL" && item.as_str().is_some_and(|url| url::Url::parse(url) == Err(url::ParseError::RelativeUrlWithoutBase)) { return false }
                 }
                 if key == "origin" { return !matches!(item.as_str(), Some("regular" | "user-agent" | "injected" | "inspector")) }
                 if matches!(key.as_str(), "sourceURL" | "sourceMapURL") {
-                    return item.as_str().is_none_or(|url| !url.is_empty() && (guard.url(url) || guard.url(&web_socket_as_http(url))));
+                    return item.as_str().is_none_or(|url| !url.is_empty() && (guard.sheet_withheld(url) || guard.sheet_withheld(&web_socket_as_http(url))));
                 }
             }
             if matches!(scope, LoadedScope::Timestamp) && key == "origin" && item.as_str().is_some_and(|text| SCT_ORIGINS.contains(&text)) {
@@ -1292,6 +1485,40 @@ pub fn redacted(info: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stylesheet_text_cuts_protected_urls_where_css_ends_them() {
+        let guard = Protected::default();
+        for (text, expected) in [
+            (r#"a{background:url(https://vault.sliccy.ai/img.png?k=T)}b{color:red}"#, r#"a{background:url(https://vault.sliccy.ai)}b{color:red}"#),
+            (r#"a{background:URL( https://vault.sliccy.ai/img.png?k=T )}b{}"#, r#"a{background:URL( https://vault.sliccy.ai)}b{}"#),
+            (r#"a{background:url("https://vault.sliccy.ai/x.png?k=T")}b{}"#, r#"a{background:url("https://vault.sliccy.ai")}b{}"#),
+            (r#"a::before{content:'see https://seven.sliccy.ai/os/?n=T now'}b{}"#, r#"a::before{content:'see https://seven.sliccy.ai'}b{}"#),
+            (r#"a{b:url(https://vault.sliccy.ai/a\)b?k=T)}c{}"#, r#"a{b:url(https://vault.sliccy.ai)}c{}"#),
+            (r#"a{content:"https://vault.sliccy.ai/x\"y?k=T"}c{}"#, r#"a{content:"https://vault.sliccy.ai"}c{}"#),
+            (r#"a{content:"vault.sliccy.ai/secret?k=T"}c{}"#, r#"a{content:"vault.sliccy.ai"}c{}"#),
+            ("/* from https://vault.sliccy.ai/theme.css?k=T today */a{}", "/* from https://vault.sliccy.ai*/a{}"),
+            ("a{content:\"https://vault.sliccy.ai/x?k=T\nb{color:red}", "a{content:\"https://vault.sliccy.ai\nb{color:red}"),
+            ("a{b:url(https://vault.sliccy.ai/x?k=T", "a{b:url(https://vault.sliccy.ai"),
+            ("a{--x:https://vault.sliccy.ai/p/*k*/q;color:red} b{}", "a{--x:https://vault.sliccy.ai b{}"),
+            ("a{b:myurl(https://vault.sliccy.ai/x)c}d{} e{}", "a{b:myurl(https://vault.sliccy.ai e{}"),
+            ("a{b:url(https://example.test/x.png?k=1)} /* https://example.test/y */ c{content:'x'}", "a{b:url(https://example.test/x.png?k=1)} /* https://example.test/y */ c{content:'x'}"),
+            ("a{b:url(//vault.sliccy.ai/p.png?k=T)}c{}", "a{b:url(https://vault.sliccy.ai)}c{}"),
+            ("a{b:url('//vault.sliccy.ai/p.png?k=T')}c{}", "a{b:url('https://vault.sliccy.ai')}c{}"),
+            ("a{b:url(https\\3a //vault.sliccy.ai/p?k=T)}c{}", "a{b:url(https://vault.sliccy.ai)}c{}"),
+            ("a{content:\"\\68ttps://vault.sliccy.ai/p?k=T\"}c{}", "a{content:\"https://vault.sliccy.ai\"}c{}"),
+            ("a{--x://vault.sliccy.ai/p?k=T;color:red} c{}", "a{--x:https://vault.sliccy.ai c{}"),
+            ("/* //vault.sliccy.ai/p?k=T */a{}", "/* https://vault.sliccy.ai */a{}"),
+            ("a{b:url(//cdn.example.test/p.png?k=1)} c{content:'\\201C'}", "a{b:url(//cdn.example.test/p.png?k=1)} c{content:'\\201C'}"),
+            ("a{b:url(/private/p.png?k=1)}c{}", "a{b:url(/private/p.png?k=1)}c{}"),
+        ] {
+            let redacted = redact_css(&guard, text);
+            assert_eq!(redacted, expected, "{text}");
+            assert!(!redacted.contains("k=T") && !redacted.contains("secret") && !redacted.contains("img.png"), "{redacted}");
+            assert!(!redacted.contains("sliccy.ai/"), "{redacted}");
+        }
+        assert_eq!(redact_text(&guard, "a{background:url(https://vault.sliccy.ai/img.png?k=T)}b{color:red}").0, "a{background:url(https://vault.sliccy.ai");
+    }
     use serde_json::json;
 
     #[test]

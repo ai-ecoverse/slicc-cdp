@@ -235,10 +235,24 @@ test('a fresh sealed subscription delivers the recovery request and ordinary eve
   assert.ok(!JSON.stringify(delivered).includes('not-for-delivery'));
   const sheet = delivered.find((e) => e.method === 'CSS.styleSheetAdded');
   assert.equal(sheet.params.header.origin, 'regular');
+  for (const fields of [{ sourceURL: VAULT }, { sourceMapURL: VAULT }]) {
+    const from = client.events.length;
+    emit({
+      method: sheet.method,
+      sessionId,
+      params: { header: { ...sheet.params.header, ...fields } },
+    });
+    await client.send('Page.getFrameTree', {}, sessionId);
+    const shown = client.events
+      .slice(from)
+      .find((e) => e.method === sheet.method && e.sessionId === sessionId);
+    assert.ok(shown, JSON.stringify(fields));
+    assert.ok(!JSON.stringify(shown).includes('/private'), JSON.stringify(shown));
+  }
   for (const fields of [
     { origin: 'not-a-css-origin' },
-    { sourceURL: VAULT },
-    { sourceMapURL: VAULT },
+    { sourceURL: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop/theme.css' },
+    { sourceMapURL: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop/theme.css.map' },
     { nested: { origin: VAULT } },
   ]) {
     const from = client.events.length;

@@ -118,9 +118,8 @@ impl Cdp {
                 let h = &params["header"];
                 let display = h["sourceURL"].as_str()?;
                 let resource = match (flag(h, "isInline")?, flag(h, "hasSourceURL")?) {
-                    (true, _) => "",
+                    (true, _) | (false, true) => "",
                     (false, false) => display,
-                    (false, true) => return None,
                 };
                 (h["frameId"].as_str()?, None, h, display, resource, None)
             }
@@ -189,11 +188,13 @@ impl Cdp {
         }
     }
 
-    fn contrary_source(&self, session: &str, owner: &Owner, frame_url: &str) -> Option<&'static str> {
+    fn contrary_source(&self, session: &str, kind: Kind, owner: &Owner, frame_url: &str) -> Option<&'static str> {
         let resource = &owner.resource_url;
-        if !resource.is_empty() && (url::Url::parse(resource).is_err() || self.guard.url(resource)
-            || self.guard.url(&shield::web_socket_as_http(resource))
-            || self.guard.resource_key(resource).is_some_and(|key| self.resource_marked(session, key)))
+        let sheet = kind == Kind::Sheet;
+        let withheld = |url: &str| if sheet { self.guard.sheet_withheld(url) } else { self.guard.url(url) };
+        if !resource.is_empty() && (url::Url::parse(resource).is_err() || withheld(resource)
+            || withheld(&shield::web_socket_as_http(resource))
+            || !sheet && self.guard.resource_key(resource).is_some_and(|key| self.resource_marked(session, key)))
         {
             return Some("resource");
         }
@@ -203,7 +204,49 @@ impl Cdp {
         let map = owner.map.as_deref().filter(|m| !m.is_empty())?;
         let resolved = url::Url::parse(map)
             .or_else(|_| url::Url::parse(if owner.resource_url.is_empty() { frame_url } else { &owner.resource_url })?.join(map));
-        (!resolved.is_ok_and(|url| !self.resource_protected(session, url.as_str()))).then_some("sourceMap")
+        let shown = |url: &str| if sheet { !withheld(url) && !withheld(&shield::web_socket_as_http(url)) } else { !self.resource_protected(session, url) };
+        (!resolved.is_ok_and(|url| shown(url.as_str()))).then_some("sourceMap")
+    }
+
+    fn sheet_url_marked(&self, session: &str, url: &str) -> bool {
+        self.guard.resource_key(url).is_some_and(|key| self.resource_marked(session, key))
+    }
+
+    fn sheet_redirect_marked(&self, session: &str, receipt: &Value) -> bool {
+        receipt["isInline"] != true && receipt["hasSourceURL"] != true
+            && receipt["sourceURL"].as_str().is_some_and(|url| !url.is_empty() && self.sheet_url_marked(session, url))
+    }
+
+    fn sheet_cut(&self, session: &str, receipt: &Value) -> bool {
+        ["sourceURL", "sourceMapURL"].iter().filter_map(|key| receipt[*key].as_str()).any(|url| shield::sheet_reference(&self.guard, url).0)
+            || self.sheet_redirect_marked(session, receipt)
+    }
+
+    pub(super) fn cut_marked_sheet_header(&self, session: &str, original: &Value, header: &mut Value) {
+        let all = self.sheet_redirect_marked(session, original);
+        let marked = |url: &str| self.sheet_url_marked(session, url);
+        if let Some(map) = header.as_object_mut() { shield::cut_sheet_fields(&self.guard, map, all, &marked); }
+    }
+
+    pub(super) fn redact_sheet_urls(&self, session: &str, params: &Value, result: &mut Value) {
+        let receipt = |id: &str| self.coverage_sources.get(session)
+            .and_then(|sources| sources.ids.get(&(Kind::Sheet, id.into())))
+            .and_then(|record| record.owner.as_ref())
+            .map(|owner| &owner.metadata);
+        let marked = |url: &str| self.sheet_url_marked(session, url);
+        let mut todo = vec![(result, params["styleSheetId"].as_str().map(str::to_owned))];
+        while let Some((node, inherited)) = todo.pop() {
+            match node {
+                Value::Array(items) => todo.extend(items.iter_mut().map(|item| (item, inherited.clone()))),
+                Value::Object(map) => {
+                    let id = map.get("styleSheetId").and_then(Value::as_str).map(str::to_owned).or(inherited);
+                    let all = id.as_deref().and_then(receipt).is_some_and(|r| self.sheet_cut(session, r));
+                    shield::cut_sheet_fields(&self.guard, map, all, &marked);
+                    todo.extend(map.values_mut().map(|item| (item, id.clone())));
+                }
+                _ => {}
+            }
+        }
     }
 
     #[cfg(test)]
@@ -213,7 +256,7 @@ impl Cdp {
     }
 
     fn coverage_provenance(&self, session: &str, kind: Kind, owner: &Owner, frame_url: &str) -> Provenance {
-        if let Some(reason) = self.contrary_source(session, owner, frame_url) {
+        if let Some(reason) = self.contrary_source(session, kind, owner, frame_url) {
             return Provenance::Contrary(reason);
         }
         if let Some(embedder) = owner.embedder.as_deref().filter(|name| kind == Kind::Script && !name.is_empty()) {
@@ -247,24 +290,39 @@ impl Cdp {
             && !matches!(self.coverage_provenance(session, key.0, owner, &frame[1]), Provenance::Contrary(_))
     }
 
-    pub(super) fn coverage_event_placed(
+    pub(super) fn coverage_event_verdict(
         &self,
         session: &str,
         method: &str,
         params: &Value,
         state: &DocumentState,
-    ) -> bool {
-        let Some(key) = source(method, params) else { return false };
-        if !self.coverage_placed(session, &key, state) { return false }
+    ) -> Option<Event> {
+        let key = source(method, params)?;
+        if !self.coverage_placed(session, &key, state) { return None }
         let record = &self.coverage_sources[session].ids[&key];
-        let Some(owner) = record.owner.as_ref() else { return false };
-        if record.owner != self.coverage_owner(key.0, session, params) { return false }
-        let Some(mut facts) = self.coverage_facts(session, state, method, params) else { return false };
+        let owner = record.owner.as_ref()?;
+        if record.owner != self.coverage_owner(key.0, session, params) { return None }
+        let mut facts = self.coverage_facts(session, state, method, params)?;
         self.add_owner(&mut facts, state, &key, owner, Stage::Announcement);
         facts.context = facts.addressed.take();
         #[cfg(test)]
         self.source_facts.borrow_mut().push(json!({"method":method,"page":facts.page,"proof":facts.context}));
-        matches!(self.guard.engine().and_then(|e| e.event(&facts).ok()), Some(Event::Pass))
+        self.guard.engine().and_then(|e| e.event(&facts).ok())
+    }
+
+    pub(super) fn coverage_event_placed(&self, session: &str, method: &str, params: &Value, state: &DocumentState) -> bool {
+        matches!(self.coverage_event_verdict(session, method, params, state), Some(Event::Pass))
+    }
+
+    pub(super) fn coverage_sheet_placed(&self, session: &str, event: &mut Value, state: &DocumentState) -> bool {
+        let original = event["params"]["header"].clone();
+        match self.coverage_event_verdict(session, "CSS.styleSheetAdded", &event["params"], state) {
+            Some(Event::Pass) => {}
+            Some(Event::Rewrite { params }) => event["params"] = params,
+            _ => return false,
+        }
+        self.cut_marked_sheet_header(session, &original, &mut event["params"]["header"]);
+        true
     }
 
     pub(super) fn coverage_published(&mut self, session: &str, method: &str, params: &Value) {

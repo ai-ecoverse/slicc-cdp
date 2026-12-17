@@ -2877,7 +2877,13 @@ impl Cdp {
         };
         let target = session_id.and_then(|session| self.session_target(session));
         self.scrub_failed_load_carriers(&mut result, target.as_deref());
+        let sheet_text = (method == "CSS.getStyleSheetText").then(|| result["text"].as_str().map(str::to_owned)).flatten();
         shield::redact_strings(&self.guard, &mut result);
+        if let Some(text) = sheet_text { result["text"] = json!(shield::redact_css(&self.guard, &text)); }
+        if method.starts_with("CSS.") {
+            if method != "CSS.getStyleSheetText" { shield::redact_css_strings(&self.guard, &mut result); }
+            self.redact_sheet_urls(session_id.unwrap_or(""), params, &mut result);
+        }
         if let Some((flags, origins)) = history_flags {
             Self::clear_protected_history_non_urls(&mut result, &flags);
             for (entry, origin) in result["entries"].as_array_mut().ok_or_else(|| self.unverified())?.iter_mut().zip(origins) {
