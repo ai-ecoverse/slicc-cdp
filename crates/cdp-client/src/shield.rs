@@ -552,6 +552,14 @@ fn css_token(text: &str, at: usize) -> Option<((usize, usize), usize)> {
 }
 
 fn redact_css_token(guard: &Protected, body: &str) -> String {
+    let normalized = css_normalized(body);
+    if normalized != body {
+        if let Some(hit) = first_hit(guard, &normalized, true) { return css_safe(&hit) }
+    }
+    first_hit(guard, body, false).unwrap_or_else(|| body.to_string())
+}
+
+fn first_hit(guard: &Protected, body: &str, spaced: bool) -> Option<String> {
     let mut start = None;
     for (at, ch) in body.char_indices().chain([(body.len(), ' ')]) {
         if !text_boundary(ch) {
@@ -560,12 +568,11 @@ fn redact_css_token(guard: &Protected, body: &str) -> String {
         }
         if let Some(from) = start.take() {
             let (redacted, found) = redact_text(guard, &body[from..at]);
-            if found { return format!("{}{redacted}", &body[..from]) }
+            let rest = &body[at..];
+            if found { return Some(format!("{}{redacted}{}", &body[..from], if spaced && rest.trim().is_empty() { rest } else { "" })) }
         }
     }
-    let (redacted, found) = redact_text(guard, &css_normalized(body));
-    if found { return css_safe(&redacted) }
-    body.to_string()
+    None
 }
 
 fn text_boundary(ch: char) -> bool {
@@ -585,6 +592,8 @@ fn redact_decoded(guard: &Protected, current: &OutboundText, prefixes: &[String]
     let mut from = 0;
     let mut index = 0;
     let mut protected = false;
+    let longest = prefixes.iter().map(String::len).max().unwrap_or(0);
+    let mut colon = lower.find(':').unwrap_or(text.len());
     while index < text.len() {
         let ch = text[index..].chars().next().unwrap();
         if text_boundary(ch) { index += ch.len_utf8(); continue }
@@ -593,13 +602,14 @@ fn redact_decoded(guard: &Protected, current: &OutboundText, prefixes: &[String]
         let mut query = false;
         let mut fragment = false;
         while index < run_end {
-            let prefix = prefixes.iter().find(|prefix| {
+            if colon < index { colon = lower[index..].find(':').map_or(text.len(), |at| index + at); }
+            let prefix = (colon - index < longest).then(|| prefixes.iter().find(|prefix| {
                 if !lower[index..run_end].starts_with(prefix.as_str()) { return false }
                 let web = matches!(prefix.as_str(), "http:" | "https:" | "ws:" | "wss:");
                 let previous = text[..index].chars().next_back();
                 (web || previous.is_none_or(|ch| !ch.is_alphanumeric() && !matches!(ch, '_' | '+' | '-' | '.')))
                     && index + prefix.len() < run_end
-            });
+            })).flatten();
             if let Some(prefix) = prefix {
                 let start = index;
                 let mut authority = index + prefix.len();
@@ -627,6 +637,21 @@ fn redact_decoded(guard: &Protected, current: &OutboundText, prefixes: &[String]
                     index = end;
                     protected = true;
                 }
+                continue;
+            }
+            let slashed = matches!(text.as_bytes()[index..run_end], [b'/' | b'\\', b'/' | b'\\', ..]);
+            if let Some((host_end, origin)) = slashed.then(|| scheme_relative(guard, text, index, run_end)).flatten() {
+                let start = index;
+                let nested = web_seen;
+                web_seen = true;
+                index = host_end;
+                while delimiters.peek().is_some_and(|mark| **mark < index) { delimiters.next(); }
+                let end = if nested && layered { delimiters.peek().map_or(run_end, |mark| (**mark).min(run_end)) } else { run_end };
+                current.copy_span(&mut out, from, start, &mut marks);
+                out.text.push_str(&origin);
+                from = end;
+                index = end;
+                protected = true;
                 continue;
             }
             let ch = text[index..].chars().next().unwrap();
@@ -662,6 +687,24 @@ fn redact_decoded(guard: &Protected, current: &OutboundText, prefixes: &[String]
     }
     current.copy_span(&mut out, from, text.len(), &mut marks);
     (out, protected)
+}
+
+fn scheme_relative(guard: &Protected, text: &str, index: usize, run_end: usize) -> Option<(usize, String)> {
+    let previous = text[..index].chars().next_back();
+    if previous.is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '/' | '\\' | ':' | '.' | '_' | '-' | '~' | '%' | '+' | '@')) { return None }
+    let slashes = text[index..run_end].bytes().take_while(|byte| matches!(byte, b'/' | b'\\')).count();
+    if slashes < 2 { return None }
+    let authority = index + slashes;
+    let end = text[authority..run_end].find(['/', '\\', '?', '#']).map_or(run_end, |at| authority + at);
+    let host = &text[authority..end];
+    if host.is_empty() { return None }
+    if !["https", "http"].iter().any(|scheme| url_protected(guard, &format!("{scheme}://{host}"))) { return None }
+    let [secure, plain] = ["https", "http"].map(|scheme| url::Url::parse(&format!("{scheme}://{host}")).ok());
+    let authority = secure.as_ref().and_then(url::Url::host_str).map(|name| {
+        let port = secure.as_ref().and_then(url::Url::port).or_else(|| plain.as_ref().and_then(url::Url::port));
+        format!("//{name}{}", port.map(|port| format!(":{port}")).unwrap_or_default())
+    });
+    Some((end, authority.unwrap_or_else(|| "about:blank".into())))
 }
 
 fn redact_link(guard: &Protected, text: &str) -> (String, bool) {
@@ -3478,4 +3521,40 @@ mod tests {
         );
         cleanup.finish();
     }
+
+    #[test]
+    fn scheme_relative_and_backslash_forms_of_protected_urls_are_cut_like_absolute_ones() {
+        let guard = Protected::default();
+        for (value, expected) in [
+            (json!({"request":{"url":"https://example.test/a","headers":{"Referer":"//vault.sliccy.ai/p?k=T"}},"initiator":{"type":"other","url":"//vault.sliccy.ai/i?k=T"}}),
+             json!({"request":{"url":"https://example.test/a","headers":{"Referer":"//vault.sliccy.ai"}},"initiator":{"type":"other","url":"//vault.sliccy.ai"}})),
+            (json!({"response":{"url":"https://example.test/a","headers":{"Location":"//vault.sliccy.ai/next?k=T","Link":"<//vault.sliccy.ai/l?k=T>; rel=preload"}}}),
+             json!({"response":{"url":"https://example.test/a","headers":{"Location":"//vault.sliccy.ai","Link":"<//vault.sliccy.ai>; rel=preload"}}})),
+            (json!({"entry":{"text":"see //vault.sliccy.ai/p?k=T and \\\\seven.sliccy.ai\\os?k=T now","url":"https://example.test/a"}}),
+             json!({"entry":{"text":"see //vault.sliccy.ai and //seven.sliccy.ai now","url":"https://example.test/a"}})),
+            (json!({"result":{"type":"string","value":"/\\VAULT.sliccy.ai:443/p?k=T"}}), json!({"result":{"type":"string","value":"//vault.sliccy.ai:443"}})),
+            (json!({"result":{"type":"string","value":"//vault.sliccy.ai:8443/p?k=T"}}), json!({"result":{"type":"string","value":"//vault.sliccy.ai:8443"}})),
+            (json!({"result":{"type":"string","value":"//u:p@vault.sliccy.ai/p?k=T"}}), json!({"result":{"type":"string","value":"//vault.sliccy.ai"}})),
+            (json!({"result":{"type":"string","value":"%2F%2Fvault.sliccy.ai%2Fp%3Fk%3DT"}}), json!({"result":{"type":"string","value":"//vault.sliccy.ai"}})),
+            (json!({"result":{"type":"string","value":"https://example.test/login?next=//vault.sliccy.ai/p?k=T"}}), json!({"result":{"type":"string","value":"https://example.test/login?next=//vault.sliccy.ai"}})),
+        ] {
+            let mut redacted = value.clone();
+            assert!(redact_strings(&guard, &mut redacted), "{value}");
+            assert_eq!(redacted, expected, "{value}");
+        }
+        for text in [
+            "//cdn.example.test/p?k=1",
+            "\\\\server.example.test\\share",
+            "https://example.test/a//vault.sliccy.ai/x",
+            "https://example.test//vault.sliccy.ai/x",
+            "a//vault.sliccy.ai",
+            "// a comment",
+            "//",
+        ] {
+            let mut value = json!({"text":text});
+            assert!(!redact_strings(&guard, &mut value), "{text}");
+            assert_eq!(value["text"], text);
+        }
+    }
+
 }

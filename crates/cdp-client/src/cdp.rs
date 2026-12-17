@@ -416,6 +416,7 @@ pub struct Cdp {
     eval_early: eval_early::Early,
     subscriptions: BTreeMap<String, subscriptions::Subscriptions>,
     coverage_sources: BTreeMap<String, coverage::Sources>,
+    sheet_requests: coverage::SheetRequests,
     coverage_responses: BTreeMap<String, coverage_responses::Responses>,
     har: har_guard::Har,
     receive_budget: Option<crate::net::ReceiveBudget>,
@@ -686,6 +687,7 @@ impl Cdp {
             eval_early: eval_early::Early::default(),
             subscriptions: BTreeMap::new(),
             coverage_sources: BTreeMap::new(),
+            sheet_requests: coverage::SheetRequests::default(),
             coverage_responses: BTreeMap::new(),
             har: har_guard::Har::default(),
             receive_budget: None,
@@ -2878,12 +2880,10 @@ impl Cdp {
         let target = session_id.and_then(|session| self.session_target(session));
         self.scrub_failed_load_carriers(&mut result, target.as_deref());
         let sheet_text = (method == "CSS.getStyleSheetText").then(|| result["text"].as_str().map(str::to_owned)).flatten();
+        if method.starts_with("CSS.") && sheet_text.is_none() { shield::redact_css_strings(&self.guard, &mut result); }
         shield::redact_strings(&self.guard, &mut result);
         if let Some(text) = sheet_text { result["text"] = json!(shield::redact_css(&self.guard, &text)); }
-        if method.starts_with("CSS.") {
-            if method != "CSS.getStyleSheetText" { shield::redact_css_strings(&self.guard, &mut result); }
-            self.redact_sheet_urls(session_id.unwrap_or(""), params, &mut result);
-        }
+        if method.starts_with("CSS.") { self.redact_sheet_urls(session_id.unwrap_or(""), params, &mut result); }
         if let Some((flags, origins)) = history_flags {
             Self::clear_protected_history_non_urls(&mut result, &flags);
             for (entry, origin) in result["entries"].as_array_mut().ok_or_else(|| self.unverified())?.iter_mut().zip(origins) {
@@ -5483,6 +5483,7 @@ impl Cdp {
                 self.protected_request_pages.insert((session.clone().unwrap_or_default(), id.to_string()));
             }
         }
+        if method.starts_with("Network.") { self.observe_sheet_request(session.as_deref(), &method, &params); }
         if let Some(id) = params.get("requestId").and_then(|v| v.as_str()) {
             if let Some(url) = shield::request_url(&params) {
                 let resource = (session.clone().unwrap_or_default(), url.clone());
@@ -5781,6 +5782,7 @@ impl Cdp {
                         }
                     }
                     self.targets.remove(target);
+                    self.sheet_requests.forget_target(target);
                     self.seal_epochs.remove(target);
                     self.probe_revisions.remove(target);
                     self.failed_origin_reads.remove(target);
