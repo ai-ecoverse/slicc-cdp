@@ -19,6 +19,8 @@ mod page_scope;
 #[path = "batch_proof.rs"]
 mod batch_proof;
 use batch_proof::BatchProof;
+#[path = "snapshot_navigation.rs"]
+mod snapshot_navigation;
 #[path = "coverage.rs"]
 mod coverage;
 #[path = "coverage_responses.rs"]
@@ -394,6 +396,7 @@ pub struct Cdp {
     created_contexts: BTreeSet<(String, i64)>,
     context_generation: u64,
     cached_documents: BTreeMap<String, DocumentState>,
+    snapshot_navigation: Option<snapshot_navigation::SnapshotNavigation>,
     paused_documents: BTreeSet<(String, String)>,
     executing_sessions: BTreeSet<String>,
     contexts: BTreeSet<String>,
@@ -665,6 +668,7 @@ impl Cdp {
             created_contexts: BTreeSet::new(),
             context_generation: 0,
             cached_documents: BTreeMap::new(),
+            snapshot_navigation: None,
             paused_documents: BTreeSet::new(),
             executing_sessions: BTreeSet::new(),
             contexts: BTreeSet::new(),
@@ -5607,6 +5611,7 @@ impl Cdp {
                 if let Some(session) = session.as_deref() { self.confirm_navigation_abort(session, &method, &params); }
             }
             "Page.frameStartedNavigating" => {
+                self.snapshot_navigation_started(session.as_deref(), &params);
                 if matches!(params.get("navigationType").and_then(Value::as_str), Some("sameDocument" | "historySameDocument")) {
                     return;
                 }

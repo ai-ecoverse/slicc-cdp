@@ -269,6 +269,7 @@ impl Cdp {
                 self.note_parent(id, &evidence[4]);
             }
         }
+        if let Some(watch) = &mut self.snapshot_navigation { watch.observe(&page, root, &frames); }
         let proof = (page.clone(), epoch, unknown);
         let state = DocumentState { frames, worker:None, scope:None, epoch:self.document_epochs.get(&page).copied().unwrap_or(0), page_scope:Some(proof.clone()), runtime_scope_epoch:None };
         if selected_only && state.frames.values().any(|frame| self.unproven_child(frame)) {

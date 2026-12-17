@@ -87,7 +87,7 @@ test('Chrome: snapshot describes its elements in one checked, pipelined batch', 
   );
 });
 
-test('Chrome: a navigation while the batch is described refuses the whole snapshot', {
+test('Chrome: a navigation while the batch is described returns the new page', {
   timeout: 180000,
 }, async (t) => {
   const pages = await site();
@@ -130,7 +130,8 @@ test('Chrome: a navigation while the batch is described refuses the whole snapsh
   });
   await state.navigated;
   assert.ok(state.replies >= 10, `the batch got ${state.replies} replies`);
-  assert.notEqual(snapshot.code, 0, snapshot.stdout);
-  assert.match(snapshot.stderr, /^slicc: refused: /);
+  assert.equal(snapshot.code, 0, snapshot.stderr);
+  assert.match(snapshot.stdout, /- Page Title: Other\n/);
+  assert.match(snapshot.stdout, /other document/);
   assert.doesNotMatch(snapshot.stdout, /button "b\d+"/);
 });
