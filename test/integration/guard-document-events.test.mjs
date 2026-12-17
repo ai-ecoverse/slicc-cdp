@@ -127,18 +127,18 @@ async function verdicts(run) {
   return out;
 }
 
-test('the stricter selection binds only to the published slicc-browsers 1.81.0 error-page and selection bytes', () => {
+test('the stricter selection binds only to the published slicc-browsers 1.83.1 error-page and selection bytes', () => {
   const source = readFileSync(new URL(documentProbe), 'utf8');
   assert.deepEqual(loadedBefore, []);
   assert.deepEqual([...attributedModules], [documentProbe]);
   requireAttribution();
-  assert.equal(published.version, '1.81.0');
+  assert.equal(published.version, '1.83.1');
   assert.equal(digest(source), published.protectedErrorPage);
   assert.equal(attributed(source), source);
   assert.equal(digest(readFileSync(new URL(verbatimURL))), published.documentEvents);
   for (const changed of [`${source}\n`, source.replace('const events', 'let events')]) {
     assert.notEqual(changed, source);
-    assert.throws(() => attributed(changed), /not the published slicc-browsers 1\.81\.0 file/);
+    assert.throws(() => attributed(changed), /not the published slicc-browsers 1\.83\.1 file/);
   }
 });
 
@@ -746,7 +746,7 @@ test('upstream: explicit sealed evidence and unresolved content cannot be cleare
   });
 });
 
-test('the sealed-attach and failed-read probes bind only to the published 1.81.0 bytes and the stricter selection', () => {
+test('the sealed-attach and failed-read probes bind only to the published 1.83.1 bytes and the stricter selection', () => {
   const attribution = new URL('./document-attribution.mjs', import.meta.url).href;
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
@@ -771,7 +771,7 @@ test('the sealed-attach and failed-read probes bind only to the published 1.81.0
     assert.equal(attributed(source, probe), source);
     assert.throws(
       () => attributed(`${source}\n`, probe),
-      /not the published slicc-browsers 1\.81\.0 file/
+      /not the published slicc-browsers 1\.83\.1 file/
     );
   }
   assert.throws(
