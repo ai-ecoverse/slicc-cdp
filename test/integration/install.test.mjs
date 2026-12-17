@@ -99,6 +99,7 @@ test('install.sh installs the release binaries it verified, and refuses a tamper
   });
 
   await t.test('--only installs one binary', async () => {
+    release(assets);
     const dir = path.join(scratch, 'only');
     const result = await install(base, ['--dir', dir, '--only', 'curlwright']);
     assert.equal(result.code, 0, result.stderr);
