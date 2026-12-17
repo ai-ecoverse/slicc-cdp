@@ -147,6 +147,13 @@ rows.push({
   expected: repeated + 'vault.sliccy.ai' + normalizedControl,
   bounded: true,
 });
+const slashRun = ordinary + '?a=' + '/'.repeat(100000) + 'cdn.example.test/x&next=';
+rows.push({
+  name: 'long slash run crafted title',
+  title: slashRun + '//vault.sliccy.ai/doc/path-secret-fixture',
+  expected: slashRun + '//vault.sliccy.ai',
+  bounded: true,
+});
 for (const prefix of [
   'https://ordinary.example/?u=',
   'ordinary.example/?u=',

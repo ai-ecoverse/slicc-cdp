@@ -743,7 +743,7 @@ fn stylesheets_on_protected_sites_are_read_while_other_schemes_protected_frames_
         let usage = cdp.call("CSS.stopRuleUsageTracking", json!({}), Some(&s)).unwrap();
         assert_eq!(usage["ruleUsage"].as_array().unwrap().iter().any(|r| r["styleSheetId"] == "current"), public, "{fields}");
     }
-    for (redirect, public) in [(POPUP_SEVEN, true), ("https://vault.sliccy.ai/next.css", true), ("chrome-extension://abcdefghijklmnopabcdefghijklmnop/theme.css", true)] {
+    for (redirect, public) in [(POPUP_SEVEN, true), ("https://vault.sliccy.ai/next.css", true), ("chrome-extension://abcdefghijklmnopabcdefghijklmnop/theme.css", false), ("file:///etc/theme.css", false)] {
         let (mut cdp, _, s) = coverage_seed();
         coverage_setup(&mut cdp, &s);
         let observer = cdp.guards["T"].clone();
@@ -842,3 +842,102 @@ fn stylesheet_urls_in_headers_and_css_replies_show_only_origins_once_a_sheet_tou
     let other = cdp.after("CSS.setStyleSheetText", &json!({"styleSheetId":"unknown","text":"a{}"}), Some(&s), json!({"sourceMapURL":"a.css.map?v=1"})).unwrap();
     assert_eq!(other["sourceMapURL"], "a.css.map?v=1");
 }
+
+#[test]
+fn a_stylesheet_redirected_from_a_protected_site_shows_its_origins_and_one_reaching_an_extension_stays_withheld() {
+    let shown = |chain: &[&str], kind: &str, fields: Value| {
+        let (mut cdp, _, s) = coverage_seed();
+        coverage_setup(&mut cdp, &s);
+        let observer = cdp.guards["T"].clone();
+        cdp.absorb(json!({"method":"Network.requestWillBeSent","sessionId":observer,"params":{"requestId":"R","loaderId":"L0","type":kind,"frameId":"T","request":{"url":chain[0],"method":"GET","headers":{}}}}));
+        for pair in chain.windows(2) {
+            cdp.absorb(json!({"method":"Network.requestWillBeSent","sessionId":observer,"params":{"requestId":"R","loaderId":"L0","type":kind,"frameId":"T",
+                "redirectResponse":{"url":pair[0],"status":302,"headers":{"Location":pair[1]}},"request":{"url":pair[1],"method":"GET","headers":{}}}}));
+        }
+        let mut sheet = coverage_sheet(&s, "current", "T");
+        sheet["params"]["header"].as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        let mark = cdp.events.len();
+        cdp.absorb(sheet);
+        let header = cdp.events[mark..].iter().find(|e| e["method"] == "CSS.styleSheetAdded").map(|e| e["params"]["header"].clone());
+        let read = cdp.call("CSS.getStyleSheetText", json!({"styleSheetId":"current"}), Some(&s)).is_ok();
+        let usage = cdp.call("CSS.stopRuleUsageTracking", json!({}), Some(&s)).unwrap();
+        let sampled = usage["ruleUsage"].as_array().unwrap().iter().any(|r| r["styleSheetId"] == "current");
+        let media = cdp.after("CSS.getMediaQueries", &json!({}), Some(&s), json!({"medias":[{"text":"all","source":"linkedSheet","sourceURL":fields["sourceURL"],"styleSheetId":"current"}]}))
+            .map(|v| v["medias"][0]["sourceURL"].clone()).unwrap_or(Value::Null);
+        (header.map(|h| json!([h["sourceURL"], h["sourceMapURL"]])), read, sampled, media)
+    };
+    let off: &[&str] = &["https://vault.sliccy.ai/start", "https://idp.example.test/cb?code=T"];
+    let fields = json!({"sourceURL":"https://idp.example.test/cb?code=T","sourceMapURL":"cb.css.map?v=1"});
+    assert_eq!(shown(off, "Stylesheet", fields.clone()), (Some(json!(["https://idp.example.test", ""])), true, true, json!("https://idp.example.test")));
+    let fragment = json!({"sourceURL":"https://idp.example.test/cb?code=T#T"});
+    assert_eq!(shown(off, "Stylesheet", fragment).0, Some(json!(["https://idp.example.test", null])));
+    let ordinary: &[&str] = &["https://example.test/a.css", "https://cdn.example.test/a.css?v=1"];
+    let kept = json!({"sourceURL":"https://cdn.example.test/a.css?v=1","sourceMapURL":"a.css.map?v=1"});
+    assert_eq!(shown(ordinary, "Stylesheet", kept.clone()), (Some(json!(["https://cdn.example.test/a.css?v=1", "a.css.map?v=1"])), true, true, json!("https://cdn.example.test/a.css?v=1")));
+    assert_eq!(shown(off, "Script", fields.clone()), (Some(json!(["https://idp.example.test/cb?code=T", "cb.css.map?v=1"])), true, true, json!("https://idp.example.test/cb?code=T")));
+    let named = json!({"hasSourceURL":true,"sourceURL":"https://idp.example.test/cb?code=T"});
+    assert_eq!(shown(off, "Stylesheet", named).0, Some(json!(["https://idp.example.test/cb?code=T", null])));
+    for (target, public) in [
+        ("chrome-extension://abcdefghijklmnopabcdefghijklmnop/theme.css", false),
+        ("chrome://settings/theme.css", false),
+        ("file:///etc/theme.css", false),
+        ("https://seven.sliccy.ai/os/theme.css", true),
+    ] {
+        let (header, read, sampled, _) = shown(&["https://example.test/hop.css", target], "Stylesheet", json!({"sourceURL":"https://example.test/hop.css"}));
+        assert_eq!((header.is_some(), read, sampled), (public, public, public), "{target}");
+    }
+}
+
+#[test]
+fn stylesheet_redirect_tracking_ignores_other_requests_follows_untyped_first_hops_and_cuts_when_it_has_forgotten() {
+    let request = |id: &str, kind: Option<&str>, url: &str, from: Option<&str>| {
+        let mut params = json!({"requestId":id,"loaderId":"L0","frameId":"T","request":{"url":url,"method":"GET","headers":{}}});
+        if let Some(kind) = kind { params["type"] = json!(kind); }
+        if let Some(from) = from { params["redirectResponse"] = json!({"url":from,"status":302,"headers":{"Location":url}}); }
+        params
+    };
+    let published = |cdp: &mut Cdp, s: &str, id: &str, url: &str| {
+        let mut sheet = coverage_sheet(s, id, "T");
+        sheet["params"]["header"]["sourceURL"] = json!(url);
+        let mark = cdp.events.len();
+        cdp.absorb(sheet);
+        let header = cdp.events[mark..].iter().find(|e| e["method"] == "CSS.styleSheetAdded").map(|e| e["params"]["header"]["sourceURL"].clone());
+        (header, cdp.call("CSS.getStyleSheetText", json!({"styleSheetId":id}), Some(s)).is_ok())
+    };
+    let (mut cdp, _, s) = coverage_seed();
+    coverage_setup(&mut cdp, &s);
+    let observer = cdp.guards["T"].clone();
+    for at in 0..SHEET_FLOOD {
+        let id = format!("XHR{at}");
+        cdp.observe_sheet_request(Some(&observer), "Network.requestWillBeSent", &request(&id, Some("XHR"), "https://example.test/api", None));
+        cdp.observe_sheet_request(Some(&observer), "Network.requestWillBeSent", &request(&id, Some("XHR"), "https://example.test/next", Some("https://vault.sliccy.ai/start")));
+    }
+    assert_eq!(cdp.tracked_sheet_requests(), 0);
+    for (id, first, hop, chain, expected) in [
+        ("other", Some("Other"), Some("Stylesheet"), ["https://vault.sliccy.ai/a", "https://idp.example.test/a?code=T"], (Some(json!("https://idp.example.test")), true)),
+        ("untyped", None, Some("Stylesheet"), ["https://vault.sliccy.ai/b", "https://idp.example.test/b?code=T"], (Some(json!("https://idp.example.test")), true)),
+        ("hop-untyped", Some("Stylesheet"), None, ["https://vault.sliccy.ai/c", "https://idp.example.test/c?code=T"], (Some(json!("https://idp.example.test")), true)),
+        ("extension", Some("Other"), Some("Stylesheet"), ["https://example.test/hop.css", "chrome-extension://abcdefghijklmnopabcdefghijklmnop/theme.css"], (None, false)),
+        ("xhr", Some("XHR"), Some("XHR"), ["https://vault.sliccy.ai/d", "https://idp.example.test/d?code=T"], (Some(json!("https://idp.example.test/d?code=T")), true)),
+    ] {
+        let r = format!("R-{id}");
+        cdp.absorb(json!({"method":"Network.requestWillBeSent","sessionId":observer,"params":request(&r, first, chain[0], None)}));
+        cdp.absorb(json!({"method":"Network.requestWillBeSent","sessionId":observer,"params":request(&r, hop, chain[1], Some(chain[0]))}));
+        let url = if id == "extension" { chain[0] } else { chain[1] };
+        assert_eq!(published(&mut cdp, &s, id, url), expected, "{id}");
+    }
+    let (mut cdp, _, s) = coverage_seed();
+    coverage_setup(&mut cdp, &s);
+    let observer = cdp.guards["T"].clone();
+    cdp.absorb(json!({"method":"Network.requestWillBeSent","sessionId":observer,"params":request("FIRST", Some("Stylesheet"), "https://example.test/first.css?v=1", None)}));
+    for at in 0..SHEET_FLOOD {
+        cdp.observe_sheet_request(Some(&observer), "Network.requestWillBeSent", &request(&format!("CSS{at}"), Some("Stylesheet"), &format!("https://example.test/s{at}.css"), None));
+    }
+    assert_eq!(cdp.tracked_sheet_requests(), SHEET_FLOOD);
+    assert_eq!(published(&mut cdp, &s, "late", "https://example.test/late.css?v=1"), (Some(json!("https://example.test")), true));
+    assert_eq!(published(&mut cdp, &s, "recent", &format!("https://example.test/s{}.css", SHEET_FLOOD - 1)), (Some(json!(format!("https://example.test/s{}.css", SHEET_FLOOD - 1))), true));
+    cdp.absorb(json!({"method":"Target.targetDestroyed","params":{"targetId":"T"}}));
+    assert_eq!(cdp.tracked_sheet_requests(), 0);
+}
+
+const SHEET_FLOOD: usize = 65536;

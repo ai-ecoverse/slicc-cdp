@@ -41,6 +41,71 @@ struct Record {
     published: Option<u64>,
 }
 
+const SHEET_REQUESTS: usize = 65536;
+
+#[derive(Clone, Copy, Default)]
+struct Hops {
+    redirected: bool,
+    protected: bool,
+    withheld: bool,
+}
+
+#[derive(Default)]
+struct SheetRequest {
+    hops: Hops,
+    chain: BTreeSet<String>,
+    last: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct SheetRequests {
+    requests: BTreeMap<(String, String), SheetRequest>,
+    order: VecDeque<(String, String)>,
+    urls: BTreeMap<(String, String), BTreeSet<String>>,
+    evicted: BTreeSet<String>,
+}
+
+impl SheetRequests {
+    fn unindex(&mut self, key: &(String, String), request: &SheetRequest) {
+        for url in &request.chain {
+            let index = (key.0.clone(), url.clone());
+            if let Some(ids) = self.urls.get_mut(&index) {
+                ids.remove(&key.1);
+                if ids.is_empty() { self.urls.remove(&index); }
+            }
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        while let Some(key) = self.order.pop_front() {
+            if let Some(request) = self.requests.remove(&key) {
+                self.unindex(&key, &request);
+                self.evicted.insert(key.0);
+                return;
+            }
+        }
+    }
+
+    pub(super) fn forget_target(&mut self, target: &str) {
+        let keys: Vec<_> = self.requests.keys().filter(|key| key.0 == target).cloned().collect();
+        for key in keys {
+            if let Some(request) = self.requests.remove(&key) { self.unindex(&key, &request); }
+        }
+        self.order.retain(|key| key.0 != target);
+        self.evicted.remove(target);
+    }
+}
+
+fn hop_url(url: &str) -> Option<String> {
+    let mut url = url::Url::parse(url).ok()?;
+    url.set_fragment(None);
+    Some(url.into())
+}
+
+fn location(headers: &Value) -> Option<&str> {
+    headers.as_object()?.iter().find(|(name, _)| name.eq_ignore_ascii_case("location")).and_then(|(_, value)| value.as_str())
+}
+
 pub(super) struct Captured {
     subject: Value,
     watch: Option<Value>,
@@ -198,6 +263,9 @@ impl Cdp {
         {
             return Some("resource");
         }
+        if sheet && !resource.is_empty() && self.sheet_hops(session, resource).is_some_and(|hops| hops.withheld) {
+            return Some("resource");
+        }
         if owner.symbol_urls.iter().any(|url| !url.is_empty() && self.resource_protected(session, url)) {
             return Some("debugSymbols");
         }
@@ -212,6 +280,70 @@ impl Cdp {
         self.guard.resource_key(url).is_some_and(|key| self.resource_marked(session, key))
     }
 
+    pub(super) fn observe_sheet_request(&mut self, session: Option<&str>, method: &str, params: &Value) {
+        let Some(id) = params["requestId"].as_str().filter(|id| !id.is_empty()) else { return };
+        let redirect_status = |status: &Value| status.as_u64().is_some_and(|status| matches!(status, 301 | 302 | 303 | 307 | 308));
+        let (requested, from, headers) = match method {
+            "Network.requestWillBeSent" => (
+                params.pointer("/request/url").and_then(Value::as_str),
+                params.pointer("/redirectResponse/url").and_then(Value::as_str),
+                params.pointer("/redirectResponse/headers").filter(|_| params.get("redirectResponse").is_some()),
+            ),
+            "Network.responseReceived" if redirect_status(&params["response"]["status"]) => (None, None, params.pointer("/response/headers")),
+            "Network.responseReceivedExtraInfo" if redirect_status(&params["statusCode"]) => (None, None, params.get("headers")),
+            _ => return,
+        };
+        let Some(owner) = session.and_then(|session| self.session_target(session)) else { return };
+        let key = (owner, id.to_owned());
+        let known = self.sheet_requests.requests.contains_key(&key);
+        if !known && !(method == "Network.requestWillBeSent" && params["type"] == "Stylesheet") { return }
+        if !known {
+            if self.sheet_requests.requests.len() >= SHEET_REQUESTS { self.sheet_requests.evict_oldest(); }
+            self.sheet_requests.order.push_back(key.clone());
+        }
+        let mut request = self.sheet_requests.requests.remove(&key).unwrap_or_default();
+        let base = from.map(str::to_owned).or_else(|| request.last.clone());
+        let target = headers.and_then(location).zip(base.as_deref())
+            .and_then(|(next, base)| url::Url::parse(base).ok()?.join(next).ok()).map(String::from);
+        let urls: Vec<String> = [requested.map(str::to_owned), from.map(str::to_owned), target].into_iter().flatten().collect();
+        request.hops.redirected |= from.is_some() || headers.is_some();
+        for url in &urls {
+            request.hops.protected |= self.guard.url(url);
+            request.hops.withheld |= self.guard.sheet_withheld(url);
+        }
+        if let Some(url) = requested { request.last = Some(url.to_owned()); }
+        for url in urls.iter().filter_map(|url| hop_url(url)) {
+            if request.chain.len() < 64 && request.chain.insert(url.clone()) {
+                self.sheet_requests.urls.entry((key.0.clone(), url)).or_default().insert(key.1.clone());
+            }
+        }
+        self.sheet_requests.requests.insert(key, request);
+    }
+
+    #[cfg(test)]
+    pub(super) fn tracked_sheet_requests(&self) -> usize {
+        self.sheet_requests.requests.len()
+    }
+
+    fn sheet_hops(&self, session: &str, url: &str) -> Option<Hops> {
+        let (Some(target), Some(url)) = (self.session_target(session), hop_url(url)) else { return None };
+        let ids = self.sheet_requests.urls.get(&(target.clone(), url))?;
+        Some(ids.iter()
+            .filter_map(|id| self.sheet_requests.requests.get(&(target.clone(), id.clone())))
+            .fold(Hops::default(), |all, request| Hops {
+                redirected: all.redirected || request.hops.redirected,
+                protected: all.protected || request.hops.protected,
+                withheld: all.withheld || request.hops.withheld,
+            }))
+    }
+
+    fn sheet_redirect_measured(&self, session: &str, receipt: &Value) -> bool {
+        let evicted = self.session_target(session).is_some_and(|target| self.sheet_requests.evicted.contains(&target));
+        receipt["isInline"] != true && receipt["hasSourceURL"] != true
+            && receipt["sourceURL"].as_str().filter(|url| !url.is_empty())
+                .is_some_and(|url| self.sheet_hops(session, url).map_or(evicted, |hops| hops.redirected && hops.protected))
+    }
+
     fn sheet_redirect_marked(&self, session: &str, receipt: &Value) -> bool {
         receipt["isInline"] != true && receipt["hasSourceURL"] != true
             && receipt["sourceURL"].as_str().is_some_and(|url| !url.is_empty() && self.sheet_url_marked(session, url))
@@ -220,6 +352,7 @@ impl Cdp {
     fn sheet_cut(&self, session: &str, receipt: &Value) -> bool {
         ["sourceURL", "sourceMapURL"].iter().filter_map(|key| receipt[*key].as_str()).any(|url| shield::sheet_reference(&self.guard, url).0)
             || self.sheet_redirect_marked(session, receipt)
+            || self.sheet_redirect_measured(session, receipt)
     }
 
     pub(super) fn cut_marked_sheet_header(&self, session: &str, original: &Value, header: &mut Value) {
@@ -500,6 +633,10 @@ impl Cdp {
                 "documentURL":owner.resource_url,"networkFromBeforeCommit":true,"scriptRequestObserved":false});
         }
         let group = match key.0 { Kind::Script => "scripts", Kind::Sheet => "styleSheets" };
+        let ambiguous = self.coverage_sources.get(&session).and_then(|sources| sources.ids.get(key)).is_none_or(|record| record.ambiguous);
+        if key.0 == Kind::Sheet && !ambiguous && self.sheet_redirect_measured(&session, &owner.metadata) {
+            r["redirected"] = json!(true);
+        }
         let fresh = facts.addressed[group].get(&key.1).is_none();
         let revision = r["revision"].clone();
         facts.addressed[group][&key.1] = r;
