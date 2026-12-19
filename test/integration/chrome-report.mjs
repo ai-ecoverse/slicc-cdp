@@ -36,6 +36,8 @@ export const CHROME_FILES = new Set(
     'eval-attach-chrome',
     'eval-frames-chrome',
     'fetch',
+    'front-signal-probe-159-chrome',
+    'front-signal-probe-160-chrome',
     'guard-a',
     'guard-attach-race',
     'guard-b',
