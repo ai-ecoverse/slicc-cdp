@@ -8601,10 +8601,9 @@ mod tests {
         let mut urls = [
             "http://exa%20mple.sliccy.ai/",
             "http://exa mple.sliccy.ai/",
-            "http://\u{200d}.sliccy.ai/",
+            "http://\u{200d}.b.sliccy.ai/",
             "https://exa%20mple.example/",
-            "http://xn--1ug.sliccy.ai/",
-            "http://xn--a.sliccy.ai/",
+            "https://xn--4db870i.b.sliccy.ai/",
             "view-source:http://exa%20mple.sliccy.ai/",
             "blob:http://exa%20mple.sliccy.ai/id",
             "filesystem:http://exa%20mple.sliccy.ai/temporary/x",
@@ -8676,6 +8675,11 @@ mod tests {
             "http://VAULT.sliccy.ai/",
             "http://vault.sliccy.ai./",
             "http://seven.sliccy.ai./",
+            "http://xn--1ug.sliccy.ai/",
+            "http://xn--a.sliccy.ai/",
+            "https://xn--4db870i.sliccy.ai/",
+            "https://xn--a-lld.sliccy.ai/",
+            "http://\u{200d}.sliccy.ai/",
         ] {
             for (method, params) in [
                 ("Target.createTarget", json!({"url":url})),

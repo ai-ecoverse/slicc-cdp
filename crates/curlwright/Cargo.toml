@@ -2,7 +2,7 @@
 name = "curlwright"
 version = "0.0.0"
 edition = "2021"
-rust-version = "1.83"
+rust-version = "1.88"
 license = "Apache-2.0"
 description = "curl-style requests inside an already-open browser tab"
 repository = "https://github.com/ai-ecoverse/slicc-cdp"

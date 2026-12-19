@@ -18,11 +18,16 @@ export function differential() {
     exceptions.push({ group, input, before, after, reason });
   }
   function urlReason(url, after) {
-    if (!after) return undefined;
+    if (!after)
+      return !URL.canParse(url) && current.urlClass(url).role === 'ordinary'
+        ? 'slicc-browsers 1.84 reads IDNA hosts with Unicode 18 data that the URL parser here lacks'
+        : undefined;
     if (/^wss?:/i.test(url))
       return 'Lars: protected zones and extra origins include websocket transports';
     if (current.unparseable(url))
       return 'Rust parser and read-only fallback for protected schemes or authorities';
+    if (!URL.canParse(url) && ['seven', 'slicc'].includes(current.urlClass(url).role))
+      return 'slicc-browsers 1.84 keeps a host one label under a protected zone in its zone class when IDNA rejects it';
     return undefined;
   }
   for (const row of vectors.urls) {

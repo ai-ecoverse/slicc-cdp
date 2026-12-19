@@ -487,12 +487,16 @@ mod tests {
             "http://exa%20mple.sliccy.ai/",
             "http://exa mple.sliccy.ai/",
             "//exa%20mple.sliccy.ai/",
-            "http://xn--1ug.sliccy.ai/",
-            "http://xn--a.sliccy.ai/",
+            "https://xn--4db870i.b.sliccy.ai/",
         ] {
             let output = run(&["--cdp", "ws://127.0.0.1:1/devtools/browser/x", url]);
             assert_eq!(output.code, 1, "{url}");
             assert_eq!(output.stderr, "curlwright: slicc: refused: slicc can't parse this URL, so it could be a protected page\n", "{url}");
+        }
+        for url in ["http://xn--1ug.sliccy.ai/", "http://xn--a.sliccy.ai/", "https://xn--4db870i.sliccy.ai/", "https://XN--A-LLD.SLICCY.AI./"] {
+            let output = run(&["--cdp", "ws://127.0.0.1:1/devtools/browser/x", url]);
+            assert_eq!(output.code, 1, "{url}");
+            assert_eq!(output.stderr, "curlwright: slicc: refused: target is on seven's origin\n", "{url}");
         }
         for url in ["/api/me", "../api/me", "//app.example/api/me"] {
             assert!(!super::reaches_protected(url), "{url}");

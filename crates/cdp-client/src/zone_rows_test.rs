@@ -1,4 +1,4 @@
-const ZONE_PROTECTED: [&str; 7] = ["seven.sliccy.ai", "main--seven.sliccy.ai", "www.sliccy.ai", "vault.sliccy.ai", "ordinary.sliccy.ai", "lars.sliccy.ai", "xn--sevn-dpa.sliccy.ai"];
+const ZONE_PROTECTED: [&str; 11] = ["seven.sliccy.ai", "main--seven.sliccy.ai", "www.sliccy.ai", "vault.sliccy.ai", "ordinary.sliccy.ai", "lars.sliccy.ai", "xn--sevn-dpa.sliccy.ai", "xn--a.sliccy.ai", "xn--1ug.sliccy.ai", "xn--4db870i.sliccy.ai", "\u{5d0}\u{1b3a}.sliccy.ai"];
 const ZONE_ORDINARY: [&str; 9] = ["get.sliccy.ai", "mcpcat.sliccy.ai", "echo.sliccy.ai", "lease-pilot.sliccy.ai", "a.echo.sliccy.ai", "a.b.sliccy.ai", "sliccy.ai", "sliccy.ai.evil.test", "seven.sliccy.ai.evil.test"];
 
 const READ: &str = "Network.getCookies";
@@ -314,5 +314,85 @@ fn an_ordinary_zone_tab_closes_and_a_seven_preview_on_its_os_stays_open() {
         let (mut cdp, sent, _, _) = close_probe(url);
         assert!(super::kept_document(&cdp.guard, url), "{url}");
         refuse_close(&mut cdp, &sent, url);
+    }
+}
+
+fn zone_twin_outcomes(url: &str) -> (Vec<String>, Vec<String>) {
+    let (scheme, rest) = url.split_once("://").unwrap();
+    let written = rest.trim_end_matches('/');
+    let host = url::Url::parse(url).ok().and_then(|parsed| parsed.host_str().map(str::to_string)).unwrap_or_else(|| written.to_string());
+    let origin = format!("{scheme}://{host}");
+    let mask = |text: String| text.replace(url, "URL").replace(&format!("{origin}/"), "URL").replace(&origin, "ORIGIN").replace(written, "HOST").replace(&host, "HOST");
+    let outcome = |result: Result<Value, String>| mask(format!("{result:?}"));
+    let mut refused = Vec::new();
+    let mut shown = Vec::new();
+    let mut listed = url_backend(url);
+    shown.push(serde_json::to_string(&listed.call("Target.getTargets", json!({}), None).unwrap()).unwrap());
+    refused.push(format!("listed and protected {}", listed.is_protected_target("T")));
+    refused.push(outcome(url_backend(url).call("Target.attachToTarget", json!({"targetId":"T","flatten":true}), None)));
+    refused.push(outcome(url_backend(url).call("Page.navigateToHistoryEntry", json!({"entryId":1}), Some("S"))));
+    for (method, params) in [
+        ("Target.createTarget", json!({"url":url})),
+        ("Page.navigate", json!({"url":url})),
+        ("Network.setCookie", json!({"url":url,"name":"x","value":"y"})),
+        ("Network.deleteCookies", json!({"url":url,"name":"x"})),
+        ("Network.getCookies", json!({"urls":["https://example.test/",url]})),
+        ("Storage.setCookies", json!({"cookies":[{"url":url,"name":"x","value":"y"}]})),
+        ("Storage.getUsageAndQuota", json!({"origin":url})),
+    ] {
+        refused.push(format!("{method} {}", outcome(url_backend("about:blank").call(method, params, Some("S")))));
+    }
+    refused.push(outcome(url_backend("about:blank").notify("Slicc.action", json!({"url":url,"phase":"start"}), None).map(|_| json!(null))));
+    for event in [
+        json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"F","url":url,"securityOrigin":origin}}}),
+        json!({"method":"Runtime.executionContextCreated","sessionId":"S","params":{"context":{"id":1,"origin":origin,"auxData":{"isDefault":true}}}}),
+        json!({"method":"Network.requestWillBeSent","sessionId":"S","params":{"requestId":"R","request":{"url":url}}}),
+    ] {
+        let mut cdp = url_backend("about:blank");
+        cdp.absorb(event.clone());
+        refused.push(mask(format!("{} {}", serde_json::to_string(cdp.events()).unwrap(), cdp.blocked.contains("S"))));
+    }
+    for kind in ["page", "iframe"] {
+        for method in ["Target.targetCreated", "Target.targetInfoChanged"] {
+            let mut cdp = url_backend("about:blank");
+            cdp.absorb(json!({"method":method,"params":{"targetInfo":{"targetId":"T","type":kind,"url":url,"title":"SECRET"}}}));
+            refused.push(format!("{method} {kind} protected {}", cdp.is_protected_target("T")));
+            shown.push(serde_json::to_string(cdp.events()).unwrap());
+        }
+    }
+    let guard = crate::protected::Protected::default();
+    refused.push(format!("{} {} {} {} {}", guard.url(url), guard.url_read_only(url), guard.unparseable(url), guard.sheet_withheld(url), guard.refusal_for_url(url)));
+    (refused, shown)
+}
+
+#[test]
+fn a_zone_host_that_idna_rejects_is_guarded_like_the_seven_host_at_its_place() {
+    for (url, twin) in [
+        ("http://xn--a.sliccy.ai/", "http://seven.sliccy.ai/"),
+        ("http://xn--1ug.sliccy.ai/", "http://seven.sliccy.ai/"),
+        ("https://xn--a.sliccy.ai/", "https://seven.sliccy.ai/"),
+        ("https://xn--1ug.sliccy.ai/", "https://seven.sliccy.ai/"),
+        ("https://xn--4db870i.sliccy.ai/", "https://seven.sliccy.ai/"),
+        ("https://xn--a-lld.sliccy.ai/", "https://seven.sliccy.ai/"),
+        ("https://\u{5d0}\u{1b3a}.sliccy.ai/", "https://seven.sliccy.ai/"),
+        ("http://\u{627}\u{1b42}.sliccy.ai/", "http://seven.sliccy.ai/"),
+        ("http://\u{200d}.sliccy.ai/", "http://seven.sliccy.ai/"),
+        ("wss://xn--a.sliccy.ai/", "wss://seven.sliccy.ai/"),
+    ] {
+        assert!(crate::protected::Protected::default().url(url), "{url}");
+        let (refused, shown) = zone_twin_outcomes(url);
+        assert_eq!(refused, zone_twin_outcomes(twin).0, "{url}");
+        for text in shown {
+            assert!(!text.contains("SECRET") && !text.contains("sliccy") && !text.contains("xn--") && !text.contains('\u{1b3a}') && !text.contains('\u{1b42}'), "{url} {text}");
+            assert!(text == "[]" || text.contains("\"url\":\"about:blank\""), "{url} {text}");
+        }
+    }
+    for url in ["https://xn--a.b.sliccy.ai/", "https://xn--4db870i.b.sliccy.ai/", "https://xn--4db870i.example/"] {
+        let guard = crate::protected::Protected::default();
+        assert!(guard.url(url) && guard.unparseable(url), "{url}");
+        assert_eq!(guard.refusal_for_url(url), slicc_browsers::catalog().protected_origins.unparseable_refusal, "{url}");
+        let mut cdp = url_backend(url);
+        assert_eq!(cdp.call("Target.getTargets", json!({}), None).unwrap()["targetInfos"], json!([]), "{url}");
+        assert_eq!(url_backend("about:blank").call("Page.navigate", json!({"url":url}), Some("S")).unwrap_err(), format!("{}\n", guard.refusal_for_url(url)), "{url}");
     }
 }
