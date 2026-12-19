@@ -112,7 +112,7 @@ async function detach(raw, sessionId) {
 }
 
 const FRAMES =
-  'new Promise((resolve) => { const t0 = performance.now(); let n = 0; let first = null; const tick = () => { n++; if (first === null) first = Math.round(performance.now() - t0); if (performance.now() - t0 < 600) requestAnimationFrame(tick); }; requestAnimationFrame(tick); setTimeout(() => resolve({ n, first }), 700); })';
+  'new Promise((resolve) => { const t0 = performance.now(); let n = 0; let first = null; let ticks = 0; const tick = () => { n++; if (first === null) first = Math.round(performance.now() - t0); if (performance.now() - t0 < 600) requestAnimationFrame(tick); }; requestAnimationFrame(tick); const timer = () => { ticks++; if (performance.now() - t0 < 600) setTimeout(timer, 50); }; setTimeout(timer, 50); setTimeout(() => resolve({ n, first, ticks, at: Math.round(performance.now() - t0) }), 700); })';
 
 async function signals(raw, targetId, name) {
   const row = { tab: name };
