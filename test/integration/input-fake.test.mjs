@@ -1211,7 +1211,8 @@ function screenshotFake(state) {
       return true;
     }
     if (method === 'Runtime.evaluate' && params.expression === 'document.visibilityState') {
-      reply({ result: { type: 'string', value: state.front === 'TAB' ? 'visible' : 'hidden' } });
+      const shown = state.front === 'TAB' || state.emulated;
+      reply({ result: { type: 'string', value: shown ? 'visible' : 'hidden' } });
       return true;
     }
     if (method === 'Page.captureScreenshot') {
@@ -1229,6 +1230,8 @@ const screenshotBackground =
   'Error: the background tab did not draw a screenshot in place, and screenshot brings it to the front only when the tab that was in front can be switched back to. Run "playwright-cli tab-select <index> --foreground" first.\n';
 const screenshotFront =
   'Error: the screenshot was taken, but the tab that was in front could not be brought back to the front.\n';
+const screenshotStalled =
+  'Error: the tab did not draw a screenshot within 30 s, and screenshot does not switch to a tab that reads as visible. Run "playwright-cli tab-select <index> --foreground", then run screenshot again.\n';
 
 const SCREENSHOT_CALLS = [
   'Target.getTargets',
@@ -1324,16 +1327,42 @@ test('screenshot of a stalled background tab goes past seven and back without to
   }
 });
 
-test('screenshot of a stalled tab that is in front keeps the timeout and switches no tab', async () => {
+test('screenshot of a stalled tab that is in front says it did not draw and switches no tab', async () => {
   const state = { front: 'TAB', captures: 0, hangs: true };
   await withFake({ intercept: screenshotFake(state) }, async (fake, pw, home) => {
     fake.targets.push({ targetId: 'SEVEN', url: 'https://seven.sliccy.ai/' });
     const result = await pw(['screenshot', '--filename=s.png', '--tab', 'TAB'], 60000);
     assert.equal(result.code, 1);
-    assert.equal(result.stderr, 'Page.captureScreenshot timed out\n');
+    assert.equal(result.stderr, screenshotStalled);
     assert.equal(state.captures, 1);
     assert.equal(probes(fake).length, 1);
     assert.deepEqual(sent(fake, 'Target.activateTarget'), []);
+    await assert.rejects(readFile(path.join(home, 's.png')), { code: 'ENOENT' });
+  });
+});
+
+test('screenshot of a stalled background tab that reads as visible says it did not draw and switches no tab', async () => {
+  const state = { front: 'SEVEN', captures: 0, stalls: true, emulated: true };
+  await withFake({ intercept: screenshotFake(state) }, async (fake, pw, home) => {
+    fake.targets.push({ targetId: 'SEVEN', url: 'https://seven.sliccy.ai/' });
+    assert.equal((await pw(['eval', '1', '--tab', 'TAB'])).code, 0);
+    const baseline = touched(fake.calls);
+    fake.calls.length = 0;
+    const started = Date.now();
+    const result = await pw(['screenshot', '--filename=s.png', '--tab', 'TAB'], 60000);
+    assert.ok(Date.now() - started < 45000, 'the stall is reported after the one capture wait');
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, screenshotStalled);
+    assert.equal(state.captures, 1);
+    assert.equal(state.front, 'SEVEN');
+    assert.deepEqual(
+      probes(fake).map((call) => call.target),
+      ['TAB']
+    );
+    assert.deepEqual(sent(fake, 'Target.activateTarget'), []);
+    assert.deepEqual(sent(fake, 'Browser.getWindowForTarget'), []);
+    assert.deepEqual(touched(fake.calls), baseline);
     await assert.rejects(readFile(path.join(home, 's.png')), { code: 'ENOENT' });
   });
 });
