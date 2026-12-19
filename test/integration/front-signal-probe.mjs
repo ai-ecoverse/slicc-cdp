@@ -592,3 +592,293 @@ export async function probe(milestone, headless) {
     await site.close();
   }
 }
+
+async function geometry(raw, targetId, name) {
+  let sessionId;
+  try {
+    sessionId = await session(raw, targetId);
+    const tree = await raw.send('Page.getFrameTree', {}, sessionId);
+    const world = await raw.send(
+      'Page.createIsolatedWorld',
+      { frameId: tree.frameTree.frame.id, worldName: 'slicc-front-probe' },
+      sessionId
+    );
+    const read = await raw.send(
+      'Runtime.evaluate',
+      {
+        expression:
+          '[document.visibilityState, screenX, screenY, outerWidth, outerHeight, innerWidth, innerHeight, screen.width, screen.height, devicePixelRatio]',
+        contextId: world.executionContextId,
+        returnByValue: true,
+      },
+      sessionId
+    );
+    const { bounds } = await raw.send('Browser.getWindowForTarget', { targetId });
+    const [visibility, x, y, w, h, iw, ih, sw, sh, dpr] = read.result.value;
+    const window = [bounds.left, bounds.top, bounds.width, bounds.height];
+    return {
+      tab: name,
+      visibility,
+      rect: [x, y, w, h],
+      inner: [iw, ih],
+      screen: [sw, sh],
+      dpr,
+      window,
+      state: bounds.windowState,
+      attached: [x, y, w, h].every((value, index) => value === window[index]),
+    };
+  } catch (error) {
+    return { tab: name, error: reason(error) };
+  } finally {
+    if (sessionId) await detach(raw, sessionId);
+  }
+}
+
+async function shapes(raw, tabs, phase) {
+  for (const [name, id] of Object.entries(tabs))
+    fact('geometry', { phase, ...(await geometry(raw, id, name)) });
+}
+
+async function variant(raw, targetId, name, params, ms = 3000) {
+  const sessionId = await session(raw, targetId);
+  const shot = await within(raw.send('Page.captureScreenshot', params, sessionId), ms);
+  await detach(raw, sessionId);
+  const after = shot.unresolved ? await within(shot.late, 1500) : null;
+  const { format, ...rest } = params;
+  return {
+    tab: name,
+    params: JSON.stringify({ format, ...rest }),
+    answered: shot.ok === true,
+    error: shot.error,
+    unresolved: Boolean(shot.unresolved),
+    ms: shot.ms,
+    bytes: shot.ok ? shot.value.data.length : undefined,
+    afterDetach: after
+      ? { unresolved: Boolean(after.unresolved), ok: after.ok, error: after.error }
+      : undefined,
+  };
+}
+
+async function screencast(raw, targetId, name, ms = 3000) {
+  const sessionId = await session(raw, targetId);
+  const frame = raw.event('Page.screencastFrame', sessionId);
+  const shown = raw.event('Page.screencastVisibilityChanged', sessionId);
+  try {
+    await raw.send('Page.enable', {}, sessionId);
+    await raw.send('Page.startScreencast', { format: 'png', everyNthFrame: 1 }, sessionId);
+    const got = await within(frame.seen, ms);
+    const visible = await within(shown.seen, 10);
+    return {
+      tab: name,
+      frame: got.ok === true,
+      ms: got.ms,
+      bytes: got.ok ? got.value.data?.length : undefined,
+      metadata: got.ok ? got.value.metadata : undefined,
+      visibility: visible.ok ? visible.value : undefined,
+    };
+  } catch (error) {
+    return { tab: name, error: reason(error) };
+  } finally {
+    frame.cancel();
+    shown.cancel();
+    await raw.send('Page.stopScreencast', {}, sessionId).catch(() => {});
+    await detach(raw, sessionId);
+  }
+}
+
+const OVERRIDES = [
+  ['desktop', { width: 1000, height: 600, deviceScaleFactor: 1, mobile: false }],
+  [
+    'desktop-position',
+    { width: 1000, height: 600, deviceScaleFactor: 1, mobile: false, positionX: 5, positionY: 7 },
+  ],
+  [
+    'desktop-screen',
+    {
+      width: 1000,
+      height: 600,
+      deviceScaleFactor: 1,
+      mobile: false,
+      screenWidth: 1000,
+      screenHeight: 600,
+    },
+  ],
+  ['mobile', { width: 390, height: 664, deviceScaleFactor: 3, mobile: true }],
+  [
+    'mobile-screen',
+    {
+      width: 390,
+      height: 664,
+      deviceScaleFactor: 3,
+      mobile: true,
+      screenWidth: 390,
+      screenHeight: 844,
+    },
+  ],
+];
+
+async function step(name, work) {
+  try {
+    await work();
+  } catch (error) {
+    fact('error', { where: name, error: reason(error) });
+  }
+}
+
+async function detailRows(browser, raw, site) {
+  const { targetId: front } = await raw.send('Target.createTarget', {
+    url: `${site.origin}/front`,
+    background: false,
+  });
+  const { targetInfos } = await raw.send('Target.getTargets');
+  for (const info of targetInfos)
+    if (info.type === 'page' && info.url === 'about:blank')
+      await raw.send('Target.closeTarget', { targetId: info.targetId }).catch(() => {});
+  const back = await raw.open(`${site.origin}/back`);
+  const other = await raw.open(`${site.origin}/other`);
+  await sleep(1000);
+  const tabs = { front, back, other };
+  await shapes(raw, tabs, 'none');
+  const { bios, held } = await emulate(browser.wsUrl, { back, other });
+  await sleep(500);
+  await shapes(raw, tabs, 'emulated');
+
+  await step('variants', async () => {
+    for (const params of [
+      { format: 'png', captureBeyondViewport: true },
+      { format: 'png', fromSurface: false },
+      { format: 'png', clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 } },
+      { format: 'jpeg', quality: 1 },
+      { format: 'png' },
+    ]) {
+      fact('variant', await variant(raw, back, 'back', params));
+      fact('variant', await variant(raw, front, 'front', params));
+    }
+    fact('variant', await variant(raw, back, 'back', { format: 'png' }, 2000));
+  });
+  await step('screencast', async () => {
+    fact('screencast', await screencast(raw, back, 'back'));
+    fact('screencast', await screencast(raw, front, 'front'));
+    fact('variant', await variant(raw, back, 'back-after-screencast', { format: 'png' }, 2000));
+  });
+
+  await step('overrides', async () => {
+    const frontSession = await session(bios, front);
+    for (const [name, params] of OVERRIDES) {
+      const set = await within(
+        bios.send('Emulation.setDeviceMetricsOverride', params, frontSession),
+        3000
+      );
+      await sleep(400);
+      fact('override', {
+        override: name,
+        set: set.ok === true,
+        error: set.error,
+        ...(await geometry(raw, front, 'front')),
+      });
+      fact('override-capture', {
+        override: name,
+        ...(await variant(raw, front, 'front', { format: 'png' }, 3000)),
+      });
+      await bios.send('Emulation.clearDeviceMetricsOverride', {}, frontSession).catch(() => {});
+      await sleep(400);
+    }
+    await detach(bios, frontSession);
+    for (const [name, params] of OVERRIDES.slice(0, 1).concat(OVERRIDES.slice(3, 4))) {
+      const set = await within(
+        bios.send('Emulation.setDeviceMetricsOverride', params, held.back),
+        3000
+      );
+      await sleep(400);
+      fact('override', {
+        override: `${name}-on-back`,
+        set: set.ok === true,
+        error: set.error,
+        ...(await geometry(raw, back, 'back')),
+      });
+      await bios.send('Emulation.clearDeviceMetricsOverride', {}, held.back).catch(() => {});
+      await sleep(400);
+    }
+  });
+
+  await step('lag', async () => {
+    const { windowId, bounds } = await raw.send('Browser.getWindowForTarget', { targetId: front });
+    await raw.send('Browser.setWindowBounds', {
+      windowId,
+      bounds: { width: bounds.width - 160, height: bounds.height - 80 },
+    });
+    const at = started();
+    const rows = [];
+    for (const wait of [0, 30, 60, 100, 200, 400, 800]) {
+      while (since(at) < wait) await sleep(5);
+      const shape = await geometry(raw, front, 'front');
+      rows.push([since(at), shape.attached, shape.rect, shape.window]);
+    }
+    fact('lag', { rows });
+    await shapes(raw, tabs, 'after-resize');
+    await raw.send('Browser.setWindowBounds', {
+      windowId,
+      bounds: { width: bounds.width, height: bounds.height },
+    });
+    await sleep(800);
+  });
+
+  await step('states', async () => {
+    const { windowId } = await raw.send('Browser.getWindowForTarget', { targetId: front });
+    for (const state of ['maximized', 'normal', 'fullscreen', 'normal']) {
+      const set = await within(
+        raw.send('Browser.setWindowBounds', { windowId, bounds: { windowState: state } }),
+        4000
+      );
+      await sleep(1200);
+      fact('state', { state, set: set.ok === true, error: set.error });
+      await shapes(raw, tabs, `state-${state}`);
+    }
+  });
+
+  await step('window', async () => {
+    const { targetId: second } = await raw.send('Target.createTarget', {
+      url: `${site.origin}/second`,
+      newWindow: true,
+      background: false,
+    });
+    await sleep(1500);
+    await shapes(raw, { ...tabs, second }, 'second-window');
+    await raw.send('Target.closeTarget', { targetId: second }).catch(() => {});
+  });
+
+  bios.close();
+  await sleep(700);
+  await shapes(raw, tabs, 'released');
+}
+
+export async function probeDetails(milestone, headless) {
+  label = `${milestone} ${headless ? 'headless' : 'headed'} ${process.platform}`;
+  const previous = process.env.CHROMIUM_EXECUTABLE;
+  const site = await httpSite();
+  let browser;
+  let raw;
+  try {
+    process.env.CHROMIUM_EXECUTABLE = await chrome(milestone);
+    browser = await launchBrowser([], { headless });
+    raw = await rawSocket(browser.wsUrl);
+    const version = await raw.send('Browser.getVersion');
+    fact('browser', {
+      product: version.product,
+      headless: browser.headless,
+      platform: process.platform,
+    });
+    await detailRows(browser, raw, site).catch((error) =>
+      fact('error', { where: 'details', error: reason(error) })
+    );
+  } catch (error) {
+    fact('error', { where: 'launch', error: reason(error) });
+    throw error;
+  } finally {
+    if (previous === undefined) delete process.env.CHROMIUM_EXECUTABLE;
+    else process.env.CHROMIUM_EXECUTABLE = previous;
+    raw?.close();
+    await browser?.close();
+    await site.close();
+  }
+}
