@@ -1041,8 +1041,10 @@ pub fn screenshot(
 }
 
 fn stalled_capture(cdp: &mut Cdp, session: &str, params: Value, timed_out: String) -> Result<Value, String> {
-    if crate::input::visible(cdp, session, std::time::Duration::ZERO).unwrap_or(true) {
-        return Err(timed_out);
+    match crate::input::visible(cdp, session, std::time::Duration::ZERO) {
+        Ok(true) => return Err(SCREENSHOT_STALLED.to_string()),
+        Err(_) => return Err(timed_out),
+        Ok(false) => {}
     }
     let front = cdp.bring_forward(session).map_err(|_| SCREENSHOT_BACKGROUND.to_string())?;
     let shot = cdp.call("Page.captureScreenshot", params, Some(session));
@@ -1168,6 +1170,7 @@ const DIALOG_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const CAPTURE_TIMEOUT: &str = "Page.captureScreenshot timed out\n";
 const SCREENSHOT_BACKGROUND: &str = "Error: the background tab did not draw a screenshot in place, and screenshot brings it to the front only when the tab that was in front can be switched back to. Run \"playwright-cli tab-select <index> --foreground\" first.\n";
 const SCREENSHOT_FRONT: &str = "Error: the screenshot was taken, but the tab that was in front could not be brought back to the front.\n";
+const SCREENSHOT_STALLED: &str = "Error: the tab did not draw a screenshot within 30 s, and screenshot does not switch to a tab that reads as visible. Run \"playwright-cli tab-select <index> --foreground\", then run screenshot again.\n";
 
 pub fn handle_dialog(
     cdp: &mut Cdp,
