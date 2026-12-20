@@ -24,13 +24,18 @@ impl Pair {
         Self::socket_url(text).is_some_and(|origin| self.0.url(&origin))
     }
 
+    fn zone_kept(&self, text: &str) -> bool {
+        self.0.unparseable(text) && self.1.url(text) && matches!(self.2.url_class(text).role, slicc_browsers::engine::Role::Seven | slicc_browsers::engine::Role::Slicc)
+    }
+
     fn url(&self, text: &str) {
         let socket = self.socket_origin(text);
+        let zone = self.zone_kept(text);
         assert_eq!(self.0.url(text) || socket, self.1.url(text), "protected zones and extra origins include websocket transports: {text}");
         if self.0.url_read_only(text) != self.1.url_read_only(text) {
-            assert!(self.1.url_read_only(text) && (socket || self.1.unparseable(text)), "only websocket or protective parser fallback may tighten a read: {text}");
+            assert!(self.1.url_read_only(text) && (socket || zone || self.1.unparseable(text)), "only websocket, a zone host kept in its zone class or protective parser fallback may tighten a read: {text}");
         }
-        assert_eq!(self.0.unparseable(text), self.1.unparseable(text), "parse {text}");
+        assert_eq!(self.0.unparseable(text) && !zone, self.1.unparseable(text), "parse {text}");
         assert_eq!(self.0.cookie_url(text), self.1.cookie_url(text), "cookie URL {text}");
         assert_eq!(self.0.extension_frame(text), self.1.extension_frame(text), "extension {text}");
         assert_eq!(self.0.kept_origin(text), self.1.kept_origin(text), "kept {text}");
@@ -46,8 +51,8 @@ impl Pair {
         if self.0.storage_key(key) != self.1.storage_key(key) {
             let mut parts = key.split('^');
             let first = parts.next().unwrap_or_default();
-            let fallback = self.socket_origin(first) || self.1.unparseable(first) || parts.filter_map(|part| part.strip_prefix('0')).any(|site| {
-                self.1.unparseable(site) || Self::socket_url(site).is_some_and(|url| self.0.storage_key(&format!("https://ordinary.example/^0{url}")))
+            let fallback = self.socket_origin(first) || self.1.unparseable(first) || self.zone_kept(first) || parts.filter_map(|part| part.strip_prefix('0')).any(|site| {
+                self.1.unparseable(site) || self.zone_kept(site) || Self::socket_url(site).is_some_and(|url| self.0.storage_key(&format!("https://ordinary.example/^0{url}")))
             });
             let class = self.2.storage_key_class(key);
             let strict = matches!(class.role, slicc_browsers::engine::Role::Unparseable | slicc_browsers::engine::Role::Extra);

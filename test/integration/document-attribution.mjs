@@ -12,7 +12,7 @@ export const failedReadProbe = new URL('failed-read-document.mjs', packageURL).h
 export const publishedSelection = new URL('document-events.mjs', packageURL).href;
 
 export const published = Object.freeze({
-  version: '1.83.7',
+  version: '1.84.3',
   protectedErrorPage: '4bfacab1fbe6feafb4c7af52e0a039a65413ec16a5f8666ef834b3641bc8ae0a',
   sealedAttach: '0ad11707bb4599815bac1897383cc2942e41aa47132b2287e28df3d4169329d9',
   failedReadDocument: '7aa859334469c5306d5014e8adcb958400f665d204d216eb68e0effd52350e0d',

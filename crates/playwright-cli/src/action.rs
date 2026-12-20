@@ -1061,10 +1061,16 @@ mod tests {
             std::fs::create_dir_all(&root).unwrap();
             let peer = Peer::start(SliccReply::Silent, true);
             for command in ["open", "tab-new", "goto", "navigate"] {
-                for url in ["http://exa%20mple.sliccy.ai/", "http://xn--1ug.sliccy.ai/", "http://xn--a.sliccy.ai/", "view-source:http://exa%20mple.sliccy.ai/"] {
+                for url in ["http://exa%20mple.sliccy.ai/", "https://xn--4db870i.b.sliccy.ai/", "view-source:http://exa%20mple.sliccy.ai/"] {
                     let output = run(&root, peer.port, &[command, url]);
                     assert_eq!(output.code, 1, "{command} {url}");
                     assert_eq!(output.stderr, format!("{}\n", slicc_browsers::catalog().protected_origins.unparseable_refusal), "{command} {url}");
+                    assert!(!output.stderr.contains("add https://"));
+                }
+                for url in ["http://xn--1ug.sliccy.ai/", "http://xn--a.sliccy.ai/", "https://xn--4db870i.sliccy.ai/", "view-source:https://xn--a-lld.sliccy.ai/"] {
+                    let output = run(&root, peer.port, &[command, url]);
+                    assert_eq!(output.code, 1, "{command} {url}");
+                    assert_eq!(output.stderr, format!("{}\n", slicc_browsers::catalog().protected_origins.refusal), "{command} {url}");
                     assert!(!output.stderr.contains("add https://"));
                 }
             }

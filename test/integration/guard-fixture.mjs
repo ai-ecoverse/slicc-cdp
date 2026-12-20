@@ -74,6 +74,8 @@ export function browserArgs({
     'exa%20mple.sliccy.ai',
     'xn--1ug.sliccy.ai',
     'xn--a.sliccy.ai',
+    'xn--1ug.b.sliccy.ai',
+    'xn--a.b.sliccy.ai',
   ];
   return [
     `--host-resolver-rules=${hosts.map((host) => `MAP ${host} 127.0.0.1`).join(', ')}`,

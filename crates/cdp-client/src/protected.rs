@@ -697,10 +697,17 @@ mod tests {
         let guard = Protected::with_rules(rules, &[]);
         assert!(guard.url("https://exa%20mple.example/"));
         assert_eq!(guard.refusal_for_url("https://exa%20mple.example/"), super::INVALID_RULES);
-        for url in ["http://xn--1ug.sliccy.ai/", "http://xn--a.sliccy.ai/"] {
-            let guard = Protected::default();
-            assert!(guard.url(url));
-            assert!(guard.unparseable(url));
+        let guard = Protected::default();
+        for url in ["http://xn--1ug.sliccy.ai/", "http://xn--a.sliccy.ai/", "https://xn--4db870i.sliccy.ai/", "https://xn--a-lld.sliccy.ai/", "wss://xn--4db870i.sliccy.ai/", "view-source:https://xn--a-4on.sliccy.ai/", "http://\u{200d}.sliccy.ai/", "https://\u{5d0}\u{1b3a}.sliccy.ai/"] {
+            assert!(guard.url(url), "{url}");
+            assert!(guard.url_read_only(url), "{url}");
+            assert!(!guard.unparseable(url), "{url}");
+            assert_eq!(guard.refusal_for_url(url), guard.refusal(), "{url}");
+        }
+        for url in ["https://xn--4db870i.b.sliccy.ai/", "http://\u{200d}.b.sliccy.ai/", "https://\u{5d0}\u{1b3a}.example/"] {
+            assert!(guard.url(url), "{url}");
+            assert!(guard.unparseable(url), "{url}");
+            assert_eq!(guard.refusal_for_url(url), slicc_browsers::catalog().protected_origins.unparseable_refusal, "{url}");
         }
     }
 
