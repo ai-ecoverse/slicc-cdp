@@ -270,3 +270,123 @@ fn lease_pilot_urls_are_ordinary() {
         assert!(!guard.url(url), "{url}");
     }
 }
+
+#[test]
+fn ntfy_keeps_its_seven_helper_answers_while_the_engine_classes_it_slicc() {
+    use slicc_browsers::engine::Role;
+    let engine = slicc_browsers::engine::Engine::embedded().unwrap();
+    let guard = super::Protected::default();
+    for (url, engine_role, page, host, kept, blank_kept) in [
+        ("https://ntfy.sliccy.ai/", Role::Slicc, true, true, false, true),
+        ("https://ntfy.sliccy.ai", Role::Slicc, true, true, false, true),
+        ("https://ntfy.sliccy.ai:443/", Role::Slicc, true, true, false, true),
+        ("https://NTFY.SLICCY.AI/", Role::Slicc, true, true, false, true),
+        ("HTTPS://NTFY.SLICCY.AI/", Role::Slicc, true, true, false, true),
+        ("https://Ntfy.Sliccy.Ai/alerts/json?poll=1#top", Role::Slicc, true, true, false, true),
+        ("https://ntfy.sliccy.ai./", Role::Slicc, true, true, false, true),
+        ("https://NTFY.SLICCY.AI./", Role::Slicc, true, true, false, true),
+        ("https://ntfy.sliccy.ai:8443/", Role::Slicc, false, true, false, true),
+        ("https://ntfy.sliccy.ai:80/", Role::Slicc, false, true, false, true),
+        ("https://ntfy.sliccy.ai:0443/", Role::Slicc, true, true, false, true),
+        ("https://ntfy.sliccy.ai:/", Role::Slicc, true, true, false, true),
+        ("http://ntfy.sliccy.ai/", Role::Slicc, false, true, false, true),
+        ("http://ntfy.sliccy.ai:443/", Role::Slicc, false, true, false, true),
+        ("blob:https://ntfy.sliccy.ai/0b9e0f6c", Role::Slicc, false, false, false, true),
+        ("view-source:https://ntfy.sliccy.ai/", Role::Slicc, false, false, false, true),
+        ("filesystem:https://ntfy.sliccy.ai/temporary/x", Role::Slicc, false, false, false, true),
+        ("view-source:blob:https://ntfy.sliccy.ai/0b9e0f6c", Role::Slicc, false, false, false, true),
+        ("https://user@ntfy.sliccy.ai/", Role::Slicc, false, false, false, true),
+        ("https://user:secret@ntfy.sliccy.ai/", Role::Slicc, false, false, false, true),
+        ("https://:secret@ntfy.sliccy.ai/", Role::Slicc, false, false, false, true),
+        ("https://@ntfy.sliccy.ai/", Role::Slicc, true, true, false, true),
+        ("https://seven.sliccy.ai@ntfy.sliccy.ai/", Role::Slicc, false, false, false, true),
+        ("https://ntfy%2Esliccy%2Eai/", Role::Slicc, true, true, false, true),
+        ("https://%6Etfy.sliccy.ai/", Role::Slicc, true, true, false, true),
+        ("https://ntfy.sliccy%2eai/", Role::Slicc, true, true, false, true),
+        ("https://ntfy\u{3002}sliccy\u{3002}ai/", Role::Slicc, true, true, false, true),
+        ("https://ntfy\u{ff0e}sliccy\u{ff0e}ai/", Role::Slicc, true, true, false, true),
+        ("https://ntfy.sliccy.ai\u{ff61}/", Role::Slicc, true, true, false, true),
+        ("https://\u{ff4e}\u{ff54}\u{ff46}\u{ff59}.sliccy.ai/", Role::Slicc, true, true, false, true),
+        ("https://ntfy.\u{ff53}\u{ff4c}\u{ff49}\u{ff43}\u{ff43}\u{ff59}.\u{ff41}\u{ff49}/", Role::Slicc, true, true, false, true),
+        ("https://ntfy.\u{17f}liccy.ai/", Role::Slicc, true, true, false, true),
+        ("https://nt\u{ad}fy.sliccy.ai/", Role::Slicc, true, true, false, true),
+        ("https:ntfy.sliccy.ai/", Role::Slicc, true, true, false, true),
+        ("https:\\\\ntfy.sliccy.ai\\x", Role::Slicc, true, true, false, true),
+        ("https:///ntfy.sliccy.ai/", Role::Slicc, true, true, false, true),
+        ("  https://ntfy.sliccy.ai/  ", Role::Slicc, true, true, false, true),
+        ("https://nt\u{9}fy.sliccy.ai/", Role::Slicc, true, true, false, true),
+        ("https://ntfy.sliccy.ai\u{a}/", Role::Slicc, true, true, false, true),
+        ("https://ntfy2.sliccy.ai/", Role::Seven, true, true, false, true),
+        ("https://vault-ntfy.sliccy.ai/", Role::Slicc, false, false, true, true),
+        ("https://x.ntfy.sliccy.ai/", Role::Ordinary, false, false, false, false),
+        ("https://ntfy.sliccy.ai../", Role::Ordinary, true, true, false, true),
+        ("https://ntfy.sliccy.ai/os/", Role::Slicc, true, true, true, true),
+        ("https://ntfy.sliccy.ai/os/inbox", Role::Slicc, true, true, true, true),
+        ("https://ntfy.sliccy.ai/os/callback.html", Role::Slicc, true, true, false, true),
+        ("http://ntfy.sliccy.ai:8080/os/x", Role::Slicc, false, true, true, true),
+        ("https://ntfy.sliccy.ai/alerts", Role::Slicc, true, true, false, true),
+        ("https://seven.sliccy.ai/", Role::Seven, true, true, false, true),
+        ("https://vault.sliccy.ai/", Role::Slicc, false, false, true, true),
+        ("https://ntfy.sliccy.ai:8443/os/x", Role::Slicc, false, true, true, true),
+        ("https://user@ntfy.sliccy.ai/os/x", Role::Slicc, false, false, true, true),
+        ("view-source:https://ntfy.sliccy.ai/os/x", Role::Slicc, false, false, true, true),
+        ("https://NTFY.SLICCY.AI./os/x", Role::Slicc, true, true, true, true),
+        ("https://ntfy2.sliccy.ai/os/x", Role::Seven, true, true, true, true),
+    ] {
+        assert_eq!(engine.url_class(url).role, engine_role, "engine role {url:?}");
+        assert_eq!(super::seven_page(url), page, "seven_page {url:?}");
+        assert_eq!(super::seven_host(url), host, "seven_host {url:?}");
+        assert_eq!(super::kept_document(&guard, url), kept, "kept_document {url:?}");
+        assert_eq!(super::kept_security_origin(&guard, "about:blank", url), blank_kept, "kept_security_origin {url:?}");
+    }
+}
+
+#[test]
+fn every_credential_label_of_the_seven_zone_stays_a_seven_label_though_the_catalog_excludes_it() {
+    let catalog = slicc_browsers::catalog();
+    let labels: Vec<String> = catalog.protected_origins.zones.iter()
+        .filter(|zone| catalog.seven.site_pattern.ends_with(&format!("]{}", zone.domain)))
+        .flat_map(|zone| zone.credential_labels.clone())
+        .collect();
+    assert_eq!(labels, ["ntfy"]);
+    for label in &labels {
+        assert!(!catalog.seven.is_seven_label(label), "{label}");
+        assert!(crate::protected::seven_ui_label(label), "{label}");
+    }
+    for label in ["seven", "www", "ntfy2", "main--ntfy"] {
+        assert!(crate::protected::seven_ui_label(label), "{label}");
+    }
+    for label in ["vault", "vault-ntfy", "get", "echo", "mcpcat", "lease-pilot", ""] {
+        assert!(!crate::protected::seven_ui_label(label), "{label}");
+    }
+}
+
+#[test]
+fn bringing_a_tab_forward_restores_ntfy_like_seven_though_the_engine_classes_it_slicc() {
+    let engine = slicc_browsers::engine::Engine::embedded().unwrap();
+    for url in ["https://ntfy.sliccy.ai/", "https://ntfy.sliccy.ai/alerts?poll=1#top", "https://NTFY.SLICCY.AI:443/"] {
+        assert_eq!(engine.url_class(url).role, slicc_browsers::engine::Role::Slicc, "{url}");
+        let (mut cdp, session, browser) = front_client(vec![front_page("NTFY", url)], "NTFY", vec![]);
+        let front = cdp.bring_forward(&session).unwrap();
+        assert_eq!(front_activated(&browser), ["T"], "{url}");
+        assert_eq!(browser.borrow().front, "T", "{url}");
+        cdp.restore_front(front).unwrap();
+        assert_eq!(front_activated(&browser), ["T", "NTFY"], "{url}");
+        assert_eq!(browser.borrow().front, "NTFY", "{url}");
+    }
+    for url in ["http://ntfy.sliccy.ai/", "https://ntfy.sliccy.ai:8443/", "https://u@ntfy.sliccy.ai/"] {
+        let (mut cdp, session, browser) = front_client(vec![front_page("NTFY", url)], "NTFY", vec![]);
+        let refused = cdp.bring_forward(&session).unwrap_err();
+        assert!(refused.starts_with("slicc: refused:"), "{url}: {refused}");
+        assert!(front_activated(&browser).is_empty(), "{url}");
+    }
+}
+
+#[test]
+fn restoring_ntfy_is_refused_once_its_tab_left_ntfy() {
+    let (mut cdp, session, browser) = front_client(vec![front_page("NTFY", "https://ntfy.sliccy.ai/")], "NTFY", vec![]);
+    let front = cdp.bring_forward(&session).unwrap();
+    browser.borrow_mut().targets[1]["url"] = json!("https://vault.sliccy.ai/");
+    assert_eq!(cdp.restore_front(front).unwrap_err(), super::FRONT_RESTORE);
+    assert_eq!(front_activated(&browser), ["T"]);
+}
