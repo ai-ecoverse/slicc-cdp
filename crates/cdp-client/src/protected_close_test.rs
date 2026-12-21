@@ -853,3 +853,167 @@ fn a_seven_tab_that_fails_into_an_error_page_is_sealed_without_a_hold_on_every_r
         }
     }
 }
+
+const NTFY_SEVEN_UI: [&str; 8] = [
+    "https://ntfy.sliccy.ai/os/",
+    "https://ntfy.sliccy.ai/os/index.html?k=SECRETKEY",
+    "https://NTFY.SLICCY.AI/os/terminal",
+    "https://ntfy.sliccy.ai./os/",
+    "http://ntfy.sliccy.ai:9443/os/",
+    "https://ntfy.sliccy.ai:8443/os/",
+    "https://user:pass@ntfy.sliccy.ai/os/index.html",
+    "view-source:https://ntfy.sliccy.ai/os/",
+];
+const NTFY_CLOSABLE: [&str; 3] = [
+    "https://ntfy.sliccy.ai/os/callback.html?code=SECRET",
+    "https://user:pass@ntfy.sliccy.ai/os/callback.html?code=SECRET",
+    "https://ntfy.sliccy.ai/alerts?k=SECRET",
+];
+const NTFY_INHERITING: [(&str, &str); 6] = [
+    ("about:blank", "https://ntfy.sliccy.ai"),
+    ("about:srcdoc", "https://ntfy.sliccy.ai"),
+    ("blob:https://ntfy.sliccy.ai/11111111-1111-1111-1111-111111111111", "https://ntfy.sliccy.ai"),
+    ("data:text/html,SECRET", "https://ntfy.sliccy.ai"),
+    ("about:blank", "https://ntfy.sliccy.ai:8443"),
+    ("about:srcdoc", "http://ntfy.sliccy.ai"),
+];
+
+fn ntfy_engine_role(url: &str) -> slicc_browsers::engine::Role {
+    slicc_browsers::engine::Engine::embedded().unwrap().url_class(url).role
+}
+
+fn browser_route_close(url: &str, created: bool) -> (Result<Value, String>, usize) {
+    let (mut cdp, wire, info, frame, _, _, _, _, _, _) = close_probe_route("about:blank", true);
+    if created {
+        assert_eq!(cdp.call("Target.createTarget", json!({"url":"about:blank"}), None).unwrap()["targetId"], "T");
+    }
+    info.borrow_mut()["url"] = json!(url);
+    *frame.borrow_mut() = json!({"id":"F","url":url,"loaderId":"CURRENT","securityOrigin":origin_of(url)});
+    cdp.absorb(json!({"method":"Target.targetInfoChanged","params":{"targetInfo":info.borrow().clone()}}));
+    let at = wire.borrow().len();
+    let result = cdp.call("Target.closeTarget", json!({"targetId":"T"}), None);
+    let closes = wire.borrow()[at..].iter().filter(|call| call["method"] == "Target.closeTarget").count();
+    (result, closes)
+}
+
+fn ntfy_blank_probe(url: &str, origin: &str, committed: bool) -> (Cdp, std::rc::Rc<std::cell::RefCell<Vec<Value>>>) {
+    let (mut cdp, sent, info, frame) = close_probe(url);
+    if committed {
+        cdp.session_targets.insert("S".into(), "T".into());
+        cdp.guards.insert("T".into(), "S".into());
+        cdp.guard_sessions.insert("S".into());
+        cdp.absorb(json!({"method":"Page.frameNavigated","sessionId":"S","params":{"frame":{"id":"F","url":url,"securityOrigin":origin,"loaderId":"L0"}}}));
+    }
+    *info.borrow_mut() = json!({"targetId":"T","type":"page","url":url,"title":""});
+    *frame.borrow_mut() = json!({"id":"F","url":url,"securityOrigin":origin,"loaderId":"L0"});
+    (cdp, sent)
+}
+
+#[test]
+fn ntfy_seven_ui_pages_stay_unclosable_though_the_engine_classes_ntfy_slicc() {
+    use slicc_browsers::engine::Role;
+    for url in NTFY_SEVEN_UI {
+        assert_eq!(ntfy_engine_role(url), Role::Slicc, "{url}");
+        let (mut cdp, sent, _, _) = close_probe(url);
+        assert!(cdp.target_protected("T", false).unwrap(), "{url}");
+        refuse_close(&mut cdp, &sent, url);
+        let before = sent.borrow().len();
+        let refused = cdp.call("Page.close", json!({}), None).unwrap_err();
+        assert!(refused.starts_with("slicc: refused:"), "Page.close {url}: {refused}");
+        assert!(!sent.borrow()[before..].iter().any(|call| call["method"] == "Page.close"), "Page.close {url}");
+        for created in [false, true] {
+            let (result, closes) = browser_route_close(url, created);
+            assert!(result.is_err(), "browser route {url} created={created}: {result:?}");
+            assert_eq!(closes, 0, "browser route {url} created={created}");
+        }
+    }
+}
+
+#[test]
+fn ntfy_callback_and_other_ntfy_pages_stay_closable_like_seven_ones() {
+    use slicc_browsers::engine::Role;
+    for url in NTFY_CLOSABLE {
+        assert_eq!(ntfy_engine_role(url), Role::Slicc, "{url}");
+        let (mut cdp, sent, _, _) = close_probe(url);
+        assert!(cdp.target_protected("T", false).unwrap(), "{url}");
+        allow_close(&mut cdp, &sent, url);
+        for created in [false, true] {
+            let (result, closes) = browser_route_close(url, created);
+            assert_eq!(result, Ok(json!({"success":true})), "browser route {url} created={created}");
+            assert_eq!(closes, 1, "browser route {url} created={created}");
+        }
+    }
+}
+
+#[test]
+fn blank_srcdoc_blob_and_data_documents_on_ntfy_stay_unclosable() {
+    use slicc_browsers::engine::Role;
+    for (url, origin) in NTFY_INHERITING {
+        assert_eq!(ntfy_engine_role(origin), Role::Slicc, "{origin}");
+        for committed in [true, false] {
+            let label = format!("{url} {origin} committed={committed}");
+            let (mut cdp, sent) = ntfy_blank_probe(url, origin, committed);
+            if committed {
+                assert!(cdp.is_protected_target("T"), "{label}");
+            }
+            refuse_close(&mut cdp, &sent, &label);
+            assert!(cdp.is_protected_target("T"), "{label}");
+            assert!(cdp.call("Target.activateTarget", json!({"targetId":"T"}), None).unwrap_err().starts_with("slicc: refused:"), "{label}");
+            let before = sent.borrow().len();
+            assert!(cdp.call("Page.close", json!({}), None).unwrap_err().starts_with("slicc: refused:"), "Page.close {label}");
+            assert!(!sent.borrow()[before..].iter().any(|call| call["method"] == "Page.close"), "Page.close {label}");
+        }
+    }
+}
+
+#[test]
+fn a_blank_popup_opened_by_an_ntfy_seven_ui_page_stays_unclosable() {
+    for (opener_url, kept) in [
+        ("https://ntfy.sliccy.ai/os/?k=SECRET", true),
+        ("http://ntfy.sliccy.ai:9443/os/app", true),
+        ("https://ntfy.sliccy.ai/alerts", false),
+    ] {
+        let blank = "about:blank";
+        let (mut cdp, sent, info, frame, _, _, _, _, _, opener) = close_probe_modes(blank);
+        *opener.borrow_mut() = Some(json!({"targetId":"O","type":"page","url":opener_url,"title":"SECRETTITLE"}));
+        *info.borrow_mut() = json!({"targetId":"T","type":"page","url":blank,"title":"","openerId":"O"});
+        *frame.borrow_mut() = json!({"id":"F","url":blank,"securityOrigin":"://","loaderId":"L"});
+        if kept {
+            refuse_close(&mut cdp, &sent, opener_url);
+            assert!(cdp.is_protected_target("T"), "{opener_url}");
+        } else {
+            allow_close(&mut cdp, &sent, opener_url);
+        }
+    }
+}
+
+#[cfg(feature = "playwright-tab-commands")]
+#[test]
+fn tab_close_refuses_ntfy_seven_ui_and_ntfy_blank_documents_and_closes_the_ntfy_callback() {
+    for url in NTFY_SEVEN_UI {
+        let (mut cdp, sent, _, _) = close_probe(url);
+        cdp.call("Target.getTargets", json!({}), None).unwrap();
+        let refused = cdp.select_playwright_tab(super::TabAction::Close, "T", true).err().unwrap();
+        assert!(refused.starts_with("slicc: refused:") && refused != super::UNVERIFIED, "{url}: {refused}");
+        assert!(!forwarded(&sent, "Target.closeTarget", "T"), "{url}");
+    }
+    for (url, origin) in NTFY_INHERITING {
+        for (committed, protected) in [(true, true), (false, true), (false, false)] {
+            let label = format!("{url} {origin} committed={committed} protected={protected}");
+            let (mut cdp, sent) = ntfy_blank_probe(url, origin, committed);
+            cdp.call("Target.getTargets", json!({}), None).unwrap();
+            match cdp.select_playwright_tab(super::TabAction::Close, "T", protected) {
+                Err(refused) => assert!(refused.starts_with("slicc: refused:"), "{label}: {refused}"),
+                Ok(selected) => assert!(cdp.dispatch_playwright_tab(selected).is_err(), "{label}"),
+            }
+            assert!(!forwarded(&sent, "Target.closeTarget", "T"), "{label}");
+        }
+    }
+    for url in NTFY_CLOSABLE {
+        let (mut cdp, sent, _, _) = close_probe(url);
+        cdp.call("Target.getTargets", json!({}), None).unwrap();
+        let selected = cdp.select_playwright_tab(super::TabAction::Close, "T", true).unwrap();
+        cdp.dispatch_playwright_tab(selected).unwrap();
+        assert!(forwarded(&sent, "Target.closeTarget", "T"), "{url}");
+    }
+}

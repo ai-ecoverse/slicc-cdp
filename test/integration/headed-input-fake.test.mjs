@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import test from 'node:test';
+import { engine } from '@ai-ecoverse/slicc-browsers/engine';
 import { fakeCdp } from './fake-cdp.mjs';
 import { kernelRunner, nativeRunner } from './runners.mjs';
 import './watchdog.mjs';
@@ -75,6 +76,10 @@ const runners = {
 };
 const modes = (state, name) => state.modes.filter(([mode]) => mode === name);
 const sevenTab = { targetId: 'SEVEN', url: SEVEN };
+const sevenFronts = [
+  [sevenTab, 'seven', 'seven'],
+  [{ targetId: 'NTFY', url: 'https://ntfy.sliccy.ai/' }, 'slicc', 'ntfy'],
+];
 
 for (const [transport, runner] of Object.entries(runners)) {
   test(`${transport}: Tab waits for input focus after Chrome makes the tab visible`, async () => {
@@ -139,24 +144,39 @@ for (const [transport, runner] of Object.entries(runners)) {
     });
   });
 
-  test(`${transport}: a click that cannot land in place switches to the tab and back to seven`, async () => {
-    const setup = scene({
-      reads: [[], ['click']],
-      others: [sevenTab, { targetId: 'BLANK', url: 'about:blank' }],
+  for (const [front, role, name] of sevenFronts) {
+    test(`${transport}: a click that cannot land in place switches to the tab and back to ${name}`, async () => {
+      assert.equal(engine().urlClass(front.url).role, role);
+      const setup = scene({
+        front: front.targetId,
+        reads: [[], ['click']],
+        others: [front, { targetId: 'BLANK', url: 'about:blank' }],
+      });
+      await withScene(runner, setup, async (s) => {
+        const tab = s.fake.targets.find((target) =>
+          target.url.startsWith('http://example.test')
+        ).targetId;
+        await s.ok(['click', s.ref]);
+        assert.deepEqual(s.state.activated, [tab, front.targetId]);
+        assert.equal(s.state.front, front.targetId);
+        const presses = s.fake.calls.filter(
+          (call) =>
+            call.method === 'Input.dispatchMouseEvent' && call.params.type === 'mousePressed'
+        );
+        assert.equal(presses.length, 2);
+      });
     });
-    await withScene(runner, setup, async (s) => {
-      const tab = s.fake.targets.find((target) =>
-        target.url.startsWith('http://example.test')
-      ).targetId;
-      await s.ok(['click', s.ref]);
-      assert.deepEqual(s.state.activated, [tab, 'SEVEN']);
-      assert.equal(s.state.front, 'SEVEN');
-      const presses = s.fake.calls.filter(
-        (call) => call.method === 'Input.dispatchMouseEvent' && call.params.type === 'mousePressed'
-      );
-      assert.equal(presses.length, 2);
+
+    test(`${transport}: press behind ${name} switches to the tab and back`, async () => {
+      assert.equal(engine().urlClass(front.url).role, role);
+      const setup = scene({ front: front.targetId, reads: [[], ['keydown']], others: [front] });
+      await withScene(runner, setup, async (s) => {
+        await s.ok(['press', 'Tab']);
+        assert.deepEqual(s.state.activated, [own(s), front.targetId]);
+        assert.equal(s.state.front, front.targetId);
+      });
     });
-  });
+  }
 
   test(`${transport}: the tab that was in front comes back when it is an ordinary tab`, async () => {
     const setup = scene({

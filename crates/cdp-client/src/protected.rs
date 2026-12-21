@@ -37,6 +37,15 @@ static CATALOG_RULES: LazyLock<Arc<ProtectedOrigins>> = LazyLock::new(|| {
 static DEFAULT: LazyLock<Protected> = LazyLock::new(|| {
     Protected::configured(CATALOG_RULES.clone(), Engine::embedded().ok(), &[])
 });
+static SEVEN_LABELS: LazyLock<(slicc_browsers::Seven, Vec<String>)> = LazyLock::new(|| {
+    let catalog = slicc_browsers::catalog();
+    let domain = catalog.seven.site_pattern.trim_start_matches("[*.]").to_ascii_lowercase();
+    let credential = catalog.protected_origins.zones.iter()
+        .filter(|zone| zone.domain.eq_ignore_ascii_case(&domain))
+        .flat_map(|zone| zone.credential_labels.iter().cloned())
+        .collect();
+    (catalog.seven, credential)
+});
 const INVALID_RULES: &str = "slicc: refused: invalid protection rules";
 
 pub(crate) const SEALED_NETWORK_REFUSED: [&str; 4] = [
@@ -48,6 +57,11 @@ pub(crate) const SEALED_NETWORK_REFUSED: [&str; 4] = [
 
 pub fn refusal() -> &'static str {
     DEFAULT.refusal()
+}
+
+pub fn seven_ui_label(label: &str) -> bool {
+    let (seven, credential) = &*SEVEN_LABELS;
+    seven.is_seven_label(label) || credential.iter().any(|item| item == label)
 }
 
 impl Default for Protected {

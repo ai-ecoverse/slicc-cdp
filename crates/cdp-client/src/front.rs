@@ -118,7 +118,7 @@ fn seven_label(host: &str) -> bool {
     !bytes.is_empty() && bytes.len() <= 63
         && bytes.iter().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
         && bytes[0] != b'-' && bytes[bytes.len() - 1] != b'-'
-        && seven_rules().is_seven_label(label)
+        && crate::protected::seven_ui_label(label)
 }
 
 pub fn seven_host(text: &str) -> bool {

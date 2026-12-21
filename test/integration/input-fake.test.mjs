@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { engine } from '@ai-ecoverse/slicc-browsers/engine';
 import { fakeCdp } from './fake-cdp.mjs';
 import { HARNESS_PORTS } from './ports.mjs';
 import { kernelRunner } from './runners.mjs';
@@ -17,6 +18,11 @@ const binary =
   );
 const wasm = path.resolve('target/wasm32-wasip1/debug');
 const code = (text) => `### Ran Playwright code\n\`\`\`js\n${text}\n\`\`\`\n`;
+const sevenFronts = [
+  ['SEVEN', 'https://seven.sliccy.ai/', 'seven'],
+  ['NTFY', 'https://ntfy.sliccy.ai/', 'slicc'],
+];
+const engineRole = (url) => engine().urlClass(url).role;
 const notAccepted =
   'Error: Drop target did not accept the drop \u2014 its dragover handler did not call preventDefault()\n';
 
@@ -588,16 +594,19 @@ test('mousewheel scrolls a background tab in place and only falls back to bringi
     assert.deepEqual(params(fake, 'Target.activateTarget'), [{ targetId: 'TAB' }]);
     assert.equal(params(fake, 'Input.dispatchMouseEvent').length, 1);
   });
-  await withFake({ hidden: true, wakes: true, synthetic: 'nothing' }, async (fake, pw) => {
-    fake.targets.push({ targetId: 'SEVEN', url: 'https://seven.sliccy.ai/' });
-    const result = await pw(['mousewheel', '0', '100', '--tab', 'TAB']);
-    assert.equal(result.code, 0, result.stderr);
-    assert.deepEqual(params(fake, 'Target.activateTarget'), [
-      { targetId: 'TAB' },
-      { targetId: 'SEVEN' },
-    ]);
-    assert.equal(sent(fake, 'Input.dispatchMouseEvent').length, 1);
-  });
+  for (const [front, url, role] of sevenFronts) {
+    assert.equal(engineRole(url), role);
+    await withFake({ hidden: true, wakes: true, synthetic: 'nothing' }, async (fake, pw) => {
+      fake.targets.push({ targetId: front, url });
+      const result = await pw(['mousewheel', '0', '100', '--tab', 'TAB']);
+      assert.equal(result.code, 0, result.stderr);
+      assert.deepEqual(params(fake, 'Target.activateTarget'), [
+        { targetId: 'TAB' },
+        { targetId: front },
+      ]);
+      assert.equal(sent(fake, 'Input.dispatchMouseEvent').length, 1);
+    });
+  }
   await withFake({ hidden: true, wakes: true, synthetic: 'nothing' }, async (fake, pw) => {
     fake.targets.push({ targetId: 'VAULT', url: 'https://vault.sliccy.ai/' });
     const result = await pw(['mousewheel', '0', '100', '--tab', 'TAB']);
@@ -1079,82 +1088,90 @@ test('resize reaches an about:blank tab that open made beside seven', async () =
   });
 });
 
-const touched = (calls) =>
+const touched = (calls, front = 'SEVEN') =>
   calls
-    .filter((call) => call.target === 'SEVEN' || call.params?.targetId === 'SEVEN')
+    .filter((call) => call.target === front || call.params?.targetId === front)
     .map((call) => [call.method, call.target ?? '']);
 
 test('resize brings a hidden tab forward past seven and switches back to seven without touching it', async () => {
   const resizeFront =
     'Error: the tab was resized, but the tab that was in front could not be brought back to the front.\n';
-  for (const refuse of [false, true]) {
-    const state = { front: 'SEVEN', bounds: { width: 900, height: 700 }, shown: [800, 600] };
-    const intercept = (message, reply, fail) => {
-      const { method, params = {} } = message;
-      if (method === 'Target.activateTarget') {
-        if (refuse && params.targetId === 'SEVEN') fail('refused');
-        else {
-          state.front = params.targetId;
-          reply({});
+  for (const [front, url, role] of sevenFronts) {
+    assert.equal(engineRole(url), role);
+    for (const refuse of [false, true]) {
+      const state = { front, bounds: { width: 900, height: 700 }, shown: [800, 600] };
+      const intercept = (message, reply, fail) => {
+        const { method, params = {} } = message;
+        if (method === 'Target.activateTarget') {
+          if (refuse && params.targetId === front) fail('refused');
+          else {
+            state.front = params.targetId;
+            reply({});
+          }
+          return true;
         }
-        return true;
-      }
-      if (method === 'Runtime.evaluate' && params.expression === 'document.visibilityState') {
-        reply({ result: { type: 'string', value: state.front === 'TAB' ? 'visible' : 'hidden' } });
-        return true;
-      }
-      if (method === 'Browser.setWindowBounds') {
-        state.bounds = params.bounds;
-        reply({});
-        return true;
-      }
-      if (method === 'Browser.getWindowForTarget') {
-        reply({ windowId: 3, bounds: { left: 0, top: 0, ...state.bounds, windowState: 'normal' } });
-        return true;
-      }
-      if (method === 'Runtime.evaluate' && params.expression === '[innerWidth, innerHeight]') {
-        if (state.front === 'TAB')
-          state.shown = [state.bounds.width - 100, state.bounds.height - 100];
-        reply({ result: { type: 'object', subtype: 'array', value: state.shown } });
-        return true;
-      }
-      return false;
-    };
-    await withFake({ intercept }, async (fake, pw) => {
-      fake.targets.push({ targetId: 'SEVEN', url: 'https://seven.sliccy.ai/' });
-      assert.equal((await pw(['eval', '1', '--tab', 'TAB'])).code, 0);
-      const baseline = touched(fake.calls);
-      fake.calls.length = 0;
-      const result = await pw(['resize', '390', '844', '--tab', 'TAB']);
-      if (refuse) {
-        assert.equal(result.code, 1);
-        assert.equal(result.stderr, resizeFront);
-      } else {
-        assert.equal(result.code, 0, result.stderr);
-        assert.equal(
-          result.stdout,
-          code('await page.setViewportSize({ width: 390, height: 844 });')
+        if (method === 'Runtime.evaluate' && params.expression === 'document.visibilityState') {
+          reply({
+            result: { type: 'string', value: state.front === 'TAB' ? 'visible' : 'hidden' },
+          });
+          return true;
+        }
+        if (method === 'Browser.setWindowBounds') {
+          state.bounds = params.bounds;
+          reply({});
+          return true;
+        }
+        if (method === 'Browser.getWindowForTarget') {
+          reply({
+            windowId: 3,
+            bounds: { left: 0, top: 0, ...state.bounds, windowState: 'normal' },
+          });
+          return true;
+        }
+        if (method === 'Runtime.evaluate' && params.expression === '[innerWidth, innerHeight]') {
+          if (state.front === 'TAB')
+            state.shown = [state.bounds.width - 100, state.bounds.height - 100];
+          reply({ result: { type: 'object', subtype: 'array', value: state.shown } });
+          return true;
+        }
+        return false;
+      };
+      await withFake({ intercept }, async (fake, pw) => {
+        fake.targets.push({ targetId: front, url });
+        assert.equal((await pw(['eval', '1', '--tab', 'TAB'])).code, 0);
+        const baseline = touched(fake.calls, front);
+        fake.calls.length = 0;
+        const result = await pw(['resize', '390', '844', '--tab', 'TAB']);
+        if (refuse) {
+          assert.equal(result.code, 1);
+          assert.equal(result.stderr, resizeFront);
+        } else {
+          assert.equal(result.code, 0, result.stderr);
+          assert.equal(
+            result.stdout,
+            code('await page.setViewportSize({ width: 390, height: 844 });')
+          );
+        }
+        assert.deepEqual(state.shown, [390, 844]);
+        assert.deepEqual(params(fake, 'Target.activateTarget'), [
+          { targetId: 'TAB' },
+          { targetId: front },
+        ]);
+        assert.deepEqual(params(fake, 'Browser.setWindowBounds'), [
+          { windowId: 3, bounds: { width: 490, height: 944 } },
+        ]);
+        const resized = fake.calls.findIndex(
+          (call) => call.method === 'Browser.getWindowForTarget' && call.target === 'TAB'
         );
-      }
-      assert.deepEqual(state.shown, [390, 844]);
-      assert.deepEqual(params(fake, 'Target.activateTarget'), [
-        { targetId: 'TAB' },
-        { targetId: 'SEVEN' },
-      ]);
-      assert.deepEqual(params(fake, 'Browser.setWindowBounds'), [
-        { windowId: 3, bounds: { width: 490, height: 944 } },
-      ]);
-      const resized = fake.calls.findIndex(
-        (call) => call.method === 'Browser.getWindowForTarget' && call.target === 'TAB'
-      );
-      assert.ok(resized > 0);
-      assert.deepEqual(touched(fake.calls.slice(0, resized)), baseline);
-      assert.deepEqual(touched(fake.calls.slice(resized)), [
-        ['Browser.getWindowForTarget', ''],
-        ['Browser.getWindowForTarget', ''],
-        ['Target.activateTarget', ''],
-      ]);
-    });
+        assert.ok(resized > 0);
+        assert.deepEqual(touched(fake.calls.slice(0, resized), front), baseline);
+        assert.deepEqual(touched(fake.calls.slice(resized), front), [
+          ['Browser.getWindowForTarget', ''],
+          ['Browser.getWindowForTarget', ''],
+          ['Target.activateTarget', ''],
+        ]);
+      });
+    }
   }
 });
 
@@ -1286,44 +1303,47 @@ test('screenshot that draws sends the same calls as before and switches no tab',
 });
 
 test('screenshot of a stalled background tab goes past seven and back without touching it', async () => {
-  for (const refuse of [undefined, 'SEVEN']) {
-    const state = { front: 'SEVEN', captures: 0, stalls: true, refuse };
-    await withFake({ intercept: screenshotFake(state) }, async (fake, pw, home) => {
-      fake.targets.push({ targetId: 'SEVEN', url: 'https://seven.sliccy.ai/' });
-      assert.equal((await pw(['eval', '1', '--tab', 'TAB'])).code, 0);
-      const baseline = touched(fake.calls);
-      fake.calls.length = 0;
-      const result = await pw(['screenshot', '--filename=s.png', '--tab', 'TAB'], 60000);
-      const shots = fake.calls.filter((call) => call.method === 'Page.captureScreenshot');
-      assert.equal(shots.length, 2);
-      assert.ok(shots.every((call) => call.target === 'TAB'));
-      const first = fake.calls.indexOf(shots[0]);
-      assert.deepEqual(
-        probes(fake).map((call) => [fake.calls.indexOf(call) > first, call.target]),
-        [
-          [true, 'TAB'],
-          [true, 'TAB'],
-        ]
-      );
-      assert.deepEqual(touched(fake.calls.slice(0, first)), baseline);
-      assert.deepEqual(touched(fake.calls.slice(first)), [
-        ['Browser.getWindowForTarget', ''],
-        ['Browser.getWindowForTarget', ''],
-        ['Target.activateTarget', ''],
-      ]);
-      assert.deepEqual(params(fake, 'Target.activateTarget'), [
-        { targetId: 'TAB' },
-        { targetId: 'SEVEN' },
-      ]);
-      if (refuse) {
-        assert.equal(result.code, 1);
-        assert.equal(result.stderr, screenshotFront);
-        await assert.rejects(readFile(path.join(home, 's.png')), { code: 'ENOENT' });
-      } else {
-        assert.equal(result.code, 0, result.stderr);
-        assert.equal(await readFile(path.join(home, 's.png'), 'utf8'), 'shot-TAB');
-      }
-    });
+  for (const [front, url, role] of sevenFronts) {
+    assert.equal(engineRole(url), role);
+    for (const refuse of [undefined, front]) {
+      const state = { front, captures: 0, stalls: true, refuse };
+      await withFake({ intercept: screenshotFake(state) }, async (fake, pw, home) => {
+        fake.targets.push({ targetId: front, url });
+        assert.equal((await pw(['eval', '1', '--tab', 'TAB'])).code, 0);
+        const baseline = touched(fake.calls, front);
+        fake.calls.length = 0;
+        const result = await pw(['screenshot', '--filename=s.png', '--tab', 'TAB'], 60000);
+        const shots = fake.calls.filter((call) => call.method === 'Page.captureScreenshot');
+        assert.equal(shots.length, 2);
+        assert.ok(shots.every((call) => call.target === 'TAB'));
+        const first = fake.calls.indexOf(shots[0]);
+        assert.deepEqual(
+          probes(fake).map((call) => [fake.calls.indexOf(call) > first, call.target]),
+          [
+            [true, 'TAB'],
+            [true, 'TAB'],
+          ]
+        );
+        assert.deepEqual(touched(fake.calls.slice(0, first), front), baseline);
+        assert.deepEqual(touched(fake.calls.slice(first), front), [
+          ['Browser.getWindowForTarget', ''],
+          ['Browser.getWindowForTarget', ''],
+          ['Target.activateTarget', ''],
+        ]);
+        assert.deepEqual(params(fake, 'Target.activateTarget'), [
+          { targetId: 'TAB' },
+          { targetId: front },
+        ]);
+        if (refuse) {
+          assert.equal(result.code, 1);
+          assert.equal(result.stderr, screenshotFront);
+          await assert.rejects(readFile(path.join(home, 's.png')), { code: 'ENOENT' });
+        } else {
+          assert.equal(result.code, 0, result.stderr);
+          assert.equal(await readFile(path.join(home, 's.png'), 'utf8'), 'shot-TAB');
+        }
+      });
+    }
   }
 });
 

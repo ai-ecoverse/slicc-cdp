@@ -1516,8 +1516,7 @@ pub(crate) fn seven_origin(url: &str) -> bool {
     if label.is_empty() || label.contains('.') {
         return false;
     }
-    let seven = &slicc_browsers::catalog().seven;
-    if !seven.is_seven_label(label) {
+    if !cdp_client::protected::seven_ui_label(label) {
         return false;
     }
     let mut chars = label.chars();
@@ -4062,5 +4061,103 @@ mod tests {
         ] {
             assert!(!seven_origin(url), "{url}");
         }
+    }
+
+    #[test]
+    fn ntfy_stays_a_seven_origin_though_the_engine_classes_it_slicc() {
+        let engine = slicc_browsers::engine::Engine::embedded().unwrap();
+        assert_eq!(engine.url_class("https://ntfy.sliccy.ai/").role, slicc_browsers::engine::Role::Slicc);
+        for (url, seven) in [
+            ("https://ntfy.sliccy.ai/", true),
+            ("https://ntfy.sliccy.ai", true),
+            ("https://ntfy.sliccy.ai:443/", true),
+            ("https://NTFY.SLICCY.AI/", true),
+            ("HTTPS://NTFY.SLICCY.AI/", true),
+            ("https://Ntfy.Sliccy.Ai/alerts/json?poll=1#top", true),
+            ("https://ntfy.sliccy.ai./", false),
+            ("https://NTFY.SLICCY.AI./", false),
+            ("https://ntfy.sliccy.ai:8443/", false),
+            ("http://ntfy.sliccy.ai/", false),
+            ("http://ntfy.sliccy.ai:443/", false),
+            ("https://user@ntfy.sliccy.ai/", true),
+            ("https://user:secret@ntfy.sliccy.ai/", true),
+            ("https://:secret@ntfy.sliccy.ai/", true),
+            ("https://@ntfy.sliccy.ai/", true),
+            ("https://seven.sliccy.ai@ntfy.sliccy.ai/", true),
+            ("https://ntfy2.sliccy.ai/", true),
+            ("https://vault-ntfy.sliccy.ai/", false),
+            ("https://x.ntfy.sliccy.ai/", false),
+            ("https://ntfy.sliccy.ai../", false),
+            ("https://ntfy.sliccy.ai/os/", true),
+            ("https://ntfy.sliccy.ai/os/inbox", true),
+            ("https://ntfy.sliccy.ai/os/callback.html", true),
+            ("http://ntfy.sliccy.ai:8080/os/x", false),
+            ("https://ntfy.sliccy.ai/alerts", true),
+            ("https://user@ntfy.sliccy.ai/os/x", true),
+            ("https://ntfy2.sliccy.ai/os/x", true),
+        ] {
+            assert_eq!(seven_origin(url), seven, "{url:?}");
+        }
+    }
+
+    #[test]
+    fn list_json_shows_an_ntfy_tab_under_seven_tabs_with_seven_open_and_its_tier() {
+        let engine = slicc_browsers::engine::Engine::embedded().unwrap();
+        assert_eq!(engine.url_class("https://ntfy.sliccy.ai/alerts").role, slicc_browsers::engine::Role::Slicc);
+        let version = |port: u16| HttpResult::Response {
+            status: 200,
+            body: format!(r#"{{"Browser":"Chrome/154.0.8037.98","User-Agent":"Mozilla/5.0 Chrome/154.0.8037.98","webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/q"}}"#),
+        };
+        let http = |url: &str| -> HttpResult {
+            match url {
+                "http://127.0.0.1:9401/json/version" => version(9401),
+                "http://127.0.0.1:9402/json/version" => version(9402),
+                "http://127.0.0.1:9401/json/list" => HttpResult::Response {
+                    status: 200,
+                    body: r#"[{"id":"NTFY","type":"page","url":"https://ntfy.sliccy.ai/alerts?topic=NTFY-SECRET#NTFY-SECRET","title":"NTFY-SECRET-TITLE"},{"id":"NTFYPORT","type":"page","url":"https://ntfy.sliccy.ai:8443/x?k=NTFY-SECRET","title":"NTFY-SECRET-TITLE"},{"id":"P1","type":"page","url":"https://example.com/one","title":"one"}]"#.to_string(),
+                },
+                "http://127.0.0.1:9402/json/list" => HttpResult::Response {
+                    status: 200,
+                    body: r#"[{"id":"V1","type":"page","url":"https://vault.sliccy.ai/k","title":"VAULT-TITLE"},{"id":"P2","type":"page","url":"https://example.com/two","title":"two"}]"#.to_string(),
+                },
+                _ => HttpResult::Transport,
+            }
+        };
+        let output = run_scoped(
+            &list_invocation(None, true),
+            None,
+            HostOs::Linux,
+            None,
+            None,
+            None,
+            "",
+            false,
+            false,
+            &http,
+            &|_path| None,
+            &|_path| Vec::new(),
+            &[9401, 9402],
+            &[],
+        );
+        assert_eq!(output.code, 0, "{}", output.stderr);
+        assert!(!output.stdout.contains("NTFY-SECRET"), "{}", output.stdout);
+        assert!(!output.stdout.contains("NTFYPORT"), "{}", output.stdout);
+        assert!(!output.stdout.contains("vault.sliccy.ai"), "{}", output.stdout);
+        let actual: Value = serde_json::from_str(output.stdout.trim()).unwrap();
+        let entries = actual["entries"].as_array().unwrap();
+        let entry = |port: &str| entries.iter().find(|entry| entry["endpoint"]["cdp"] == format!("http://127.0.0.1:{port}")).unwrap();
+        let tiers = &slicc_browsers::catalog().rank.tiers;
+        assert_ne!(tiers.seven_open, tiers.endpoint);
+        let ntfy = entry("9401");
+        assert_eq!(ntfy["endpoint"]["sevenOpen"], true);
+        assert_eq!(ntfy["tier"], tiers.seven_open);
+        assert_eq!(ntfy["endpoint"]["sevenTabs"], json!([{"id":"NTFY","url":"https://ntfy.sliccy.ai","title":"https://ntfy.sliccy.ai"}]));
+        assert_eq!(ntfy["endpoint"]["tabs"], json!([{"id":"P1","url":"https://example.com/one","title":"one"}]));
+        let vault = entry("9402");
+        assert_eq!(vault["endpoint"]["sevenOpen"], false);
+        assert_eq!(vault["tier"], tiers.endpoint);
+        assert!(vault["endpoint"]["sevenTabs"].as_array().unwrap().is_empty());
+        assert_eq!(vault["endpoint"]["tabs"], json!([{"id":"P2","url":"https://example.com/two","title":"two"}]));
+        assert_eq!(entries.iter().position(|entry| entry == ntfy), Some(0));
     }
 }
