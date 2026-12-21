@@ -107,6 +107,19 @@ fn neither_a_current_nor_a_future_world_name_confines_a_binding() {
 }
 
 #[test]
+fn an_empty_world_name_is_refused_like_every_other_binding_form() {
+    let (mut cdp, _, s, sent) = subscription_seed();
+    for params in [
+        json!({"name":"probe","executionContextName":""}),
+        json!({"name":"probe","executionContextId":8,"executionContextName":""}),
+    ] {
+        assert_eq!(cdp.call("Runtime.addBinding", params.clone(), Some(&s)).unwrap_err(), super::PERSISTENT, "call: {params}");
+        assert_eq!(cdp.notify("Runtime.addBinding", params.clone(), Some(&s)).unwrap_err(), super::PERSISTENT, "notify: {params}");
+        assert_binding_never_sent(&mut cdp, &s, &sent, params);
+    }
+}
+
+#[test]
 fn ordinary_debugger_delivers_replay_pauses_and_cleanup() {
     let (mut cdp, _, s, sent) = subscription_seed();
     let prior = cdp.events.len();
