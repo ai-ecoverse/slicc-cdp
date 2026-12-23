@@ -81,6 +81,6 @@
     "@biomejs/biome": "2.6.11",
     "lefthook": "2.3.3",
     "semantic-release": "26.0.2",
-    "ws": "8.23.2"
+    "ws": "8.23.3"
   }
 }
