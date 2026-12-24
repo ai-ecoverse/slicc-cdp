@@ -134,7 +134,7 @@ test('an ordinary teardown delivered after the independent observer sample count
     }),
     commit(frame)
   );
-  assert.equal(witnessCheck.withheld(), false);
+  assert.deepEqual(witnessCheck.leaked(), ['Runtime.executionContextDestroyed']);
   const { documents, windows, observerCommits, clientCommits } = witness.failure(row);
   assert.deepEqual(documents, [{ commit: -1, observedAt: 2, start: 2 }]);
   assert.deepEqual(
@@ -186,7 +186,7 @@ test('the witness keeps the raw window and marks only the delayed ordinary realm
     witness
       .failure(row)
       .windows[0].events.map(({ index, method, counted }) => [index, method, counted]);
-  assert.equal(measured.withheld(), true);
+  assert.deepEqual(measured.leaked(), []);
   assert.deepEqual(marked(), [[1, 'Runtime.executionContextCreated', false]]);
   client.events.push(
     event('Runtime.executionContextDestroyed', {
@@ -194,7 +194,7 @@ test('the witness keeps the raw window and marks only the delayed ordinary realm
       executionContextUniqueId: 'prior',
     })
   );
-  assert.equal(measured.withheld(), false);
+  assert.deepEqual(measured.leaked(), ['Runtime.executionContextDestroyed']);
   assert.deepEqual(marked(), [
     [1, 'Runtime.executionContextCreated', false],
     [3, 'Runtime.executionContextDestroyed', true],
@@ -210,7 +210,7 @@ test('the network-failure indices cover the raw evaluated interval, not only the
     commit(frame)
   );
   const measured = await measure(client, frame);
-  assert.equal(measured.withheld(), false);
+  assert.deepEqual(measured.leaked(), ['Debugger.scriptParsed']);
   const [window] = witness.failure(row).windows;
   assert.deepEqual([window.start, window.end], [0, 3]);
   assert.deepEqual(
@@ -264,8 +264,8 @@ test('the record uses the evaluated slices, not all later events on a reused ses
     event('Runtime.consoleAPICalled', {}, 'other'),
     event('Network.loadingFailed', { requestId: 'req', errorText: frame.unreachableUrl })
   );
-  assert.equal(first.withheld(), true);
-  const result = { preEnabledEventsWithheld: true };
+  assert.deepEqual(first.leaked(), []);
+  const result = { preEnabledEventsWithheld: true, diagnostics: {} };
   let reads = 0;
   await reloadChecks({
     client,
@@ -286,11 +286,14 @@ test('the record uses the evaluated slices, not all later events on a reused ses
     unsupported: new Set(),
   });
   assert.equal(result.preEnabledEventsWithheld, false);
+  assert.deepEqual(result.diagnostics.leakedEvents, {
+    preEnabledEventsWithheld: { reload: ['Log.entryAdded'] },
+  });
   client.events.push(event('DOM.documentUpdated', {}));
   const stickyStart = client.events.length;
   client.events.push(commit(frame));
   const sticky = await measure(client, frame, stickyStart);
-  assert.equal(sticky.withheld(), true);
+  assert.deepEqual(sticky.leaked(), []);
   const record = witness.failure(row);
   assert.equal(record.reloadStart, 3);
   assert.deepEqual(
