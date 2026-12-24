@@ -127,18 +127,18 @@ async function verdicts(run) {
   return out;
 }
 
-test('the stricter selection binds only to the published slicc-browsers 1.85.0 error-page and selection bytes', () => {
+test('the stricter selection binds only to the published slicc-browsers 1.85.1 error-page and selection bytes', () => {
   const source = readFileSync(new URL(documentProbe), 'utf8');
   assert.deepEqual(loadedBefore, []);
   assert.deepEqual([...attributedModules], [documentProbe]);
   requireAttribution();
-  assert.equal(published.version, '1.85.0');
+  assert.equal(published.version, '1.85.1');
   assert.equal(digest(source), published.protectedErrorPage);
   assert.equal(attributed(source), source);
   assert.equal(digest(readFileSync(new URL(verbatimURL))), published.documentEvents);
   for (const changed of [`${source}\n`, source.replace('const events', 'let events')]) {
     assert.notEqual(changed, source);
-    assert.throws(() => attributed(changed), /not the published slicc-browsers 1\.85\.0 file/);
+    assert.throws(() => attributed(changed), /not the published slicc-browsers 1\.85\.1 file/);
   }
 });
 
@@ -202,18 +202,20 @@ test('upstream: observer sees the error commit while ordinary context teardown i
     return { client, measurement };
   };
   assert.deepEqual(
-    await verdicts(async (runner) => (await start(runner, false)).measurement.withheld()),
+    await verdicts(
+      async (runner) => (await start(runner, false)).measurement.leaked().length === 0
+    ),
     { upstream: true, current: false }
   );
   assert.deepEqual(
-    await verdicts(async (runner) => (await start(runner, true)).measurement.withheld()),
+    await verdicts(async (runner) => (await start(runner, true)).measurement.leaked().length === 0),
     { upstream: true, current: true }
   );
   for (const runner of [upstreamRunner, current]) {
     const { client, measurement } = await start(runner, true);
     assert.equal(measurement.persistentWithheld(), 'not-supported');
     client.events.push(event('Runtime.consoleAPICalled', { executionContextId: 43 }));
-    assert.equal(measurement.withheld(), false);
+    assert.notDeepEqual(measurement.leaked(), []);
   }
 });
 
@@ -315,7 +317,7 @@ async function withheld(runner, { events, sample, observed }) {
   const client = { events: events.slice(0, sample) };
   const measurement = await measure(runner, client, [...observed], errorDocument);
   client.events.push(...events.slice(sample));
-  return measurement.withheld();
+  return measurement.leaked().length === 0;
 }
 
 const at = (record, index, e) => {
@@ -569,7 +571,7 @@ test('a sealed-to-sealed reload counts unresolved content before its commit', as
       },
     };
     let reads = 0;
-    const result = { preEnabledEventsWithheld: true };
+    const result = { preEnabledEventsWithheld: true, diagnostics: {} };
     await runner.reloadChecks({
       client,
       session: 'client',
@@ -746,7 +748,7 @@ test('upstream: explicit sealed evidence and unresolved content cannot be cleare
   });
 });
 
-test('the sealed-attach and failed-read probes bind only to the published 1.85.0 bytes and the stricter selection', () => {
+test('the sealed-attach and failed-read probes bind only to the published 1.85.1 bytes and the stricter selection', () => {
   const attribution = new URL('./document-attribution.mjs', import.meta.url).href;
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
@@ -771,7 +773,7 @@ test('the sealed-attach and failed-read probes bind only to the published 1.85.0
     assert.equal(attributed(source, probe), source);
     assert.throws(
       () => attributed(`${source}\n`, probe),
-      /not the published slicc-browsers 1\.85\.0 file/
+      /not the published slicc-browsers 1\.85\.1 file/
     );
   }
   assert.throws(
