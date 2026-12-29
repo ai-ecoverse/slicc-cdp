@@ -47,7 +47,14 @@ export function mousePage(vendor = 'Google Inc.') {
   const pad = new Element('pad');
   const src = new Element('src', pad);
   const dst = new Element('dst', pad);
+  const field = new Field('field', pad);
+  Object.assign(field, { type: 'text', value: 'typed' });
+  const commands = [];
   const document = {
+    execCommand: (command, _ui, text) => {
+      commands.push([command, document.activeElement.id, ...(text === undefined ? [] : [text])]);
+      return true;
+    },
     activeElement: pad,
     body: pad,
     documentElement: pad,
@@ -85,5 +92,5 @@ export function mousePage(vendor = 'Google Inc.') {
   const send = (type, params, target = document.elementFromPoint(params.x, params.y)) => {
     target.dispatchEvent(new Event(type, { ...params, isTrusted: true }));
   };
-  return { events, evaluate, send, pad, src, dst, document, cancelled, activated };
+  return { events, evaluate, send, pad, src, dst, field, document, commands, cancelled, activated };
 }

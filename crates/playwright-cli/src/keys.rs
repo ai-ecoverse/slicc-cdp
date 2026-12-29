@@ -294,6 +294,16 @@ pub fn mac_commands(code: &str, modifiers: &[String]) -> Vec<String> {
     MAC_COMMANDS.iter().find(|(name, _)| *name == shortcut).map(|(_, commands)| commands.iter().map(|command| command.to_string()).collect()).unwrap_or_default()
 }
 
+pub fn editing_command(code: &str, modifiers: i64, mac: bool) -> Option<&'static str> {
+    let main = if mac { 4 } else { 2 };
+    match code {
+        "KeyA" if modifiers == main => Some("selectAll"),
+        "KeyZ" if modifiers == main => Some("undo"),
+        "KeyZ" if modifiers == main | 8 => Some("redo"),
+        _ => None,
+    }
+}
+
 pub fn mask(modifiers: &[String]) -> i64 {
     MODIFIERS.iter().enumerate().filter(|(_, name)| modifiers.iter().any(|held| held == *name)).fold(0, |mask, (bit, _)| mask | 1 << bit)
 }

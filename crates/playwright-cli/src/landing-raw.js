@@ -77,7 +77,8 @@
   unplain(args, target, send, button, reach) {
     const down = send('keydown');
     if (down) {
-      if (args.key === 'Tab') this.tab(args, target, reach);
+      if (args.command && reach.editable(target)) document.execCommand(args.command);
+      else if (args.key === 'Tab') this.tab(args, target, reach);
       else if (args.key === 'Enter' && button) target.click();
     }
     if (args.phase === 'down') return;
@@ -134,7 +135,7 @@
       typed || enter || /^(Backspace|Delete|Escape|Alt|Control|Meta|Shift)$/.test(args.key);
     if ((enter && button) || space || !plain) {
       if (!untrusted) return 'unsupported';
-      this.unplain(args, target, send, button, { owner, focusable });
+      this.unplain(args, target, send, button, { owner, focusable, editable });
       return 'pressed';
     }
     down();

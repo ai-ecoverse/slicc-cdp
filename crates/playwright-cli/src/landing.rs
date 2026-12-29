@@ -79,6 +79,17 @@ pub struct Keyed<'k> {
     pub code: &'k str,
     pub text: Option<&'k str>,
     pub modifiers: i64,
+    pub command: Option<&'static str>,
+}
+
+impl Keyed<'_> {
+    fn args(&self) -> Value {
+        let mut args = json!({ "key": self.key, "code": self.code, "text": self.text, "modifiers": self.modifiers });
+        if let Some(command) = self.command {
+            args["command"] = json!(command);
+        }
+        args
+    }
 }
 
 pub type Trusted<'t> = &'t mut dyn FnMut(&mut Cdp) -> Result<(), String>;
@@ -366,7 +377,7 @@ pub fn key(cdp: &mut Cdp, scope: &Scope, keyed: &Keyed, trusted: Trusted) -> Res
         return forward(cdp, scope, &context, "press", None, trusted);
     }
     let kinds = ["keydown"];
-    let args = json!({ "key": keyed.key, "code": keyed.code, "text": keyed.text, "modifiers": keyed.modifiers });
+    let args = keyed.args();
     if landed(cdp, scope, &context, &kinds, trusted)? || mode(cdp, scope, &context, "key", args)? == "pressed" {
         return Ok(());
     }
@@ -416,8 +427,10 @@ pub fn stroke(cdp: &mut Cdp, scope: &Scope, stroke: &Stroke, trusted: Trusted) -
     if landed(cdp, scope, &context, &kinds, trusted)? {
         return Ok(());
     }
-    let keyed = &stroke.keyed;
-    let args = json!({ "key": keyed.key, "code": keyed.code, "text": keyed.text, "modifiers": keyed.modifiers, "phase": phase, "repeat": stroke.repeat, "location": stroke.location });
+    let mut args = stroke.keyed.args();
+    args["phase"] = json!(phase);
+    args["repeat"] = json!(stroke.repeat);
+    args["location"] = json!(stroke.location);
     match mode(cdp, scope, &context, "key", args)?.as_str() {
         "pressed" => Ok(()),
         "frame" => Err(FOCUS_REFUSAL.to_string()),
