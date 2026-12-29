@@ -1,4 +1,5 @@
 use crate::cdp::{self, Cdp};
+use crate::keys;
 use crate::landing::{self, Anchor, Gesture, Scope};
 use crate::net::base64_decode;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -965,10 +966,12 @@ pub fn type_text(cdp: &mut Cdp, session: &str, text: &str) -> Result<(), String>
 }
 
 pub fn press_key(cdp: &mut Cdp, session: &str, key: &str) -> Result<(), String> {
-    let (key_name, code, _, text, modifiers) = key_info(key);
-    let keyed = landing::Keyed { key: &key_name, code: &code, text: text.as_deref(), modifiers };
+    let mac = platform_dependent(&key_info(key, false)?, key) && crate::input::mac(cdp);
+    let chord = key_info(key, mac)?;
+    let command = keys::editing_command(&chord.code, chord.modifiers, mac);
+    let keyed = landing::Keyed { key: &chord.key, code: &chord.code, text: chord.text.as_deref(), modifiers: chord.modifiers, command };
     keyed_in(cdp, session, |cdp, scope, input| {
-        landing::key(cdp, scope, &keyed, &mut |cdp| dispatch_key(cdp, input, key))
+        landing::key(cdp, scope, &keyed, &mut |cdp| dispatch_key(cdp, input, &chord, command.filter(|_| mac)))
     })
 }
 
@@ -988,8 +991,8 @@ fn keyed_in(
     body(cdp, &page, session)
 }
 
-fn dispatch_key(cdp: &mut Cdp, session: &str, key: &str) -> Result<(), String> {
-    let (key_name, code, vk, text, modifiers) = key_info(key);
+fn dispatch_key(cdp: &mut Cdp, session: &str, chord: &Chord, command: Option<&str>) -> Result<(), String> {
+    let Chord { key: key_name, code, vk, text, modifiers } = chord;
     let mut down = json!({
         "type": "keyDown",
         "key": key_name,
@@ -997,7 +1000,10 @@ fn dispatch_key(cdp: &mut Cdp, session: &str, key: &str) -> Result<(), String> {
         "windowsVirtualKeyCode": vk,
         "modifiers": modifiers,
     });
-    if let Some(text) = text {
+    if let Some(command) = command {
+        down["type"] = json!("rawKeyDown");
+        down["commands"] = json!([command]);
+    } else if let Some(text) = text {
         down["text"] = json!(text);
     }
     cdp.call_for("Input.dispatchKeyEvent", down, Some(session), landing::INPUT_WAIT)?;
@@ -1102,24 +1108,45 @@ fn first_selector(selector: &str) -> &str {
     selector.split(',').next().unwrap_or(selector).trim()
 }
 
-fn key_info(raw: &str) -> (String, String, i64, Option<String>, i64) {
-    let mut modifiers = 0i64;
-    let mut key = raw.to_string();
-    if raw.contains('+') {
-        let mut parts: Vec<&str> = raw.split('+').collect();
-        if let Some(last) = parts.pop() {
-            for part in parts {
-                modifiers |= match part {
-                    "Alt" | "Option" => 1,
-                    "Control" | "Ctrl" => 2,
-                    "Meta" | "Command" | "Cmd" => 4,
-                    "Shift" => 8,
-                    _ => 0,
-                };
-            }
-            key = last.to_string();
-        }
+struct Chord {
+    key: String,
+    code: String,
+    vk: i64,
+    text: Option<String>,
+    modifiers: i64,
+}
+
+pub fn check_chord(raw: &str) -> Result<(), String> {
+    key_info(raw, false).map(|_| ())
+}
+
+fn platform_dependent(chord: &Chord, raw: &str) -> bool {
+    raw.split('+').any(|part| part == "ControlOrMeta") || (chord.modifiers & 6 != 0 && matches!(chord.code.as_str(), "KeyA" | "KeyZ"))
+}
+
+fn split_chord(raw: &str) -> (Option<&str>, &str) {
+    if raw == "+" {
+        return (None, raw);
     }
+    if let Some(held) = raw.strip_suffix("++") {
+        return (Some(held), "+");
+    }
+    raw.rsplit_once('+').map_or((None, raw), |(held, key)| (Some(held), key))
+}
+
+fn key_info(raw: &str, mac: bool) -> Result<Chord, String> {
+    let (held, last) = split_chord(raw);
+    let mut modifiers = 0i64;
+    for part in held.into_iter().flat_map(|held| held.split('+')) {
+        modifiers |= match keys::smart(part, mac) {
+            "Alt" | "Option" => 1,
+            "Control" | "Ctrl" => 2,
+            "Meta" | "Command" | "Cmd" => 4,
+            "Shift" => 8,
+            _ => return Err(format!("Error: Unknown modifier: \"{part}\" in \"{raw}\". Use Alt, Option, Control, Ctrl, Meta, Command, Cmd, Shift or ControlOrMeta.\n")),
+        };
+    }
+    let mut key = keys::smart(last, mac).to_string();
     let (code, vk, text) = match key.as_str() {
         "Enter" => ("Enter".to_string(), 13, Some("\r".to_string())),
         "Tab" => ("Tab".to_string(), 9, Some("\t".to_string())),
@@ -1159,7 +1186,7 @@ fn key_info(raw: &str) -> (String, String, i64, Option<String>, i64) {
     if key == "Space" {
         key = " ".to_string();
     }
-    (key, code, vk, text, modifiers)
+    Ok(Chord { key, code, vk, text, modifiers })
 }
 
 const CLEAR_FOCUSABLE: &str = "function() { const emit = () => this.dispatchEvent(new Event('input', { bubbles: true })); if (this.isContentEditable) { this.textContent = ''; return true; } if ('value' in this) { this.value = ''; emit(); return true; } return false; }";
@@ -1871,7 +1898,7 @@ pub fn lookup_ref<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{await_child_commits, cdp_error_response, committed_frame_url, frame_display_url, frame_tree, is_internal, mime_from_name, navigation_commits, upload_call_args, upload_entry, validate_upload_path, MAX_UPLOAD_BYTES};
+    use super::{check_chord, key_info, platform_dependent, await_child_commits, cdp_error_response, committed_frame_url, frame_display_url, frame_tree, is_internal, mime_from_name, navigation_commits, upload_call_args, upload_entry, validate_upload_path, MAX_UPLOAD_BYTES};
     use crate::cdp::{Cdp, Transport};
     use crate::snapshot::FrameRec;
     use serde_json::{json, Value};
@@ -2168,6 +2195,50 @@ mod tests {
     fn upload_entry_accepts_exactly_max_size() {
         let data = vec![0u8; MAX_UPLOAD_BYTES];
         assert!(upload_entry("exact.bin", &data).is_ok());
+    }
+
+    #[test]
+    fn chords_split_at_the_last_key_and_a_literal_plus_is_a_key() {
+        for (raw, key, modifiers) in [
+            ("a", "a", 0),
+            ("+", "+", 0),
+            ("Shift++", "+", 8),
+            ("Control+=", "=", 2),
+            ("Control+Shift++", "+", 10),
+            ("Option+Ctrl+Cmd+Shift+Enter", "Enter", 15),
+            ("Alt+Control+Command+Tab", "Tab", 7),
+            ("Meta+Esc", "Escape", 4),
+        ] {
+            let chord = key_info(raw, false).unwrap();
+            assert_eq!((chord.key.as_str(), chord.modifiers), (key, modifiers), "{raw}");
+        }
+    }
+
+    #[test]
+    fn control_or_meta_follows_the_browser_platform() {
+        for (raw, linux, mac) in [("ControlOrMeta+a", 2, 4), ("ControlOrMeta+Shift+z", 10, 12), ("Shift+ControlOrMeta++", 10, 12)] {
+            assert_eq!(key_info(raw, false).unwrap().modifiers, linux, "{raw}");
+            assert_eq!(key_info(raw, true).unwrap().modifiers, mac, "{raw}");
+        }
+        assert_eq!(key_info("ControlOrMeta", false).unwrap().key, "Control");
+        assert_eq!(key_info("ControlOrMeta", true).unwrap().key, "Meta");
+    }
+
+    #[test]
+    fn an_unknown_modifier_is_named() {
+        for (raw, bad) in [("Hyper+a", "Hyper"), ("Shift+ctrl+a", "ctrl"), ("a+b", "a"), ("+a", ""), ("++", ""), ("Shift+++", "")] {
+            assert_eq!(
+                check_chord(raw).unwrap_err(),
+                format!("Error: Unknown modifier: \"{bad}\" in \"{raw}\". Use Alt, Option, Control, Ctrl, Meta, Command, Cmd, Shift or ControlOrMeta.\n")
+            );
+        }
+    }
+
+    #[test]
+    fn only_chords_that_differ_by_platform_ask_for_it() {
+        for (raw, expected) in [("a", false), ("Shift+a", false), ("Control+c", false), ("Control+a", true), ("Meta+Shift+Z", true), ("ControlOrMeta+c", true), ("ControlOrMeta", true)] {
+            assert_eq!(platform_dependent(&key_info(raw, false).unwrap(), raw), expected, "{raw}");
+        }
     }
 
     #[test]

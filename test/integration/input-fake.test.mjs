@@ -292,6 +292,73 @@ test('macOS browsers get editing commands and ControlOrMeta resolves to Meta', a
   });
 });
 
+test('press sends the platform modifier, and select all, undo and redo as macOS commands', async () => {
+  const chords = [
+    'ControlOrMeta+a',
+    'ControlOrMeta+z',
+    'ControlOrMeta+Shift+z',
+    'Meta+a',
+    'Meta+c',
+  ];
+  const seen = async (agent) => {
+    let events;
+    await withFake({ agent }, async (fake, pw) => {
+      for (const key of chords) {
+        const result = await pw(['press', key]);
+        assert.equal(result.code, 0, result.stderr);
+        assert.equal(result.stdout, `Pressed ${key}\n`);
+      }
+      const sentKeys = params(fake, 'Input.dispatchKeyEvent');
+      assert.equal(sentKeys.length, chords.length * 2);
+      assert.ok(sentKeys.every((event, index) => index % 2 === 0 || event.type === 'keyUp'));
+      events = sentKeys
+        .filter((_, index) => index % 2 === 0)
+        .map(({ type, code, modifiers, text, commands }) => [
+          type,
+          code,
+          modifiers,
+          text,
+          commands,
+        ]);
+    });
+    return events;
+  };
+  assert.deepEqual(await seen('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)'), [
+    ['rawKeyDown', 'KeyA', 4, undefined, ['selectAll']],
+    ['rawKeyDown', 'KeyZ', 4, undefined, ['undo']],
+    ['rawKeyDown', 'KeyZ', 12, undefined, ['redo']],
+    ['rawKeyDown', 'KeyA', 4, undefined, ['selectAll']],
+    ['keyDown', 'KeyC', 4, 'c', undefined],
+  ]);
+  assert.deepEqual(await seen(undefined), [
+    ['keyDown', 'KeyA', 2, 'a', undefined],
+    ['keyDown', 'KeyZ', 2, 'z', undefined],
+    ['keyDown', 'KeyZ', 10, 'z', undefined],
+    ['keyDown', 'KeyA', 4, 'a', undefined],
+    ['keyDown', 'KeyC', 4, 'c', undefined],
+  ]);
+});
+
+test('press takes a literal plus as the last key', async () => {
+  await withFake({}, async (fake, pw) => {
+    for (const key of ['+', 'Shift++', 'Control+=']) {
+      const result = await pw(['press', key]);
+      assert.equal(result.code, 0, result.stderr);
+    }
+    assert.deepEqual(
+      params(fake, 'Input.dispatchKeyEvent')
+        .filter((event) => event.type === 'keyDown')
+        .map((event) => [event.key, event.modifiers]),
+      [
+        ['+', 0],
+        ['+', 8],
+        ['=', 2],
+      ]
+    );
+    assert.equal(sent(fake, 'Browser.getVersion').length, 0);
+  });
+});
+
 test('mouse commands keep the pointer, buttons and held modifiers between invocations', async () => {
   await withFake({}, async (fake, pw) => {
     const steps = [
@@ -982,6 +1049,14 @@ test('argument errors match Microsoft before any browser is touched', async () =
       ],
       [['keydown'], "error: 'key' argument: expected string, received undefined\n"],
       [['keyup', 'Shift+a'], 'Error: Unknown key: "Shift+a"\n'],
+      [
+        ['press', 'Hyper+a'],
+        'Error: Unknown modifier: "Hyper" in "Hyper+a". Use Alt, Option, Control, Ctrl, Meta, Command, Cmd, Shift or ControlOrMeta.\n',
+      ],
+      [
+        ['press', 'Shift+ctrl+a'],
+        'Error: Unknown modifier: "ctrl" in "Shift+ctrl+a". Use Alt, Option, Control, Ctrl, Meta, Command, Cmd, Shift or ControlOrMeta.\n',
+      ],
       [
         ['mousedown', 'back'],
         'Invalid arguments for tool "browser_mouse_down":\n\u2716 Invalid option: expected one of "left"|"right"|"middle"\n  \u2192 at button\n',

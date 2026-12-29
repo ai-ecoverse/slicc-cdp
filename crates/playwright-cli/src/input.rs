@@ -181,6 +181,7 @@ fn drop_data(invocation: &Invocation) -> Result<Vec<(String, String)>, String> {
 pub fn precheck(command: &str, invocation: &Invocation) -> Option<String> {
     let checked = match command {
         "keydown" | "keyup" => key_name(invocation).map(|_| ()),
+        "press" => invocation.positionals.first().map_or(Ok(()), |key| browser::check_chord(key)),
         "mousemove" => numbers(invocation, ["x", "y"]).map(|_| ()),
         "mousewheel" => numbers(invocation, ["dx", "dy"]).map(|_| ()),
         "resize" => sizes(invocation).map(|_| ()),
@@ -389,7 +390,7 @@ fn describe(name: &str, modifiers: &[String]) -> Result<Key, String> {
     Ok(key)
 }
 
-fn mac(cdp: &mut Cdp) -> bool {
+pub(crate) fn mac(cdp: &mut Cdp) -> bool {
     cdp.call("Browser.getVersion", json!({}), None).ok().and_then(|version| version.get("userAgent").and_then(Value::as_str).map(|agent| agent.contains("Macintosh"))).unwrap_or(false)
 }
 
@@ -420,7 +421,7 @@ fn key_down(cdp: &mut Cdp, session: &str, raw: &str, pointer: &mut Pointer) -> R
         "location": key.location,
         "isKeypad": key.location == keys::KEYPAD,
     });
-    let stroke = stroke(&key, next.modifiers_mask(), false, repeat);
+    let stroke = stroke(&key, next.modifiers_mask(), false, repeat, keys::editing_command(&key.code, next.modifiers_mask(), mac));
     let scope = delivery.scope();
     let result = landing::stroke(cdp, &scope, &stroke, &mut |cdp| dispatch_key(cdp, &delivery.input, &params));
     delivery::release(cdp, delivery);
@@ -447,7 +448,7 @@ fn key_up(cdp: &mut Cdp, session: &str, raw: &str, pointer: &mut Pointer) -> Res
         "location": key.location,
         "isKeypad": key.location == keys::KEYPAD,
     });
-    let stroke = stroke(&key, next.modifiers_mask(), true, false);
+    let stroke = stroke(&key, next.modifiers_mask(), true, false, None);
     let scope = delivery.scope();
     let result = landing::stroke(cdp, &scope, &stroke, &mut |cdp| dispatch_key(cdp, &delivery.input, &params));
     delivery::release(cdp, delivery);
@@ -456,9 +457,9 @@ fn key_up(cdp: &mut Cdp, session: &str, raw: &str, pointer: &mut Pointer) -> Res
     Ok(code(&format!("await page.keyboard.up({});", quoted(raw))))
 }
 
-fn stroke(key: &Key, modifiers: i64, up: bool, repeat: bool) -> landing::Stroke<'_> {
+fn stroke<'k>(key: &'k Key, modifiers: i64, up: bool, repeat: bool, command: Option<&'static str>) -> landing::Stroke<'k> {
     let text = Some(key.text.as_str()).filter(|text| !text.is_empty());
-    landing::Stroke { keyed: landing::Keyed { key: &key.key, code: &key.code, text, modifiers }, up, repeat, location: key.location }
+    landing::Stroke { keyed: landing::Keyed { key: &key.key, code: &key.code, text, modifiers, command }, up, repeat, location: key.location }
 }
 
 fn dispatch_key(cdp: &mut Cdp, session: &str, params: &Value) -> Result<(), String> {

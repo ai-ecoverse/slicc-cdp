@@ -144,11 +144,23 @@ test('the page itself says it cannot be trusted, and takes one press and release
   }
 });
 
-async function withKeys(body) {
+const keyReply = (agent, message, send) => {
+  const reply = (result) => {
+    send({ id: message.id, sessionId: message.sessionId, result });
+    return true;
+  };
+  if (agent && message.method === 'Browser.getVersion')
+    return reply({ product: 'Sliccy/1.0', userAgent: agent });
+  if (message.params?.expression?.startsWith('(() => { let e = document.activeElement'))
+    return reply({ result: { type: 'object', subtype: 'null', value: null } });
+  return false;
+};
+
+async function withKeys(body, agent) {
   const view = mousePage('Apple Computer, Inc.');
   const landing = (message, send) => {
     if (!message.params?.expression?.includes("Symbol.for('slicc-landing')")) {
-      return unknownLocation(message, send);
+      return keyReply(agent, message, send) || unknownLocation(message, send);
     }
     const value = view.evaluate(message.params.expression);
     send({ id: message.id, sessionId: message.sessionId, result: { result: { value } } });
@@ -159,11 +171,11 @@ async function withKeys(body) {
   try {
     const cwd = await pw.fresh();
     assert.equal((await pw.playwright(['open', 'http://example.test/page'], cwd)).code, 0);
-    const press = async (key) => {
-      const result = await pw.playwright(['press', key], cwd);
-      assert.equal(result.code, 0, `${key}: ${result.stderr}`);
+    const send = async (command, key) => {
+      const result = await pw.playwright([command, key], cwd);
+      assert.equal(result.code, 0, `${command} ${key}: ${result.stderr}`);
     };
-    await body(view, press);
+    await body(view, (key) => send('press', key), send);
     assert.deepEqual(input(fake), []);
   } finally {
     await pw.close();
@@ -202,4 +214,62 @@ test('Enter and Space activate a focused button once, unless the page cancels th
     await press('Space');
     assert.equal(view.activated.length, 2);
   });
+});
+
+const MAC =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/26.0 Safari/605.1.15';
+const LINUX = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 Version/26.0 Safari/605.1.15';
+
+for (const [agent, main, other, held] of [
+  [MAC, 'Meta', 'Control', 'metaKey'],
+  [LINUX, 'Control', 'Meta', 'ctrlKey'],
+  [undefined, 'Control', 'Meta', 'ctrlKey'],
+]) {
+  test(`select all, undo and redo run in the focused field with ${main} on ${agent}`, async () => {
+    await withKeys(async (view, press, send) => {
+      view.document.activeElement = view.field;
+      for (const key of [
+        'ControlOrMeta+a',
+        `${main}+a`,
+        `${main}+z`,
+        `${main}+Shift+z`,
+        'ControlOrMeta+Shift+Z',
+      ]) {
+        await press(key);
+      }
+      const expected = ['selectAll', 'selectAll', 'undo', 'redo', 'redo'];
+      assert.deepEqual(
+        view.commands,
+        expected.map((command) => [command, 'field'])
+      );
+      assert.deepEqual([count(view, 'keydown'), count(view, 'keyup')], [5, 5]);
+      assert.equal(count(view, 'keypress'), 0);
+      assert.ok(view.events.every((event) => event[held]));
+      view.commands.length = 0;
+      for (const key of [`${other}+a`, `${main}+Alt+a`, `${main}+c`, `${main}+x`, `${main}+v`]) {
+        await press(key);
+      }
+      assert.deepEqual(view.commands, []);
+      await send('keydown', 'ControlOrMeta');
+      await send('keydown', 'a');
+      await send('keyup', 'a');
+      await send('keyup', 'ControlOrMeta');
+      assert.deepEqual(view.commands, [['selectAll', 'field']]);
+      assert.equal(count(view, 'keypress'), 0);
+    }, agent);
+  });
+}
+
+test('an editing shortcut runs nothing outside a field or when the page cancels it', async () => {
+  await withKeys(async (view, press) => {
+    await press('Meta+a');
+    view.document.activeElement = view.field;
+    view.field.readOnly = true;
+    await press('Meta+z');
+    view.field.readOnly = false;
+    view.cancelled.add('keydown');
+    await press('Meta+a');
+    assert.deepEqual(view.commands, []);
+    assert.deepEqual([count(view, 'keydown'), count(view, 'keyup')], [3, 3]);
+  }, MAC);
 });
