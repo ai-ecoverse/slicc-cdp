@@ -359,74 +359,77 @@ const answers = (message, send, result) =>
     params: { result, userInput: '' },
   });
 
-async function goBack({ urls = ['https://example.test/first', PAGE], index = 1, onBack }) {
+const FIRST = 'https://example.test/first';
+
+async function step(command, { urls, index, onStep }) {
   let result;
+  const script = command === 'go-back' ? 'history.back()' : 'history.forward()';
   await withFake(
     {
       intercept(message, send) {
-        if (message.params?.expression !== 'history.back()' || !onBack) return false;
+        if (message.params?.expression !== script || !onStep) return false;
         send({
           id: message.id,
           sessionId: message.sessionId,
           result: { result: { type: 'undefined' } },
         });
-        onBack(message, send);
+        onStep(message, send);
         return true;
       },
     },
     async (fake, pw) => {
       fake.targets[0].history = history(index, urls);
-      result = await pw(['go-back', '--tab', 'TAB']);
+      result = await pw([command, '--tab', 'TAB']);
     }
   );
   return result;
 }
 
-test('go-back that changes the address says so', async () => {
-  assert.deepEqual(await goBack({}), { code: 0, stdout: 'Navigated back\n', stderr: '' });
-});
+for (const { command, way, entry, start, end } of [
+  { command: 'go-back', way: 'back', entry: 'previous', start: 1, end: 0 },
+  { command: 'go-forward', way: 'forward', entry: 'next', start: 0, end: 1 },
+]) {
+  const urls = way === 'back' ? [FIRST, PAGE] : [PAGE, FIRST];
+  const says = (text) => ({ code: 0, stdout: `${text}\n`, stderr: '' });
 
-test('go-back does not claim a navigation when the person stayed', async () => {
-  const result = await goBack({
-    onBack(message, send) {
+  test(`${command} that changes the address says so`, async () => {
+    assert.deepEqual(await step(command, { urls, index: start }), says(`Navigated ${way}`));
+  });
+
+  test(`${command} does not claim a navigation when the person stayed`, async () => {
+    const onStep = (message, send) => {
       asks(message, send);
       setTimeout(() => answers(message, send, false), 400);
-    },
+    };
+    assert.deepEqual(
+      await step(command, { urls, index: start, onStep }),
+      says(`Did not go ${way}: the page asked whether to leave it, and the answer was to stay`)
+    );
   });
-  assert.deepEqual(result, {
-    code: 0,
-    stdout: 'Did not go back: the page asked whether to leave it, and the answer was to stay\n',
-    stderr: '',
-  });
-});
 
-test('go-back does not claim a navigation when there is no earlier page', async () => {
-  const result = await goBack({ urls: [PAGE], index: 0 });
-  assert.deepEqual(result, {
-    code: 0,
-    stdout: 'Did not go back: the address did not change\n',
-    stderr: '',
+  test(`${command} at the end of the history returns at once and claims no navigation`, async () => {
+    const from = Date.now();
+    assert.deepEqual(
+      await step(command, { urls: [PAGE, PAGE], index: end }),
+      says(`Did not go ${way}: the address did not change`)
+    );
+    assert.ok(Date.now() - from < 10000);
   });
-});
 
-test('go-back to an entry with the same address says the address is the same', async () => {
-  const result = await goBack({ urls: [PAGE, PAGE] });
-  assert.deepEqual(result, {
-    code: 0,
-    stdout: 'Moved to the previous history entry, which has the same address\n',
-    stderr: '',
+  test(`${command} to an entry with the same address says the address is the same`, async () => {
+    assert.deepEqual(
+      await step(command, { urls: [PAGE, PAGE], index: start }),
+      says(`Moved to the ${entry} history entry, which has the same address`)
+    );
   });
-});
 
-test('go-back gives an unanswered question 15 seconds and still exits 0', async () => {
-  const result = await goBack({ onBack: asks });
-  assert.deepEqual(result, {
-    code: 0,
-    stdout:
-      'Did not go back yet: the page is asking whether to leave it, and nobody has answered\n',
-    stderr: '',
+  test(`${command} gives an unanswered question 15 seconds and still exits 0`, async () => {
+    assert.deepEqual(
+      await step(command, { urls, index: start, onStep: asks }),
+      says(`Did not go ${way} yet: the page is asking whether to leave it, and nobody has answered`)
+    );
   });
-});
+}
 
 test('goto reports a leave-page question by its answer, and other failures as before', async () => {
   const person = 'The page is asking the person whether to leave it. Wait for them to answer.';

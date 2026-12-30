@@ -1553,18 +1553,20 @@ fn cmd_go_forward(
         Ok(session) => session,
         Err(message) => return Output::err(message),
     };
-    let result = browser::evaluate(cdp, &session, "history.forward()", false);
-    if result.is_ok() {
-        let _ = cdp.wait_load(&session);
-    }
+    let result = if cdp.content_blocked(&session) {
+        browser::evaluate(cdp, &session, "history.forward()", false).map(|_| {
+            let _ = cdp.wait_load(&session);
+            "Navigated forward\n"
+        })
+    } else { browser::go_forward(cdp, &session) };
     let watched = browser::watch_detach(cdp, state, &target, &session);
     match result {
-        Ok(_) => {
+        Ok(text) => {
             if let Err(message) = watched {
                 return Output::err(message);
             }
             state.snapshots.remove(&target);
-            Output::ok("Navigated forward\n")
+            Output::ok(text)
         }
         Err(message) => Output::err(message),
     }

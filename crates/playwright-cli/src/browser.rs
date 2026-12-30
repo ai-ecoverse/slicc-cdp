@@ -338,44 +338,64 @@ fn leave_question(cdp: &Cdp, session: &str, mark: usize) -> Option<LeaveQuestion
     question
 }
 
-fn history_place(cdp: &mut Cdp, session: &str) -> Option<(u64, String)> {
+struct HistoryStep {
+    script: &'static str,
+    moved: &'static str,
+    stayed: &'static str,
+    asking: &'static str,
+    unchanged: &'static str,
+    same_address: &'static str,
+}
+
+struct HistoryPlace { index: usize, count: usize, url: String }
+
+fn history_place(cdp: &mut Cdp, session: &str) -> Option<HistoryPlace> {
     let history = cdp.call_for("Page.getNavigationHistory", json!({}), Some(session), HISTORY_READ).ok()?;
-    let index = history["currentIndex"].as_u64()?;
-    let url = history["entries"].get(usize::try_from(index).ok()?)?["url"].as_str()?;
-    Some((index, url.to_string()))
+    let index = usize::try_from(history["currentIndex"].as_u64()?).ok()?;
+    let entries = history["entries"].as_array()?;
+    let url = entries.get(index)?["url"].as_str()?.to_string();
+    Some(HistoryPlace { index, count: entries.len(), url })
 }
 
 pub fn go_back(cdp: &mut Cdp, session: &str) -> Result<&'static str, String> {
+    step_history(cdp, session, &BACK, |place| place.index == 0)
+}
+
+pub fn go_forward(cdp: &mut Cdp, session: &str) -> Result<&'static str, String> {
+    step_history(cdp, session, &FORWARD, |place| place.index + 1 >= place.count)
+}
+
+fn step_history(cdp: &mut Cdp, session: &str, step: &HistoryStep, at_end: fn(&HistoryPlace) -> bool) -> Result<&'static str, String> {
     let _ = cdp.call("Page.enable", json!({}), Some(session));
     let before = history_place(cdp, session);
     let mark = cdp.events().len();
-    evaluate(cdp, session, "history.back()", false)?;
+    evaluate(cdp, session, step.script, false)?;
     let _ = cdp.wait_load(session);
-    let Some(before) = before else { return Ok(WENT_BACK) };
-    let deadline = Instant::now() + BACK_WAIT;
+    let Some(before) = before else { return Ok(step.moved) };
+    let deadline = Instant::now() + HISTORY_WAIT;
     let mut after = None;
     loop {
         let question = leave_question(cdp, session, mark);
-        if question == Some(LeaveQuestion::Stay) { return Ok(BACK_STAYED) }
+        if question == Some(LeaveQuestion::Stay) { return Ok(step.stayed) }
         if question != Some(LeaveQuestion::Open) {
             after = history_place(cdp, session).or(after);
-            if after.as_ref().is_some_and(|after| *after != before) || before.0 == 0 { break }
+            if after.as_ref().is_some_and(|after| after.index != before.index || after.url != before.url) || at_end(&before) { break }
         }
-        if cdp.content_blocked(session) { return Ok(WENT_BACK) }
+        if cdp.content_blocked(session) { return Ok(step.moved) }
         if Instant::now() >= deadline {
-            if question == Some(LeaveQuestion::Open) { return Ok(BACK_ASKING) }
+            if question == Some(LeaveQuestion::Open) { return Ok(step.asking) }
             break;
         }
-        let step = Instant::now() + BACK_STEP;
-        while Instant::now() < step {
-            if cdp.pump(step).is_err() { return Ok(WENT_BACK) }
+        let next = Instant::now() + HISTORY_POLL;
+        while Instant::now() < next {
+            if cdp.pump(next).is_err() { return Ok(step.moved) }
         }
     }
     Ok(match after {
-        Some((_, url)) if url != before.1 => WENT_BACK,
-        Some((index, _)) if index != before.0 => BACK_SAME_ADDRESS,
-        Some(_) => BACK_UNCHANGED,
-        None => WENT_BACK,
+        Some(after) if after.url != before.url => step.moved,
+        Some(after) if after.index != before.index => step.same_address,
+        Some(_) => step.unchanged,
+        None => step.moved,
     })
 }
 
@@ -1255,13 +1275,24 @@ const CLEAR_FOCUSABLE: &str = "function() { const emit = () => this.dispatchEven
 const READ_INPUT: &str = "function() { if (this.isContentEditable) return this.textContent || ''; if ('value' in this) return this.value; return ''; }";
 const REACT_FILL: &str = "function(value) { const proto = this instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const desc = Object.getOwnPropertyDescriptor(proto, 'value'); if (desc && desc.set) desc.set.call(this, value); else this.value = value; this.dispatchEvent(new Event('input', { bubbles: true })); this.dispatchEvent(new Event('change', { bubbles: true })); }";
 
-const WENT_BACK: &str = "Navigated back\n";
-const BACK_STAYED: &str = "Did not go back: the page asked whether to leave it, and the answer was to stay\n";
-const BACK_ASKING: &str = "Did not go back yet: the page is asking whether to leave it, and nobody has answered\n";
-const BACK_UNCHANGED: &str = "Did not go back: the address did not change\n";
-const BACK_SAME_ADDRESS: &str = "Moved to the previous history entry, which has the same address\n";
-const BACK_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
-const BACK_STEP: std::time::Duration = std::time::Duration::from_millis(250);
+const BACK: HistoryStep = HistoryStep {
+    script: "history.back()",
+    moved: "Navigated back\n",
+    stayed: "Did not go back: the page asked whether to leave it, and the answer was to stay\n",
+    asking: "Did not go back yet: the page is asking whether to leave it, and nobody has answered\n",
+    unchanged: "Did not go back: the address did not change\n",
+    same_address: "Moved to the previous history entry, which has the same address\n",
+};
+const FORWARD: HistoryStep = HistoryStep {
+    script: "history.forward()",
+    moved: "Navigated forward\n",
+    stayed: "Did not go forward: the page asked whether to leave it, and the answer was to stay\n",
+    asking: "Did not go forward yet: the page is asking whether to leave it, and nobody has answered\n",
+    unchanged: "Did not go forward: the address did not change\n",
+    same_address: "Moved to the next history entry, which has the same address\n",
+};
+const HISTORY_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+const HISTORY_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 const HISTORY_READ: std::time::Duration = std::time::Duration::from_secs(2);
 const DIALOG_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const CAPTURE_TIMEOUT: &str = "Page.captureScreenshot timed out\n";
