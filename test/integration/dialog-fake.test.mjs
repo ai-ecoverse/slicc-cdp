@@ -416,6 +416,15 @@ for (const { command, way, entry, start, end } of [
     assert.ok(Date.now() - from < 10000);
   });
 
+  test(`${command} that sees no change in 15 seconds says the page may still be loading`, async () => {
+    assert.deepEqual(
+      await step(command, { urls, index: start, onStep: () => {} }),
+      says(
+        `No change to the address within 15 seconds; the page may still be loading. Check the address before going ${way} again`
+      )
+    );
+  });
+
   test(`${command} to an entry with the same address says the address is the same`, async () => {
     assert.deepEqual(
       await step(command, { urls: [PAGE, PAGE], index: start }),

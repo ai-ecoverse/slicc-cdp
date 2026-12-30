@@ -344,6 +344,7 @@ struct HistoryStep {
     stayed: &'static str,
     asking: &'static str,
     unchanged: &'static str,
+    waited: &'static str,
     same_address: &'static str,
 }
 
@@ -394,7 +395,8 @@ fn step_history(cdp: &mut Cdp, session: &str, step: &HistoryStep, at_end: fn(&Hi
     Ok(match after {
         Some(after) if after.url != before.url => step.moved,
         Some(after) if after.index != before.index => step.same_address,
-        Some(_) => step.unchanged,
+        Some(_) if at_end(&before) => step.unchanged,
+        Some(_) => step.waited,
         None => step.moved,
     })
 }
@@ -1281,6 +1283,7 @@ const BACK: HistoryStep = HistoryStep {
     stayed: "Did not go back: the page asked whether to leave it, and the answer was to stay\n",
     asking: "Did not go back yet: the page is asking whether to leave it, and nobody has answered\n",
     unchanged: "Did not go back: the address did not change\n",
+    waited: "No change to the address within 15 seconds; the page may still be loading. Check the address before going back again\n",
     same_address: "Moved to the previous history entry, which has the same address\n",
 };
 const FORWARD: HistoryStep = HistoryStep {
@@ -1289,6 +1292,7 @@ const FORWARD: HistoryStep = HistoryStep {
     stayed: "Did not go forward: the page asked whether to leave it, and the answer was to stay\n",
     asking: "Did not go forward yet: the page is asking whether to leave it, and nobody has answered\n",
     unchanged: "Did not go forward: the address did not change\n",
+    waited: "No change to the address within 15 seconds; the page may still be loading. Check the address before going forward again\n",
     same_address: "Moved to the next history entry, which has the same address\n",
 };
 const HISTORY_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
