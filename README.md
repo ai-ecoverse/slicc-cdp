@@ -1,5 +1,7 @@
 # slicc-cdp
 
+![Sliccy, a felt ice-cream cone, makes a browser window dance as a marionette](https://raw.githubusercontent.com/ai-ecoverse/slicc-cdp/main/docs/hero.webp)
+
 The CLIs your agent already knows, where you need them and to the point.
 - `playwright-cli`: a playwright-cli-compatible command line. Not affiliated with Microsoft Playwright.
 - `curlwright`: curl, run as `fetch()` inside an open tab, with its cookies.
