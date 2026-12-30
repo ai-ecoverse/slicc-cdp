@@ -117,6 +117,7 @@ fn request(cdp: &mut Cdp, held: &str, bytes: &[u8]) -> Value {
     if let Some(text) = value.get("promptText") { params["promptText"] = text.clone(); }
     match cdp.call_for("Page.handleJavaScriptDialog", params, Some(held), Duration::from_secs(5)) {
         Ok(_) => json!({"event":"handled","id":id,"dialogId":epoch,"accept":accept}),
+        Err(message) if message == cdp::person_answers_error() => json!({"event":"dialog-refused","id":id,"dialogId":epoch,"reason":cdp::PERSON_ANSWERS,"message":cdp::PERSON_ANSWERS_MESSAGE}),
         Err(_) => json!({"event":"dialog-refused","id":id,"dialogId":epoch}),
     }
 }

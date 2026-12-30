@@ -5,6 +5,7 @@ import { socketClass } from './socket.js';
 const ENABLE_TIMEOUT_MS = 10000;
 const CHECK_TIMEOUT_MS = 5000;
 const KEPT = 50;
+const PERSON_ANSWERS = 'person-answers';
 
 let link;
 let lastUrl;
@@ -277,8 +278,11 @@ async function settle(hold, dialog) {
       hold.sessionId,
       CHECK_TIMEOUT_MS
     );
-  } catch {
-    if (current(hold, dialog)) forget(hold);
+  } catch (error) {
+    if (current(hold, dialog)) {
+      if (error?.data === PERSON_ANSWERS) leaveToPerson(hold, dialog);
+      else forget(hold);
+    }
     dialog.done.resolve(false);
     return false;
   }
@@ -319,6 +323,23 @@ async function settle(hold, dialog) {
   }
   dialog.done.resolve(true);
   return true;
+}
+
+function leaveToPerson(hold, dialog) {
+  dialog.state = PERSON_ANSWERS;
+  remember(hold.targetId, {
+    targetId: hold.targetId,
+    type: dialog.type,
+    message: dialog.message,
+    url: dialog.url,
+    refused: true,
+    reason: PERSON_ANSWERS,
+    at: Date.now(),
+  });
+  note(
+    hold.targetId,
+    `browser: tab ${hold.targetId} showed ${article(dialog.type)} ${dialog.type} dialog only the person can answer. The page is asking the person whether to leave it. Wait for them to answer.`
+  );
 }
 
 function unsure(targetId, accepted) {

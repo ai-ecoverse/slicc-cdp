@@ -12,8 +12,16 @@ struct DialogDocument {
     loader: String,
 }
 
+pub const PERSON_ANSWERS: &str = "person-answers";
+pub const PERSON_ANSWERS_MESSAGE: &str = "The page is asking the person whether to leave it. Wait for them to answer.";
 pub const DIALOG_PERSON: &str = "Error: this browser shows a page's dialogs to the person and never reports them, so slicc can't answer one. If the page stopped responding, the dialog needs answering in the browser.\n";
 pub const DIALOG_UNOBSERVED: &str = "Error: No dialog visible to this session. Dialogs already open before attachment require the foreground dialog holder (follow-up #529); arm dialog-accept or dialog-dismiss before triggering a dialog.\n";
+
+pub fn person_answers_error() -> String { format!("Error: {PERSON_ANSWERS_MESSAGE}\n") }
+
+fn person_answers(method: &str, error: &Value) -> bool {
+    matches!(method, "Page.handleJavaScriptDialog" | "Page.navigate" | "Page.reload" | "Page.navigateToHistoryEntry") && error["data"] == PERSON_ANSWERS
+}
 
 impl Cdp {
     pub fn dialog_targets(&mut self) -> Result<Vec<String>, String> {
@@ -147,8 +155,22 @@ impl Cdp {
 
     fn admit_dialog(&mut self, session: &str) -> Result<(), String> {
         self.check_dialog(session)?;
-        self.dialogs.remove(session);
+        self.answer_dialog(session);
         Ok(())
+    }
+
+    fn answer_dialog(&mut self, session: &str) {
+        if let Some(dialog) = self.dialogs.remove(session) { self.answered_dialogs.insert(session.to_string(), dialog); }
+    }
+
+    fn dialog_answered(&mut self, session: &str, person: bool) {
+        let Some(dialog) = self.answered_dialogs.remove(session) else { return };
+        if person { self.dialogs.insert(session.to_string(), dialog); }
+    }
+
+    fn forget_dialog(&mut self, session: &str) {
+        self.dialogs.remove(session);
+        self.answered_dialogs.remove(session);
     }
 
     fn observe_dialog(&mut self, event: &Value) {
@@ -156,7 +178,7 @@ impl Cdp {
         if method == "Target.detachedFromTarget" {
             if let Some(session) = event.pointer("/params/sessionId").and_then(Value::as_str) {
                 self.dialog_sessions.remove(session);
-                self.dialogs.remove(session);
+                self.forget_dialog(session);
                 self.dialog_documents.remove(session);
             }
             return;
@@ -165,6 +187,7 @@ impl Cdp {
         match method {
             "Page.javascriptDialogOpening" if self.session_target(session).is_some() => {
                 self.dialog_epoch += 1;
+                self.answered_dialogs.remove(session);
                 self.dialogs.insert(session.to_string(), Dialog {
                     url: event.pointer("/params/url").and_then(Value::as_str).unwrap_or("").to_string(),
                     frame: event.pointer("/params/frameId").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -173,7 +196,7 @@ impl Cdp {
                 });
             }
             "Page.frameNavigated" => {
-                self.dialogs.remove(session);
+                self.forget_dialog(session);
                 self.dialog_documents.remove(session);
                 let frame = &event["params"]["frame"];
                 let text = |key| frame.get(key).and_then(Value::as_str).unwrap_or("");
@@ -186,10 +209,10 @@ impl Cdp {
                 }
             }
             "Page.frameStartedNavigating" => {
-                self.dialogs.remove(session);
+                self.forget_dialog(session);
                 self.dialog_documents.remove(session);
             }
-            "Page.javascriptDialogClosed" => { self.dialogs.remove(session); }
+            "Page.javascriptDialogClosed" => { self.forget_dialog(session); }
             _ => {}
         }
     }

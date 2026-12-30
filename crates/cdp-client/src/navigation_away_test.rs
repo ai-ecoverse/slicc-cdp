@@ -7,6 +7,7 @@ enum AwayCommit {
     Ordinary,
     Unwitnessed,
     AckOnly,
+    Person,
     StaleLoader,
     Protected,
 }
@@ -78,6 +79,10 @@ impl Transport for AwayBrowser {
                     AwayCommit::Ordinary | AwayCommit::Unwitnessed => (destination.clone(), "NEW"),
                     AwayCommit::StaleLoader => (destination.clone(), loader.as_str().unwrap_or("L1")),
                     AwayCommit::Protected => (format!("{AWAY_ORIGIN}/private"), "NEW"),
+                    AwayCommit::Person => {
+                        self.inbox.push_back(json!({"id":call["id"],"sessionId":session,"error":{"code":-32000,"message":"WIRETEXT","data":"person-answers"}}).to_string());
+                        return Ok(());
+                    }
                     AwayCommit::AckOnly => {
                         self.inbox.push_back(reply(json!({"frameId":frame_id,"loaderId":"NEW"})));
                         return Ok(());
@@ -273,6 +278,15 @@ fn navigate_away_keeps_a_raw_error_start_on_the_direct_path() {
             assert!(cdp.finish_navigation_away().is_err(), "{label}");
         }
     }
+}
+
+#[test]
+fn navigate_away_tells_the_agent_when_the_person_has_to_answer() {
+    let (mut cdp, _) = away_client(AWAY_ORIGIN, away_sealed_tree(), AwayCommit::Person);
+    let told = Err("Error: The page is asking the person whether to leave it. Wait for them to answer.\n".to_string());
+    assert_eq!(cdp.navigate_away(AWAY_TARGET, AWAY_ORDINARY).map(drop), told);
+    assert!(cdp.protected_targets.contains(AWAY_TARGET));
+    assert_eq!(cdp.finish_navigation_away().map(drop), told);
 }
 
 #[test]

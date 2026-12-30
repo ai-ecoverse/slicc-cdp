@@ -37,7 +37,7 @@ function run(args, home) {
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       reject(new Error('dialog command timed out'));
-    }, 20000);
+    }, 30000);
     child.on('error', (error) => {
       clearTimeout(timer);
       reject(error);
@@ -336,5 +336,139 @@ test('kernel dialog-only attach handles an observed dialog without renderer admi
   } finally {
     await Promise.resolve(runner?.close()).catch(() => {});
     await fake.close();
+  }
+});
+
+const PAGE = 'https://example.test/';
+const history = (index, urls) => ({
+  currentIndex: index,
+  entries: urls.map((url, id) => ({
+    id: id + 1,
+    url,
+    userTypedURL: url,
+    title: '',
+    transitionType: 'typed',
+  })),
+});
+const asks = (message, send) =>
+  opening(message, send, { type: 'beforeunload', message: '', hasBrowserHandler: false });
+const answers = (message, send, result) =>
+  send({
+    method: 'Page.javascriptDialogClosed',
+    sessionId: message.sessionId,
+    params: { result, userInput: '' },
+  });
+
+async function goBack({ urls = ['https://example.test/first', PAGE], index = 1, onBack }) {
+  let result;
+  await withFake(
+    {
+      intercept(message, send) {
+        if (message.params?.expression !== 'history.back()' || !onBack) return false;
+        send({
+          id: message.id,
+          sessionId: message.sessionId,
+          result: { result: { type: 'undefined' } },
+        });
+        onBack(message, send);
+        return true;
+      },
+    },
+    async (fake, pw) => {
+      fake.targets[0].history = history(index, urls);
+      result = await pw(['go-back', '--tab', 'TAB']);
+    }
+  );
+  return result;
+}
+
+test('go-back that changes the address says so', async () => {
+  assert.deepEqual(await goBack({}), { code: 0, stdout: 'Navigated back\n', stderr: '' });
+});
+
+test('go-back does not claim a navigation when the person stayed', async () => {
+  const result = await goBack({
+    onBack(message, send) {
+      asks(message, send);
+      setTimeout(() => answers(message, send, false), 400);
+    },
+  });
+  assert.deepEqual(result, {
+    code: 0,
+    stdout: 'Did not go back: the page asked whether to leave it, and the answer was to stay\n',
+    stderr: '',
+  });
+});
+
+test('go-back does not claim a navigation when there is no earlier page', async () => {
+  const result = await goBack({ urls: [PAGE], index: 0 });
+  assert.deepEqual(result, {
+    code: 0,
+    stdout: 'Did not go back: the address did not change\n',
+    stderr: '',
+  });
+});
+
+test('go-back to an entry with the same address says the address is the same', async () => {
+  const result = await goBack({ urls: [PAGE, PAGE] });
+  assert.deepEqual(result, {
+    code: 0,
+    stdout: 'Moved to the previous history entry, which has the same address\n',
+    stderr: '',
+  });
+});
+
+test('go-back gives an unanswered question 15 seconds and still exits 0', async () => {
+  const result = await goBack({ onBack: asks });
+  assert.deepEqual(result, {
+    code: 0,
+    stdout:
+      'Did not go back yet: the page is asking whether to leave it, and nobody has answered\n',
+    stderr: '',
+  });
+});
+
+test('goto reports a leave-page question by its answer, and other failures as before', async () => {
+  const person = 'The page is asking the person whether to leave it. Wait for them to answer.';
+  const aborted = { result: { frameId: 'TAB', errorText: 'net::ERR_ABORTED' } };
+  const stay = (message, send) => {
+    asks(message, send);
+    answers(message, send, false);
+  };
+  for (const [before, reply, stderr] of [
+    [
+      asks,
+      { error: { code: -32000, message: person, data: 'person-answers' } },
+      `Error: ${person}\n`,
+    ],
+    [
+      stay,
+      aborted,
+      'navigate: net::ERR_ABORTED: the page asked whether to leave it, and the answer was to stay\n',
+    ],
+    [undefined, aborted, 'navigate: net::ERR_ABORTED\n'],
+    [
+      undefined,
+      { error: { code: -32000, message: 'Cannot navigate' } },
+      'Page.navigate: Cannot navigate\n',
+    ],
+  ]) {
+    await withFake(
+      {
+        intercept(message, send) {
+          if (message.method !== 'Page.navigate') return false;
+          before?.(message, send);
+          send({ id: message.id, sessionId: message.sessionId, ...reply });
+          return true;
+        },
+      },
+      async (_fake, pw) => {
+        assert.deepEqual(await pw(['goto', 'https://example.test/next', '--tab', 'TAB']), {
+          code: 1,
+          stdout: '',
+          stderr,
+        });
+      }
+    );
   }
 });

@@ -161,6 +161,7 @@ export class CDPClient {
     const error = message.error
       ? new Error(`${entry.method}: ${errorText(message.error)}\n`)
       : undefined;
+    if (error && message.error.data === 'person-answers') error.data = message.error.data;
     const result = message.result ?? null;
     try {
       entry.onReply?.(error, result);

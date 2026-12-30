@@ -10,6 +10,7 @@ use crate::snapshot::{self, FrameRec, RefRec};
 use crate::trace;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct PageInfo {
@@ -296,6 +297,9 @@ pub fn navigate(
         let mark = cdp.events().len();
         let result = cdp.call("Page.navigate", json!({ "url": url }), Some(&session))?;
         if let Some(error) = result.get("errorText").and_then(|v| v.as_str()) {
+            if error == "net::ERR_ABORTED" && leave_question(cdp, &session, mark) == Some(LeaveQuestion::Stay) {
+                return Err(format!("navigate: {error}: the page asked whether to leave it, and the answer was to stay\n"));
+            }
             return Err(format!("navigate: {error}\n"));
         }
         let locked = |cdp: &Cdp| cdp.document_locked(&session) && !cdp.session_blocked(&session);
@@ -315,6 +319,64 @@ pub fn navigate(
     let (console, requests) = traced?;
     session::push_trace(state, target_id, console, requests);
     Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LeaveQuestion { Open, Leave, Stay }
+
+fn leave_question(cdp: &Cdp, session: &str, mark: usize) -> Option<LeaveQuestion> {
+    let mut question = None;
+    for event in cdp.events().get(mark..).unwrap_or_default().iter().filter(|event| event["sessionId"] == session) {
+        match event["method"].as_str() {
+            Some("Page.javascriptDialogOpening") => question = (event["params"]["type"] == "beforeunload").then_some(LeaveQuestion::Open),
+            Some("Page.javascriptDialogClosed") if question == Some(LeaveQuestion::Open) => {
+                question = Some(if event["params"]["result"] == false { LeaveQuestion::Stay } else { LeaveQuestion::Leave });
+            }
+            _ => {}
+        }
+    }
+    question
+}
+
+fn history_place(cdp: &mut Cdp, session: &str) -> Option<(u64, String)> {
+    let history = cdp.call_for("Page.getNavigationHistory", json!({}), Some(session), HISTORY_READ).ok()?;
+    let index = history["currentIndex"].as_u64()?;
+    let url = history["entries"].get(usize::try_from(index).ok()?)?["url"].as_str()?;
+    Some((index, url.to_string()))
+}
+
+pub fn go_back(cdp: &mut Cdp, session: &str) -> Result<&'static str, String> {
+    let _ = cdp.call("Page.enable", json!({}), Some(session));
+    let before = history_place(cdp, session);
+    let mark = cdp.events().len();
+    evaluate(cdp, session, "history.back()", false)?;
+    let _ = cdp.wait_load(session);
+    let Some(before) = before else { return Ok(WENT_BACK) };
+    let deadline = Instant::now() + BACK_WAIT;
+    let mut after = None;
+    loop {
+        let question = leave_question(cdp, session, mark);
+        if question == Some(LeaveQuestion::Stay) { return Ok(BACK_STAYED) }
+        if question != Some(LeaveQuestion::Open) {
+            after = history_place(cdp, session).or(after);
+            if after.as_ref().is_some_and(|after| *after != before) || before.0 == 0 { break }
+        }
+        if cdp.content_blocked(session) { return Ok(WENT_BACK) }
+        if Instant::now() >= deadline {
+            if question == Some(LeaveQuestion::Open) { return Ok(BACK_ASKING) }
+            break;
+        }
+        let step = Instant::now() + BACK_STEP;
+        while Instant::now() < step {
+            if cdp.pump(step).is_err() { return Ok(WENT_BACK) }
+        }
+    }
+    Ok(match after {
+        Some((_, url)) if url != before.1 => WENT_BACK,
+        Some((index, _)) if index != before.0 => BACK_SAME_ADDRESS,
+        Some(_) => BACK_UNCHANGED,
+        None => WENT_BACK,
+    })
 }
 
 pub struct EvalValue {
@@ -1193,6 +1255,14 @@ const CLEAR_FOCUSABLE: &str = "function() { const emit = () => this.dispatchEven
 const READ_INPUT: &str = "function() { if (this.isContentEditable) return this.textContent || ''; if ('value' in this) return this.value; return ''; }";
 const REACT_FILL: &str = "function(value) { const proto = this instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const desc = Object.getOwnPropertyDescriptor(proto, 'value'); if (desc && desc.set) desc.set.call(this, value); else this.value = value; this.dispatchEvent(new Event('input', { bubbles: true })); this.dispatchEvent(new Event('change', { bubbles: true })); }";
 
+const WENT_BACK: &str = "Navigated back\n";
+const BACK_STAYED: &str = "Did not go back: the page asked whether to leave it, and the answer was to stay\n";
+const BACK_ASKING: &str = "Did not go back yet: the page is asking whether to leave it, and nobody has answered\n";
+const BACK_UNCHANGED: &str = "Did not go back: the address did not change\n";
+const BACK_SAME_ADDRESS: &str = "Moved to the previous history entry, which has the same address\n";
+const BACK_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+const BACK_STEP: std::time::Duration = std::time::Duration::from_millis(250);
+const HISTORY_READ: std::time::Duration = std::time::Duration::from_secs(2);
 const DIALOG_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const CAPTURE_TIMEOUT: &str = "Page.captureScreenshot timed out\n";
 const SCREENSHOT_BACKGROUND: &str = "Error: the background tab did not draw a screenshot in place, and screenshot brings it to the front only when the tab that was in front can be switched back to. Run \"playwright-cli tab-select <index> --foreground\" first.\n";

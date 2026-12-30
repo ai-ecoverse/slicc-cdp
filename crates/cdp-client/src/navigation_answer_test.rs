@@ -20,6 +20,7 @@ mod navigation_held {
         Duplicate,
         Subframe,
         DetachFirst,
+        Asked(Value),
     }
 
     struct State {
@@ -116,6 +117,10 @@ mod navigation_held {
                     let guard = state.fetching.first().cloned().unwrap();
                     let url = call["params"]["url"].as_str().unwrap().to_string();
                     match &state.mode {
+                        Mode::Asked(error) => {
+                            self.inbox.push_back(json!({"method":"Page.javascriptDialogOpening","sessionId":session,"params":{"frameId":"T","url":START,"type":"beforeunload","message":""}}).to_string());
+                            self.inbox.push_back(json!({"id":call["id"],"sessionId":session,"error":error}).to_string());
+                        }
                         Mode::Duplicate => {
                             self.inbox.push_back(pause(&guard, "R1", "T", &url));
                             self.inbox.push_back(pause(&guard, "R1", "T", &url));
@@ -132,7 +137,7 @@ mod navigation_held {
                     state.continues += 1;
                     let request = call["params"]["requestId"].as_str().unwrap_or("").to_string();
                     match state.mode.clone() {
-                        Mode::Plain => {
+                        Mode::Plain | Mode::Asked(_) => {
                             self.inbox.push_back(reply(json!({})));
                             self.commit(&mut state);
                         }
@@ -216,6 +221,17 @@ mod navigation_held {
         let (result, state) = navigate(Mode::Plain);
         assert_eq!(result.unwrap(), json!({"frameId":"T","loaderId":"L2"}));
         assert_eq!(answers(&state), ["Fetch.continueRequest"]);
+    }
+
+    #[test]
+    fn a_leave_page_question_left_to_the_person_is_what_the_navigation_reports() {
+        let person = json!({"code":-32000,"message":"WIRETEXT","data":"person-answers"});
+        let asked = |error: Value| navigate(Mode::Asked(error)).0.unwrap_err();
+        let told = "Error: The page is asking the person whether to leave it. Wait for them to answer.\n";
+        assert_eq!(asked(person), told);
+        for data in [Value::Null, json!("other"), json!({"reason":"person-answers"})] {
+            assert_eq!(asked(json!({"code":-32000,"message":"plain","data":data})), "Page.navigate: plain\n");
+        }
     }
 
     #[test]
