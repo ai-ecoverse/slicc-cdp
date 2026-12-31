@@ -10,6 +10,7 @@ use crate::snapshot::{self, FrameRec, RefRec};
 use crate::trace;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct PageInfo {
@@ -296,6 +297,9 @@ pub fn navigate(
         let mark = cdp.events().len();
         let result = cdp.call("Page.navigate", json!({ "url": url }), Some(&session))?;
         if let Some(error) = result.get("errorText").and_then(|v| v.as_str()) {
+            if error == "net::ERR_ABORTED" && leave_question(cdp, &session, mark) == Some(LeaveQuestion::Stay) {
+                return Err(format!("navigate: {error}: the page asked whether to leave it, and the answer was to stay\n"));
+            }
             return Err(format!("navigate: {error}\n"));
         }
         let locked = |cdp: &Cdp| cdp.document_locked(&session) && !cdp.session_blocked(&session);
@@ -315,6 +319,86 @@ pub fn navigate(
     let (console, requests) = traced?;
     session::push_trace(state, target_id, console, requests);
     Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LeaveQuestion { Open, Leave, Stay }
+
+fn leave_question(cdp: &Cdp, session: &str, mark: usize) -> Option<LeaveQuestion> {
+    let mut question = None;
+    for event in cdp.events().get(mark..).unwrap_or_default().iter().filter(|event| event["sessionId"] == session) {
+        match event["method"].as_str() {
+            Some("Page.javascriptDialogOpening") => question = (event["params"]["type"] == "beforeunload").then_some(LeaveQuestion::Open),
+            Some("Page.javascriptDialogClosed") if question == Some(LeaveQuestion::Open) => {
+                question = Some(if event["params"]["result"] == false { LeaveQuestion::Stay } else { LeaveQuestion::Leave });
+            }
+            _ => {}
+        }
+    }
+    question
+}
+
+struct HistoryStep {
+    script: &'static str,
+    moved: &'static str,
+    stayed: &'static str,
+    asking: &'static str,
+    unchanged: &'static str,
+    waited: &'static str,
+    same_address: &'static str,
+}
+
+struct HistoryPlace { index: usize, count: usize, url: String }
+
+fn history_place(cdp: &mut Cdp, session: &str) -> Option<HistoryPlace> {
+    let history = cdp.call_for("Page.getNavigationHistory", json!({}), Some(session), HISTORY_READ).ok()?;
+    let index = usize::try_from(history["currentIndex"].as_u64()?).ok()?;
+    let entries = history["entries"].as_array()?;
+    let url = entries.get(index)?["url"].as_str()?.to_string();
+    Some(HistoryPlace { index, count: entries.len(), url })
+}
+
+pub fn go_back(cdp: &mut Cdp, session: &str) -> Result<&'static str, String> {
+    step_history(cdp, session, &BACK, |place| place.index == 0)
+}
+
+pub fn go_forward(cdp: &mut Cdp, session: &str) -> Result<&'static str, String> {
+    step_history(cdp, session, &FORWARD, |place| place.index + 1 >= place.count)
+}
+
+fn step_history(cdp: &mut Cdp, session: &str, step: &HistoryStep, at_end: fn(&HistoryPlace) -> bool) -> Result<&'static str, String> {
+    let _ = cdp.call("Page.enable", json!({}), Some(session));
+    let before = history_place(cdp, session);
+    let mark = cdp.events().len();
+    evaluate(cdp, session, step.script, false)?;
+    let _ = cdp.wait_load(session);
+    let Some(before) = before else { return Ok(step.moved) };
+    let deadline = Instant::now() + HISTORY_WAIT;
+    let mut after = None;
+    loop {
+        let question = leave_question(cdp, session, mark);
+        if question == Some(LeaveQuestion::Stay) { return Ok(step.stayed) }
+        if question != Some(LeaveQuestion::Open) {
+            after = history_place(cdp, session).or(after);
+            if after.as_ref().is_some_and(|after| after.index != before.index || after.url != before.url) || at_end(&before) { break }
+        }
+        if cdp.content_blocked(session) { return Ok(step.moved) }
+        if Instant::now() >= deadline {
+            if question == Some(LeaveQuestion::Open) { return Ok(step.asking) }
+            break;
+        }
+        let next = Instant::now() + HISTORY_POLL;
+        while Instant::now() < next {
+            if cdp.pump(next).is_err() { return Ok(step.moved) }
+        }
+    }
+    Ok(match after {
+        Some(after) if after.url != before.url => step.moved,
+        Some(after) if after.index != before.index => step.same_address,
+        Some(_) if at_end(&before) => step.unchanged,
+        Some(_) => step.waited,
+        None => step.moved,
+    })
 }
 
 pub struct EvalValue {
@@ -1193,6 +1277,27 @@ const CLEAR_FOCUSABLE: &str = "function() { const emit = () => this.dispatchEven
 const READ_INPUT: &str = "function() { if (this.isContentEditable) return this.textContent || ''; if ('value' in this) return this.value; return ''; }";
 const REACT_FILL: &str = "function(value) { const proto = this instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const desc = Object.getOwnPropertyDescriptor(proto, 'value'); if (desc && desc.set) desc.set.call(this, value); else this.value = value; this.dispatchEvent(new Event('input', { bubbles: true })); this.dispatchEvent(new Event('change', { bubbles: true })); }";
 
+const BACK: HistoryStep = HistoryStep {
+    script: "history.back()",
+    moved: "Navigated back\n",
+    stayed: "Did not go back: the page asked whether to leave it, and the answer was to stay\n",
+    asking: "Did not go back yet: the page is asking whether to leave it, and nobody has answered\n",
+    unchanged: "Did not go back: the address did not change\n",
+    waited: "No change to the address within 15 seconds; the page may still be loading. Check the address before going back again\n",
+    same_address: "Moved to the previous history entry, which has the same address\n",
+};
+const FORWARD: HistoryStep = HistoryStep {
+    script: "history.forward()",
+    moved: "Navigated forward\n",
+    stayed: "Did not go forward: the page asked whether to leave it, and the answer was to stay\n",
+    asking: "Did not go forward yet: the page is asking whether to leave it, and nobody has answered\n",
+    unchanged: "Did not go forward: the address did not change\n",
+    waited: "No change to the address within 15 seconds; the page may still be loading. Check the address before going forward again\n",
+    same_address: "Moved to the next history entry, which has the same address\n",
+};
+const HISTORY_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+const HISTORY_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+const HISTORY_READ: std::time::Duration = std::time::Duration::from_secs(2);
 const DIALOG_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const CAPTURE_TIMEOUT: &str = "Page.captureScreenshot timed out\n";
 const SCREENSHOT_BACKGROUND: &str = "Error: the background tab did not draw a screenshot in place, and screenshot brings it to the front only when the tab that was in front can be switched back to. Run \"playwright-cli tab-select <index> --foreground\" first.\n";

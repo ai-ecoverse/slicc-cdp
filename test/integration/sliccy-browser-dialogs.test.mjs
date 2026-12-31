@@ -430,6 +430,73 @@ test('an answer that crossed a navigation is reported without its message', asyn
   }
 });
 
+const PERSON = 'The page is asking the person whether to leave it. Wait for them to answer.';
+
+async function refusedAnswer(error, work) {
+  const world = await dialogFake({
+    hold(message, send) {
+      if (message.method !== 'Page.handleJavaScriptDialog') return false;
+      send({ id: message.id, sessionId: message.sessionId, error: { code: -32000, ...error } });
+      return true;
+    },
+  });
+  try {
+    return await warnings((lines) =>
+      explicit(world.fake, async () => {
+        const tab = await browser.ensureTab(FORM);
+        await browser.eval(tab, '1');
+        world.openDialog(tab.targetId, { type: 'beforeunload', message: '' });
+        await until(() => world.handled().length === 1, 'the answer');
+        await idle();
+        await work(world, tab, lines);
+      })
+    );
+  } finally {
+    await world.fake.close();
+  }
+}
+
+test('a leave-page question left to the person is reported once and blocks no later call', async () => {
+  const lines = await refusedAnswer(
+    { message: PERSON, data: 'person-answers' },
+    async (world, tab) => {
+      const [{ at, ...record }, ...rest] = browser.dialogs(tab);
+      assert.equal(typeof at, 'number');
+      assert.deepEqual(rest, []);
+      assert.deepEqual(record, {
+        targetId: tab.targetId,
+        type: 'beforeunload',
+        message: '',
+        url: FORM,
+        refused: true,
+        reason: 'person-answers',
+      });
+      world.open.delete(tab.targetId);
+      assert.equal(await browser.eval(tab, '2'), 'fake-eval');
+      assert.equal(world.handled().length, 1);
+      world.emit(world.holdSession(tab.targetId), 'Page.javascriptDialogClosed', { result: true });
+      world.openDialog(tab.targetId, { type: 'beforeunload', message: '' });
+      await until(() => browser.dialogs(tab).length === 2, 'the next question');
+      assert.equal(world.handled().length, 2);
+    }
+  );
+  assert.equal(lines.length, 1, lines.join('\n'));
+  assert.match(
+    lines[0],
+    /^browser: tab \S+ showed a beforeunload dialog only the person can answer\. /
+  );
+  assert.ok(lines[0].endsWith(PERSON), lines[0]);
+});
+
+test('a plain refusal of an answer is still not reported', async () => {
+  const lines = await refusedAnswer({ message: 'No dialog is showing' }, async (world, tab) => {
+    assert.deepEqual(browser.dialogs(tab), []);
+    world.open.delete(tab.targetId);
+    assert.equal(await browser.eval(tab, '2'), 'fake-eval');
+  });
+  assert.deepEqual(lines, []);
+});
+
 test('a dialog that goes stale during the check is not answered', async () => {
   let release;
   const world = await dialogFake({

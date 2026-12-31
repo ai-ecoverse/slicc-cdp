@@ -1513,21 +1513,21 @@ fn cmd_go_back(
         cdp.call("Page.getNavigationHistory", serde_json::json!({}), Some(&session)).and_then(|history| {
             let index = history["currentIndex"].as_u64().and_then(|i| i.checked_sub(1)).and_then(|i| usize::try_from(i).ok());
             let entry = index.and_then(|i| history["entries"][i]["id"].as_i64()).ok_or_else(|| "No previous history entry\n".to_string())?;
-            cdp.call("Page.navigateToHistoryEntry", serde_json::json!({"entryId":entry}), Some(&session)).map(|_| ())
+            cdp.call("Page.navigateToHistoryEntry", serde_json::json!({"entryId":entry}), Some(&session)).map(|_| "Navigated back\n")
         })
-    } else { browser::evaluate(cdp, &session, "history.back()", false).map(|_| ()) };
-    if result.is_ok() {
+    } else { browser::go_back(cdp, &session) };
+    if recovery && result.is_ok() {
         let _ = cdp.wait_load(&session);
-        if recovery { result = browser::arm_network_when_ordinary(cdp, &session, state); }
+        result = browser::arm_network_when_ordinary(cdp, &session, state).map(|_| "Navigated back\n");
     }
     let watched = browser::watch_detach(cdp, state, &target, &session);
     match result {
-        Ok(_) => {
+        Ok(text) => {
             if let Err(message) = watched {
                 return Output::err(message);
             }
             state.snapshots.remove(&target);
-            Output::ok("Navigated back\n")
+            Output::ok(text)
         }
         Err(message) => Output::err(message),
     }
@@ -1553,18 +1553,20 @@ fn cmd_go_forward(
         Ok(session) => session,
         Err(message) => return Output::err(message),
     };
-    let result = browser::evaluate(cdp, &session, "history.forward()", false);
-    if result.is_ok() {
-        let _ = cdp.wait_load(&session);
-    }
+    let result = if cdp.content_blocked(&session) {
+        browser::evaluate(cdp, &session, "history.forward()", false).map(|_| {
+            let _ = cdp.wait_load(&session);
+            "Navigated forward\n"
+        })
+    } else { browser::go_forward(cdp, &session) };
     let watched = browser::watch_detach(cdp, state, &target, &session);
     match result {
-        Ok(_) => {
+        Ok(text) => {
             if let Err(message) = watched {
                 return Output::err(message);
             }
             state.snapshots.remove(&target);
-            Output::ok("Navigated forward\n")
+            Output::ok(text)
         }
         Err(message) => Output::err(message),
     }

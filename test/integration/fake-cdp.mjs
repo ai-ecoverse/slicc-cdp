@@ -619,8 +619,9 @@ export async function fakeCdp({
           if (call) return answer({ result: { type: 'string', value: landed } });
           if (visibility && params.expression === 'document.visibilityState')
             return answer({ result: { type: 'string', value: visibility(target) } });
-          if (params.expression === 'history.back()' && target?.history?.currentIndex > 0) {
-            target.history.currentIndex -= 1;
+          const move = { 'history.back()': -1, 'history.forward()': 1 }[params.expression];
+          if (move && target?.history?.entries[target.history.currentIndex + move]) {
+            target.history.currentIndex += move;
             target.url = target.history.entries[target.history.currentIndex].url;
             target.frame = {
               id: target.targetId,

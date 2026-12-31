@@ -309,6 +309,7 @@ pub struct Cdp {
     events: Vec<Value>,
     dialog_sessions: BTreeSet<String>,
     dialogs: BTreeMap<String, Dialog>,
+    answered_dialogs: BTreeMap<String, Dialog>,
     dialog_documents: BTreeMap<String, DialogDocument>,
     dialog_epoch: u64,
     trace_cookies: Vec<Value>,
@@ -581,6 +582,7 @@ impl Cdp {
             events: Vec::new(),
             dialog_sessions: BTreeSet::new(),
             dialogs: BTreeMap::new(),
+            answered_dialogs: BTreeMap::new(),
             dialog_documents: BTreeMap::new(),
             dialog_epoch: 0,
             trace_cookies: Vec::new(),
@@ -1955,7 +1957,7 @@ impl Cdp {
             }
             let session = session_id.ok_or_else(|| self.refusal())?;
             if self.failed_read_dismissal(session, params) {
-                self.dialogs.remove(session);
+                self.answer_dialog(session);
                 return Ok(());
             }
             return self.admit_dialog(session);
@@ -4243,6 +4245,7 @@ impl Cdp {
     }
 
     fn backend_error(&self, method: &str, error: &Value, session: Option<&str>, source: &ReplySource) -> String {
+        if person_answers(method, error) { return person_answers_error() }
         let text = error["message"].as_str().unwrap_or("CDP error");
         if method == "Target.getTargetInfo" && text.starts_with("slicc: refused:") { return format!("{method}: {}", self.refusal()) }
         if error["code"] == -32601 || text == format!("'{method}' wasn't found") || text == format!("{method} wasn't found") {
@@ -6735,6 +6738,9 @@ impl Cdp {
     }
 
     fn unpack_reply(&mut self, method: &str, wire: Value, session_id: Option<&str>, document: &ReplySource, missing_method: &mut Option<i64>) -> Result<Value, String> {
+        if let Some(session) = session_id.filter(|_| method == "Page.handleJavaScriptDialog") {
+            self.dialog_answered(session, person_answers(method, &wire["error"]));
+        }
         if let Some(error) = wire.get("error") {
             *missing_method = error["code"].as_i64().filter(|&code| code == -32601);
             return Err(self.backend_error(method, error, session_id, document));
@@ -7046,7 +7052,7 @@ impl Cdp {
         self.created_contexts.retain(|(owner, _)| owner != session);
         self.executing_sessions.remove(session);
         self.dialog_sessions.remove(session);
-        self.dialogs.remove(session);
+        self.forget_dialog(session);
         self.dialog_documents.remove(session);
         self.forget_paused(session);
         self.paused_documents.retain(|(owner, _)| owner != session);

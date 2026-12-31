@@ -68,7 +68,7 @@ function holder(url, home) {
   return { child, events, wait, ended };
 }
 
-async function fixture(body) {
+async function fixture(body, intercept) {
   let channel;
   const backend = await fakeCdp({
     intercept: (message, send) => {
@@ -77,7 +77,7 @@ async function fixture(body) {
         send({ id: message.id, sessionId: message.sessionId, result: {} });
         return true;
       }
-      return false;
+      return intercept?.(message, send) ?? false;
     },
   });
   backend.targets.push({ targetId: 'TAB', url: URL });
@@ -176,6 +176,108 @@ test('holder refuses protected and unknown dialog ownership without reflecting U
     );
     assert.ok(!JSON.stringify(process.events).includes('PRIVATE'));
   });
+});
+
+const PERSON = 'The page is asking the person whether to leave it. Wait for them to answer.';
+const refuseWith = (error) => (message, send) => {
+  if (message.method !== 'Page.handleJavaScriptDialog') return false;
+  send({ id: message.id, sessionId: message.sessionId, error: { code: -32000, ...error } });
+  return true;
+};
+const closings = (process) => process.events.filter((event) => event.event === 'dialog-closed');
+
+test('holder says the person has to answer and keeps the dialog open until it closes', async () => {
+  await fixture(
+    async (process, backend, emit) => {
+      await process.wait((event) => event.event === 'ready');
+      emit('Page.javascriptDialogOpening', { frameId: 'TAB', url: URL, type: 'beforeunload' });
+      const { dialogId } = await process.wait((event) => event.event === 'dialog-opened');
+      for (const [id, command] of [
+        [1, 'dialog-accept'],
+        [2, 'dialog-dismiss'],
+      ]) {
+        request(process, { id, dialogId, command });
+        assert.deepEqual(await process.wait((event) => event.id === id), {
+          event: 'dialog-refused',
+          id,
+          dialogId,
+          reason: 'person-answers',
+          message: PERSON,
+        });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      assert.deepEqual(closings(process), []);
+      emit('Page.javascriptDialogClosed', { result: true, userInput: '' });
+      const closed = await process.wait((event) => event.event === 'dialog-closed');
+      assert.equal(closed.dialogId, dialogId);
+      request(process, { id: 3, dialogId, command: 'dialog-accept' });
+      assert.equal((await process.wait((event) => event.id === 3)).event, 'no-dialog');
+      assert.equal(closings(process).length, 1);
+      assert.equal(
+        backend.calls.filter((call) => call.method === 'Page.handleJavaScriptDialog').length,
+        2
+      );
+    },
+    refuseWith({ message: PERSON, data: 'person-answers' })
+  );
+});
+
+test('a navigation ends a dialog left to the person', async () => {
+  await fixture(
+    async (process, _backend, emit) => {
+      await process.wait((event) => event.event === 'ready');
+      emit('Page.javascriptDialogOpening', { frameId: 'TAB', url: URL, type: 'beforeunload' });
+      const { dialogId } = await process.wait((event) => event.event === 'dialog-opened');
+      request(process, { id: 1, dialogId, command: 'dialog-accept' });
+      await process.wait((event) => event.id === 1);
+      emit('Page.frameNavigated', {
+        frame: { id: 'TAB', loaderId: 'L2', url: URL, securityOrigin: 'https://ordinary.test' },
+      });
+      await process.wait((event) => event.event === 'dialog-closed' && event.dialogId === dialogId);
+    },
+    refuseWith({ message: PERSON, data: 'person-answers' })
+  );
+});
+
+test('a dialog that closes before the refusal arrives is not kept open', async () => {
+  const refuse = refuseWith({ message: PERSON, data: 'person-answers' });
+  await fixture(
+    async (process, _backend, emit) => {
+      await process.wait((event) => event.event === 'ready');
+      emit('Page.javascriptDialogOpening', { frameId: 'TAB', url: URL, type: 'beforeunload' });
+      const { dialogId } = await process.wait((event) => event.event === 'dialog-opened');
+      request(process, { id: 1, dialogId, command: 'dialog-accept' });
+      assert.equal((await process.wait((event) => event.id === 1)).reason, 'person-answers');
+      await process.wait((event) => event.event === 'dialog-closed' && event.dialogId === dialogId);
+    },
+    (message, send) => {
+      if (message.method === 'Page.handleJavaScriptDialog')
+        send({
+          method: 'Page.javascriptDialogClosed',
+          sessionId: message.sessionId,
+          params: { result: true, userInput: '' },
+        });
+      return refuse(message, send);
+    }
+  );
+});
+
+test('a plain refusal has no reason and the dialog is reported closed', async () => {
+  await fixture(
+    async (process, _backend, emit) => {
+      await process.wait((event) => event.event === 'ready');
+      emit('Page.javascriptDialogOpening', { frameId: 'TAB', url: URL, type: 'beforeunload' });
+      const { dialogId } = await process.wait((event) => event.event === 'dialog-opened');
+      request(process, { id: 1, dialogId, command: 'dialog-accept' });
+      assert.deepEqual(await process.wait((event) => event.id === 1), {
+        event: 'dialog-refused',
+        id: 1,
+        dialogId,
+      });
+      await process.wait((event) => event.event === 'dialog-closed' && event.dialogId === dialogId);
+    },
+    refuseWith({ message: 'No dialog is showing' })
+  );
 });
 
 test('holder validates line JSON and does not invent document loader ownership', async () => {

@@ -37,7 +37,7 @@ function run(args, home) {
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       reject(new Error('dialog command timed out'));
-    }, 20000);
+    }, 30000);
     child.on('error', (error) => {
       clearTimeout(timer);
       reject(error);
@@ -336,5 +336,151 @@ test('kernel dialog-only attach handles an observed dialog without renderer admi
   } finally {
     await Promise.resolve(runner?.close()).catch(() => {});
     await fake.close();
+  }
+});
+
+const PAGE = 'https://example.test/';
+const history = (index, urls) => ({
+  currentIndex: index,
+  entries: urls.map((url, id) => ({
+    id: id + 1,
+    url,
+    userTypedURL: url,
+    title: '',
+    transitionType: 'typed',
+  })),
+});
+const asks = (message, send) =>
+  opening(message, send, { type: 'beforeunload', message: '', hasBrowserHandler: false });
+const answers = (message, send, result) =>
+  send({
+    method: 'Page.javascriptDialogClosed',
+    sessionId: message.sessionId,
+    params: { result, userInput: '' },
+  });
+
+const FIRST = 'https://example.test/first';
+
+async function step(command, { urls, index, onStep }) {
+  let result;
+  const script = command === 'go-back' ? 'history.back()' : 'history.forward()';
+  await withFake(
+    {
+      intercept(message, send) {
+        if (message.params?.expression !== script || !onStep) return false;
+        send({
+          id: message.id,
+          sessionId: message.sessionId,
+          result: { result: { type: 'undefined' } },
+        });
+        onStep(message, send);
+        return true;
+      },
+    },
+    async (fake, pw) => {
+      fake.targets[0].history = history(index, urls);
+      result = await pw([command, '--tab', 'TAB']);
+    }
+  );
+  return result;
+}
+
+for (const { command, way, entry, start, end } of [
+  { command: 'go-back', way: 'back', entry: 'previous', start: 1, end: 0 },
+  { command: 'go-forward', way: 'forward', entry: 'next', start: 0, end: 1 },
+]) {
+  const urls = way === 'back' ? [FIRST, PAGE] : [PAGE, FIRST];
+  const says = (text) => ({ code: 0, stdout: `${text}\n`, stderr: '' });
+
+  test(`${command} that changes the address says so`, async () => {
+    assert.deepEqual(await step(command, { urls, index: start }), says(`Navigated ${way}`));
+  });
+
+  test(`${command} does not claim a navigation when the person stayed`, async () => {
+    const onStep = (message, send) => {
+      asks(message, send);
+      setTimeout(() => answers(message, send, false), 400);
+    };
+    assert.deepEqual(
+      await step(command, { urls, index: start, onStep }),
+      says(`Did not go ${way}: the page asked whether to leave it, and the answer was to stay`)
+    );
+  });
+
+  test(`${command} at the end of the history returns at once and claims no navigation`, async () => {
+    const from = Date.now();
+    assert.deepEqual(
+      await step(command, { urls: [PAGE, PAGE], index: end }),
+      says(`Did not go ${way}: the address did not change`)
+    );
+    assert.ok(Date.now() - from < 10000);
+  });
+
+  test(`${command} that sees no change in 15 seconds says the page may still be loading`, async () => {
+    assert.deepEqual(
+      await step(command, { urls, index: start, onStep: () => {} }),
+      says(
+        `No change to the address within 15 seconds; the page may still be loading. Check the address before going ${way} again`
+      )
+    );
+  });
+
+  test(`${command} to an entry with the same address says the address is the same`, async () => {
+    assert.deepEqual(
+      await step(command, { urls: [PAGE, PAGE], index: start }),
+      says(`Moved to the ${entry} history entry, which has the same address`)
+    );
+  });
+
+  test(`${command} gives an unanswered question 15 seconds and still exits 0`, async () => {
+    assert.deepEqual(
+      await step(command, { urls, index: start, onStep: asks }),
+      says(`Did not go ${way} yet: the page is asking whether to leave it, and nobody has answered`)
+    );
+  });
+}
+
+test('goto reports a leave-page question by its answer, and other failures as before', async () => {
+  const person = 'The page is asking the person whether to leave it. Wait for them to answer.';
+  const aborted = { result: { frameId: 'TAB', errorText: 'net::ERR_ABORTED' } };
+  const stay = (message, send) => {
+    asks(message, send);
+    answers(message, send, false);
+  };
+  for (const [before, reply, stderr] of [
+    [
+      asks,
+      { error: { code: -32000, message: person, data: 'person-answers' } },
+      `Error: ${person}\n`,
+    ],
+    [
+      stay,
+      aborted,
+      'navigate: net::ERR_ABORTED: the page asked whether to leave it, and the answer was to stay\n',
+    ],
+    [undefined, aborted, 'navigate: net::ERR_ABORTED\n'],
+    [
+      undefined,
+      { error: { code: -32000, message: 'Cannot navigate' } },
+      'Page.navigate: Cannot navigate\n',
+    ],
+  ]) {
+    await withFake(
+      {
+        intercept(message, send) {
+          if (message.method !== 'Page.navigate') return false;
+          before?.(message, send);
+          send({ id: message.id, sessionId: message.sessionId, ...reply });
+          return true;
+        },
+      },
+      async (_fake, pw) => {
+        assert.deepEqual(await pw(['goto', 'https://example.test/next', '--tab', 'TAB']), {
+          code: 1,
+          stdout: '',
+          stderr,
+        });
+      }
+    );
   }
 });

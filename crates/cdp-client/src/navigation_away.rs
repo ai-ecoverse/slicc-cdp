@@ -36,6 +36,7 @@ impl Cdp {
         let operation = self.away_operation.take().ok_or_else(|| self.away_failure())?;
         if !operation.ready || operation.tainted || self.connected().is_err() {
             self.protect_target(&operation.target);
+            if operation.step == Some(super::PERSON_ANSWERS) { return Err(super::person_answers_error()) }
             let step = operation.step.map(|step| format!("slicc: navigate away stopped at: {step}\n")).unwrap_or_default();
             return Err(format!("{}{step}", self.away_failure()));
         }
@@ -69,8 +70,10 @@ impl Cdp {
         let operation = self.away_operation.as_mut().unwrap();
         operation.ready = result.is_ok();
         operation.tainted |= result.is_err();
+        let person = result.as_ref().is_err_and(|message| *message == super::person_answers_error());
+        if person { operation.step = Some(super::PERSON_ANSWERS); }
         if result.is_err() { self.protect_target(target); }
-        result.map(|_| true).map_err(|_| self.away_failure())
+        result.map(|_| true).map_err(|message| if person { message } else { self.away_failure() })
     }
 
     fn navigate_away_locked(&mut self, target: &str, url: &str) -> Result<(), String> {
