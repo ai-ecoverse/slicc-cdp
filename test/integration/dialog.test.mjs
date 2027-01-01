@@ -84,7 +84,7 @@ test('live dialog commands answer in-flight Chrome clicks, and refuse pre-existi
       });
     }
 
-    await t.test('an already-open dialog needs the foreground holder follow-up', async () => {
+    await t.test('an already-open dialog names dialog-hold as the way to answer', async () => {
       const opening = raw.event('Page.javascriptDialogOpening', sessionId);
       const pending = raw.send(
         'Runtime.evaluate',
@@ -96,7 +96,7 @@ test('live dialog commands answer in-flight Chrome clicks, and refuse pre-existi
       assert.equal(result.code, 1);
       assert.equal(result.stdout, '');
       assert.match(result.stderr, /already open before attachment/);
-      assert.match(result.stderr, /foreground dialog holder.*#529/);
+      assert.match(result.stderr, /run dialog-hold first, before the dialog opens/);
       await raw.send('Page.handleJavaScriptDialog', { accept: false }, sessionId);
       await pending;
     });

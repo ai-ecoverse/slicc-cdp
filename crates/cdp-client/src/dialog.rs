@@ -14,8 +14,10 @@ struct DialogDocument {
 
 pub const PERSON_ANSWERS: &str = "person-answers";
 pub const PERSON_ANSWERS_MESSAGE: &str = "The page is asking the person whether to leave it. Wait for them to answer.";
+#[deprecated(note = "no longer used: a missing dialog is not explained by the browser's name")]
 pub const DIALOG_PERSON: &str = "Error: this browser shows a page's dialogs to the person and never reports them, so slicc can't answer one. If the page stopped responding, the dialog needs answering in the browser.\n";
 pub const DIALOG_UNOBSERVED: &str = "Error: No dialog visible to this session. Dialogs already open before attachment require the foreground dialog holder (follow-up #529); arm dialog-accept or dialog-dismiss before triggering a dialog.\n";
+pub const DIALOG_ABSENT: &str = "Error: No dialog visible to this session. A dialog already open before attachment can't be answered: run dialog-hold first, before the dialog opens, then answer through it, or arm dialog-accept or dialog-dismiss before triggering the dialog. Some browsers show a page's dialogs only to the person and never report them; such a dialog has to be answered in the browser.\n";
 
 pub fn person_answers_error() -> String { format!("Error: {PERSON_ANSWERS_MESSAGE}\n") }
 
@@ -92,15 +94,9 @@ impl Cdp {
                 return Ok(());
             }
             if Instant::now() >= deadline || !self.pump_message(deadline)? {
-                return Err(self.dialog_absence());
+                return Err(DIALOG_ABSENT.into());
             }
         }
-    }
-
-    fn dialog_absence(&mut self) -> String {
-        let version = self.raw_call("Browser.getVersion", json!({}), None, DOCUMENT_CHECK).unwrap_or_default();
-        let webkit = version.get("product").and_then(Value::as_str).is_some_and(|product| product.contains("WebKit"));
-        if webkit { DIALOG_PERSON.to_string() } else { DIALOG_UNOBSERVED.to_string() }
     }
 
     fn dialog_url(&self, text: &str) -> bool {
