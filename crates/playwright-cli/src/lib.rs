@@ -502,7 +502,7 @@ mod tests {
             &[
                 "  [prompt]                    the text of the prompt in case of a prompt dialog.",
                 "Arm before triggering a dialog; waits up to 5 seconds for a verified ordinary main-frame dialog.",
-                "Already-open dialogs need the foreground dialog holder (follow-up #529).",
+                "To answer a dialog after it opens, run dialog-hold before it opens, then answer through it.",
             ],
             &["Not implemented"],
         );
@@ -511,7 +511,7 @@ mod tests {
             "playwright-cli dialog-dismiss\n\nDismiss a dialog\n",
             &[
                 "Arm before triggering a dialog; waits up to 5 seconds for a verified ordinary main-frame dialog.",
-                "Already-open dialogs need the foreground dialog holder (follow-up #529).",
+                "To answer a dialog after it opens, run dialog-hold before it opens, then answer through it.",
             ],
             &["Not implemented"],
         );

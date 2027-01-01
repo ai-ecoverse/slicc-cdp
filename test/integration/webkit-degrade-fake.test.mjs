@@ -13,6 +13,8 @@ const runners = {
   wasi: async (url) => kernelRunner(wasm('playwright-cli'), wasm('curlwright'), url),
 };
 const WEBKIT = 'Crest (WebKit)';
+const NO_DIALOG =
+  "Error: No dialog visible to this session. A dialog already open before attachment can't be answered: run dialog-hold first, before the dialog opens, then answer through it, or arm dialog-accept or dialog-dismiss before triggering the dialog. Some browsers show a page's dialogs only to the person and never report them; such a dialog has to be answered in the browser.\n";
 
 async function withBrowser(runner, options, body) {
   const fake = await fakeCdp(options);
@@ -75,23 +77,19 @@ test('a saved route a tab can not run names the way out', async () => {
   });
 });
 
-test('dialog-accept says the person answers on a browser that never reports dialogs', async () => {
-  await withBrowser(runners.native, { product: WEBKIT }, async (run) => {
-    assert.equal((await run(['open', 'http://example.test/page'])).code, 0);
-    const result = await run(['dialog-accept']);
-    assert.equal(result.code, 1);
-    assert.match(result.stderr, /shows a page's dialogs to the person/);
+for (const command of ['dialog-accept', 'dialog-dismiss']) {
+  test(`${command} reports an unseen dialog the same way whatever the browser is called`, async () => {
+    for (const product of ['Sliccy Browser (WebKit)', WEBKIT, 'Chrome/140.0.0.0']) {
+      await withBrowser(runners.native, { product }, async (run) => {
+        const result = await run([command, '--tab', 'TAB']);
+        assert.equal(result.code, 1, product);
+        assert.equal(result.stdout, '', product);
+        assert.equal(result.stderr, NO_DIALOG, product);
+        assert.doesNotMatch(result.stderr, /this browser/i, product);
+      });
+    }
   });
-});
-
-test('dialog-accept still reports an unseen dialog on Chrome', async () => {
-  await withBrowser(runners.native, {}, async (run) => {
-    assert.equal((await run(['open', 'http://example.test/page'])).code, 0);
-    const result = await run(['dialog-accept']);
-    assert.equal(result.code, 1);
-    assert.match(result.stderr, /No dialog visible to this session/);
-  });
-});
+}
 
 test('resize says the browser sets its own size', async () => {
   const unknown = (message, send) => {

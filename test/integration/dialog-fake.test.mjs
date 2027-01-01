@@ -11,7 +11,7 @@ import './watchdog.mjs';
 
 const binary = process.env.SLICC_DIALOG_BIN || path.resolve('target/debug/playwright-cli');
 const unobserved =
-  'Error: No dialog visible to this session. Dialogs already open before attachment require the foreground dialog holder (follow-up #529); arm dialog-accept or dialog-dismiss before triggering a dialog.\n';
+  "Error: No dialog visible to this session. A dialog already open before attachment can't be answered: run dialog-hold first, before the dialog opens, then answer through it, or arm dialog-accept or dialog-dismiss before triggering the dialog. Some browsers show a page's dialogs only to the person and never report them; such a dialog has to be answered in the browser.\n";
 
 function run(args, home) {
   return new Promise((resolve, reject) => {
